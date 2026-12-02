@@ -168,9 +168,9 @@ foreign receipt or infer readiness from registration. An ownership conflict
 requires resolving that project identity before further bridge calls.
 
 ```sh
-dcc-mcp-cli list
-dcc-mcp-cli load-skill godot-shader --dcc-type godot
-dcc-mcp-cli describe create_fire_vfx
+dccmcp list
+dccmcp load-skill godot-shader --dcc-type godot
+dccmcp describe create_fire_vfx
 ```
 
 Use the discovered instance and returned tool identifiers. The following JSON

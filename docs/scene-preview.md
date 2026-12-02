@@ -83,10 +83,10 @@ The tool belongs to the `godot-editor` skill, so a client loads that skill first
 and `next_step`; follow them rather than guessing the slug.
 
 ```bash
-dcc-mcp-cli list
-dcc-mcp-cli search --query "render scene preview" --dcc-type godot
+dccmcp list
+dccmcp search --query "render scene preview" --dcc-type godot
 # follow the load_hint/next_step the search returned, then:
-dcc-mcp-cli call godot.<instance>.render_scene_preview --dcc-type godot \
+dccmcp call godot.<instance>.render_scene_preview --dcc-type godot \
   --json '{"scene_path":"res://preview_probe.tscn","width":1280,"height":720,
            "frame_count":3,"path":"res://.dcc-mcp/preview/frame.png"}'
 ```
