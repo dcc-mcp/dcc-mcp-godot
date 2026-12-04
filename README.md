@@ -20,7 +20,7 @@ the [official installation guide](https://github.com/dcc-mcp/dcc-mcp-agent-plugi
 enable this adapter, and verify that the running instance is registered:
 
 ```powershell
-dcc-mcp-cli list
+dccmcp list
 ```
 
 Then ask your agent:
@@ -59,44 +59,52 @@ matrix, see [Scene previews](docs/scene-preview.md).
 
 ## Agent workflow
 
-AI agents should use the shared gateway through `dcc-mcp-cli`; IDE users may
+AI agents use `dccmcp` for discovery and calls; the default local profile may
+call an instance directly, while gateway routing is available. IDE users may
 continue to use the MCP endpoint. Prefer typed skills and tools over raw scripts.
 
 ### Install or update the CLI
 
-`dcc-mcp-cli` is the preferred control path for every shell-capable agent. If
-it is missing, ask the user before installing the latest official release:
+`dccmcp` is the standard control path for every shell-capable agent. The
+`dcc-mcp-cli` executable remains a compatibility alias for existing automation.
+Install the official standalone release from the
+[CLI repository](https://github.com/dcc-mcp/dcc-mcp-cli#install). If `dccmcp`
+is missing, ask the user before running one of the official installers:
 
 ```bash
 # Linux/macOS
-curl -fsSL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-core/main/scripts/install-cli.sh | sh
+curl -fL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.sh -o install-cli.sh
+sh ./install-cli.sh
 
 # Windows PowerShell
-powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-core/main/scripts/install-cli.ps1 | iex"
+Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.ps1 -OutFile .\install-cli.ps1
+& .\install-cli.ps1
 ```
 
 Keep an official build current through the release manifest:
 
 ```bash
-dcc-mcp-cli update check
-dcc-mcp-cli update apply
+dccmcp update check
+dccmcp update
 ```
 
-`update apply` downloads and stages the latest CLI for the next launch. It
-does not update a running `dcc-mcp-server`; update that server in its own
-environment.
+`update` downloads and stages the latest CLI for the next launch. It does not
+update a running `dcc-mcp-server`; update that server in its own environment.
 
 ```bash
-dcc-mcp-cli dcc-types
-dcc-mcp-cli list
-dcc-mcp-cli search --query "<task>" --dcc-type godot
-dcc-mcp-cli describe <tool-slug>
-dcc-mcp-cli call <tool-slug> --json '{"key":"value"}'
+dccmcp dcc-types
+dccmcp list
+dccmcp search --query "<task>" --dcc-type godot
+# Follow the returned next_step to load a skill or describe a tool.
+dccmcp call <tool-slug> --json '{"key":"value"}'
 ```
 
 `dcc-types` reports release-catalog support; `list` reports live sessions. If a
-tool belongs to an inactive progressive skill, call `dcc-mcp-cli load-skill <skill-name> --dcc-type godot` before retrying. For post-task improvement,
-attach a stable session id with `--meta-json`, query `dcc-mcp-cli stats --range 24h --session-id <task-id>`, then pass the bounded evidence to the
+search returns a `next_step`, follow it to load a skill, describe the tool, or
+call it as directed. For post-task improvement, route task calls with
+`--require-gateway --agent-session-id <task-id>`, then query
+`dccmcp stats --range 24h --session-id <task-id>`. Direct local MCP calls are
+not included in gateway statistics. Pass the bounded evidence to the
 `review_skill_improvement` prompt from `dcc-mcp-skills-creator`.
 
 For release packaging, load `godot-build-optimization` after choosing the
@@ -112,28 +120,38 @@ arena-roguelike skill.
 
 ## Install
 
-The canonical agent-first, three-platform lifecycle is documented in
+Install the official CLI first, as described under
+[Install or update the CLI](#install-or-update-the-cli); the adapter wheel does
+not provide it. Then install the adapter lifecycle into a Godot project. The
+canonical agent-first, three-platform path is documented in
 [`install.md`](install.md). It provides plan-first JSON, staged project updates,
 receipts, repair, live verification, upgrade, and receipt-owned uninstall.
 
 ```bash
-pip install dcc-mcp-godot
+python -m pip install dcc-mcp-godot
 dcc-mcp-godot install /path/to/project --dcc-path /path/to/godot --dry-run --json
 dcc-mcp-godot install /path/to/project --dcc-path /path/to/godot --yes --json
 ```
 
-The legacy install-only alias remains compatible:
+Start the adapter and confirm the running instance is registered through the CLI:
+
+```bash
+dcc-mcp-godot serve
+dccmcp list
+```
+
+For hosts where the lifecycle installer cannot run, the legacy install-only
+alias remains as a host-side fallback:
 
 ```bash
 dcc-mcp-godot-install /path/to/project
 ```
 
 When using only that legacy alias, enable **DCC-MCP Godot** under **Project
-Settings > Plugins**. Start the adapter with either compatible form:
+Settings > Plugins**. The compatible `dcc-mcp-godot` form also serves:
 
 ```bash
 dcc-mcp-godot
-dcc-mcp-godot serve
 ```
 
 Each adapter instance uses an OS-assigned MCP port and registers it for CLI discovery.
@@ -147,7 +165,7 @@ For imported PNG assignment to UI nodes, see [UI textures](docs/ui-texture.md).
 For offscreen scene rendering, its inputs and outputs, and the per-platform support
 matrix, see [Scene previews](docs/scene-preview.md).
 
-## Agent workflow
+## Using skills
 
 1. Search skills for the required domain, such as `Godot animation`, `Godot runtime`, or
    `Godot TileMap`.

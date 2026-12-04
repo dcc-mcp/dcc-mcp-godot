@@ -14,7 +14,7 @@ COLLISION_DESCRIPTIONS = {
     "testing-qa": "Gate collision acceptance on saved-scene physics and exploratory playtests.",
 }
 COLLISION_REFERENCE_ROUTE = """
-Load `godot-physics` (`dcc-mcp-cli load-skill godot-physics --dcc-type godot`)
+Load `godot-physics` (`dccmcp load-skill godot-physics --dcc-type godot`)
 and read its `references/collision-intent.md` before accepting the scene.
 Use `skill_refs__list` with `skill: godot-physics`, then `skill_refs__read`
 with that skill and the returned path. The reference belongs to that skill;

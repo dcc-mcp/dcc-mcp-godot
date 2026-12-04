@@ -28,7 +28,7 @@ node count, successful tool call, or one prescribed route cannot pass this gate.
 Report passed, failed, and not measured checks separately; distinguish native
 physics queries or direct script calls from real-input and rendered playtests.
 
-Load `godot-physics` (`dcc-mcp-cli load-skill godot-physics --dcc-type godot`)
+Load `godot-physics` (`dccmcp load-skill godot-physics --dcc-type godot`)
 and read its `references/collision-intent.md` before accepting the scene.
 Use `skill_refs__list` with `skill: godot-physics`, then `skill_refs__read`
 with that skill and the returned path. The reference belongs to that skill;

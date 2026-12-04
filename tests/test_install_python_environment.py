@@ -32,7 +32,7 @@ def isolated_python(tmp_path, request, monkeypatch):
     return python, site_packages
 
 
-@pytest.mark.parametrize("core_version", ["0.20.41", "0.20.42", None, "0.20.40"])
+@pytest.mark.parametrize("core_version", ["0.22.2", "0.22.3", None, "0.22.1"])
 @pytest.mark.parametrize("selection", ["absolute", "relative", "default"])
 def test_install_probes_selected_environment(
     tmp_path, monkeypatch, capsys, isolated_python, core_version, selection
@@ -66,7 +66,7 @@ def test_install_probes_selected_environment(
     exit_code = install.main(arguments)
     report = json.loads(capsys.readouterr().out)
 
-    if core_version in {"0.20.41", "0.20.42"}:
+    if core_version in {"0.22.2", "0.22.3"}:
         assert exit_code == 0
         assert report["status"] == "planned"
         assert report["core_version"] == core_version

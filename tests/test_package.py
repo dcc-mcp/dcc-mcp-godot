@@ -3,17 +3,54 @@ import re
 from pathlib import Path
 
 from dcc_mcp_godot import __version__
+from dcc_mcp_godot.install import MIN_CORE_VERSION
 
 ROOT = Path(__file__).parents[1]
 PLUGIN_CFG = (
     ROOT / "src" / "dcc_mcp_godot" / "godot_addon" / "addons" / "dcc_mcp_godot" / "plugin.cfg"
 )
+MIN_CORE_TEXT = "0.22.2"
 
 
 def test_version_metadata_is_synchronized():
     assert f'version = "{__version__}"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     manifest = json.loads((ROOT / ".release-please-manifest.json").read_text(encoding="utf-8"))
     assert manifest["."] == __version__
+
+
+def test_core_floor_is_at_least_0_22_2_everywhere():
+    # The published requirement, the installer preflight and the operator docs
+    # must not drift apart: a stale floor would let an unsupported Core through
+    # while the package metadata claims a newer baseline.
+    assert MIN_CORE_VERSION >= (0, 22, 2)
+
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert f"dcc-mcp-core>={MIN_CORE_TEXT},<1.0.0" in project
+    assert re.search(r"dcc-mcp-core>=0\.(\d+)\.(\d+)", project).group(0) == (
+        f"dcc-mcp-core>={MIN_CORE_TEXT}"
+    )
+
+    lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    assert f'specifier = ">={MIN_CORE_TEXT},<1.0.0"' in lock
+
+    install_code = (ROOT / "src" / "dcc_mcp_godot" / "install.py").read_text(encoding="utf-8")
+    assert f"dcc-mcp-core {MIN_CORE_TEXT} or newer is required" in install_code
+
+    for relative in ("install.md", "docs/server-configuration.md"):
+        document = (ROOT / relative).read_text(encoding="utf-8")
+        assert MIN_CORE_TEXT in document
+        assert "or newer" in document
+
+
+def test_readme_makes_dccmcp_the_standard_cli_path():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "`dccmcp` is the standard control path" in readme
+    assert "`dcc-mcp-cli` executable remains a compatibility alias" in readme
+    assert "[CLI repository](https://github.com/dcc-mcp/dcc-mcp-cli#install)" in readme
+    # The legacy install-only alias is a host-side fallback, not the main path.
+    assert "host-side fallback" in readme
+    assert "dccmcp list" in readme
 
 
 def _plugin_cfg_version_line():

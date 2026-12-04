@@ -51,6 +51,7 @@ class _GuardedSendState:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._target: Any = None
         self._request_digest = ""
+        self.pinned = False
 
     def bind(
         self,
@@ -58,6 +59,8 @@ class _GuardedSendState:
         loop: asyncio.AbstractEventLoop,
         target: Any,
         request_digest: str,
+        *,
+        pinned: bool = False,
     ) -> bool:
         with self._lock:
             if self._terminal:
@@ -66,6 +69,7 @@ class _GuardedSendState:
             self._loop = loop
             self._target = target
             self._request_digest = request_digest
+            self.pinned = pinned
             return True
 
     def authorize(
@@ -190,8 +194,18 @@ class GodotDccBridge(DccBridge):
                 raise BridgeConnectionError("A previous Godot commit fence is still unresolved")
             self._commit_guards[guard_id] = state
         pending = Future()
+        # Core 0.22+ rejects a response whose websocket differs from the one
+        # recorded when the request was registered.  Bind the guarded request
+        # to the connection that is active at dispatch time, exactly as
+        # DccBridge.call() does, otherwise the host's response is silently
+        # dropped and this guarded call waits until timeout.  Older Core
+        # releases have no such ownership map, so degrade gracefully there.
+        target_ws = getattr(self, "_ws", None)
+        pending_websockets = getattr(self, "_pending_websockets", None)
         with self._pending_lock:
             self._pending[request_id] = pending
+            if pending_websockets is not None:
+                pending_websockets[request_id] = target_ws
         params[self._COMMIT_GUARD_PARAM] = guard_id
         message = {
             "type": "request",
@@ -203,8 +217,10 @@ class GodotDccBridge(DccBridge):
         send_future: Future | None = None
         terminal_timeout = False
         try:
+            if target_ws is None:
+                raise BridgeConnectionError("Godot host disconnected before guarded commit")
             send_future = asyncio.run_coroutine_threadsafe(
-                self._send(json.dumps(message, separators=(",", ":"))),
+                self._send(json.dumps(message, separators=(",", ":")), pinned_ws=target_ws),
                 self._loop,
             )
             try:
@@ -240,8 +256,18 @@ class GodotDccBridge(DccBridge):
                     self._commit_guards.pop(guard_id, None)
             with self._pending_lock:
                 self._pending.pop(request_id, None)
+                pending_websockets = getattr(self, "_pending_websockets", None)
+                if pending_websockets is not None:
+                    pending_websockets.pop(request_id, None)
 
-    async def _send(self, text: str, ws: Any = None) -> None:
+    async def _send(self, text: str, ws: Any = None, pinned_ws: Any = None) -> None:
+        """Send wire text, optionally pinned to a specific guarded socket.
+
+        ``ws`` is the explicit target override used by the Core send path;
+        ``pinned_ws`` additionally locks the guarded request's response owner,
+        state binding and dispatch target to the same socket so a later
+        ``hello`` on a second plugin cannot split the request from its reply.
+        """
         if ws is not None:
             await self._send_bounded(text, ws)
             return
@@ -262,7 +288,11 @@ class GodotDccBridge(DccBridge):
             state = stored
         else:
             state = None
-        target = self._ws
+        # A pinned guarded request must use the same socket for its ownership
+        # record (registered by the caller), its state binding and its wire
+        # send.  Re-reading ``self._ws`` here would let a second plugin's
+        # ``hello`` redirect the send away from the recorded response owner.
+        target = pinned_ws if pinned_ws is not None else self._ws
         request_digest = self._guarded_request_digest(message)
         current_task = asyncio.current_task()
         if state is not None and (
@@ -273,6 +303,7 @@ class GodotDccBridge(DccBridge):
                 asyncio.get_running_loop(),
                 target,
                 request_digest,
+                pinned=pinned_ws is not None,
             )
         ):
             return
@@ -286,7 +317,7 @@ class GodotDccBridge(DccBridge):
                 raise RuntimeError("Godot host commit guard is missing")
             if target is None:
                 raise BridgeConnectionError("Godot host disconnected before guarded commit")
-            if self._ws is not target:
+            if pinned_ws is None and self._ws is not target:
                 raise BridgeConnectionError(
                     "Godot host connection changed before guarded commit intent"
                 )
@@ -376,7 +407,6 @@ class GodotDccBridge(DccBridge):
             and isinstance(request_digest, str)
             and len(request_digest) == 64
             and all(character in "0123456789abcdef" for character in request_digest)
-            and self._ws is ws
         ):
             with self._commit_guards_lock:
                 stored = self._commit_guards.get(guard_id)
@@ -386,8 +416,19 @@ class GodotDccBridge(DccBridge):
         if state is None:
             authorized, reason, error = False, "request_terminal", None
         else:
-            authorized, reason, error = state.authorize(ws, normalized_request_id, request_digest)
-        if authorized and self._ws is not ws:
+            # A pinned request owns its response socket captured at dispatch
+            # time; a later hello on a second plugin changes ``self._ws`` but
+            # must not invalidate that binding.  Unpinned requests keep the
+            # original "current connection" identity contract.
+            owns_socket = state.pinned or self._ws is ws
+            if not owns_socket or not state.belongs_to(ws):
+                authorized, reason, error = False, "request_terminal", None
+                state = None
+            else:
+                authorized, reason, error = state.authorize(
+                    ws, normalized_request_id, request_digest
+                )
+        if authorized and self._ws is not ws and state is not None and not state.pinned:
             state.reject_authorization()
             authorized = False
             reason = "host_identity_mismatch"
@@ -449,6 +490,9 @@ class GodotDccBridge(DccBridge):
     ) -> None:
         with self._pending_lock:
             pending = self._pending.pop(request_id, None)
+            pending_websockets = getattr(self, "_pending_websockets", None)
+            if pending_websockets is not None:
+                pending_websockets.pop(request_id, None)
         if pending is not None and not pending.done():
             pending.set_exception(exc)
 

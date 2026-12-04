@@ -53,7 +53,7 @@ Every row states whether it was **measured** on a real host or is **not measured
 |---|---|---|---|
 | Windows | windowed editor | **measured** | tier A, 5/5 calls, 1280×720, `gl_compatibility`, `mean_delta` 0.0, repeats byte-identical. |
 | Windows | windowed + hidden main window (`--dcc-mcp-hide-window`, `DCC_MCP_GODOT_HIDE_WINDOW=1`) | **measured** | Byte-identical to a visible window in the run that measured it. No committed probe reproduces that run — `tests/probe_windowed_preview.py` pins `DCC_MCP_GODOT_HIDE_WINDOW=0`, and CI does not cover the Windows hidden-window path — so read this as a qualitative "no visible difference", not a repeat count you can re-derive. |
-| Windows | `dcc-mcp-godot unattended` → `mode=private-desktop` | **measured** | Zero windows on the interactive desktop; a render called through `dcc-mcp-cli` was byte-identical (sha256) to the visible-window reference frame. |
+| Windows | `dcc-mcp-godot unattended` → `mode=private-desktop` | **measured** | Zero windows on the interactive desktop; a render called through `dccmcp` was byte-identical (sha256) to the visible-window reference frame. |
 | Windows | `--headless` (any `--rendering-driver`) | **measured — refused by design** | Godot drops to `rendering/dummy` and `create_local_rendering_device()` returns null under `--headless`, `--headless --rendering-driver vulkan`, and `--display-driver headless`. This is a Godot architecture limit, not a host configuration problem. |
 | Windows | minimized window | **measured — forbidden** | Under `gl_compatibility` a minimized window reports success with an entirely black frame (`unique_colors` 1). Hide with `visible = false` or a private desktop. |
 | Windows, Linux, macOS | no logon session (Session 0 / locked) | **not measured** | No evidence on any platform. Do not promise unattended operation there. |
@@ -83,10 +83,10 @@ The tool belongs to the `godot-editor` skill, so a client loads that skill first
 and `next_step`; follow them rather than guessing the slug.
 
 ```bash
-dcc-mcp-cli list
-dcc-mcp-cli search --query "render scene preview" --dcc-type godot
+dccmcp list
+dccmcp search --query "render scene preview" --dcc-type godot
 # follow the load_hint/next_step the search returned, then:
-dcc-mcp-cli call godot.<instance>.render_scene_preview --dcc-type godot \
+dccmcp call godot.<instance>.render_scene_preview --dcc-type godot \
   --json '{"scene_path":"res://preview_probe.tscn","width":1280,"height":720,
            "frame_count":3,"path":"res://.dcc-mcp/preview/frame.png"}'
 ```
