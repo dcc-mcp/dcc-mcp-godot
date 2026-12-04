@@ -663,6 +663,58 @@ def test_guarded_bridge_commit_is_pinned_to_the_claimed_host_connection():
     assert sent[-1][1]["authorized"] is True
 
 
+def test_pinned_guarded_commit_survives_a_later_hello_on_another_socket():
+    # Regression: a second plugin's hello changes self._ws after the guarded
+    # request captured its response owner. The request must still be sent on,
+    # authorized by and answered from the pinned socket, not the new one.
+    running_bridge = bridge.GodotDccBridge(host="127.0.0.1", port=0)
+    sent = []
+
+    class FakeSocket:
+        def __init__(self, name):
+            self.name = name
+
+        async def send(self, text):
+            sent.append((self.name, json.loads(text)))
+
+    original = FakeSocket("original")
+    replacement = FakeSocket("replacement")
+    guard_id = "3" * 32
+
+    class StableGuard:
+        def claim(self):
+            pass
+
+    state = bridge._GuardedSendState(StableGuard(), 9)
+    with running_bridge._commit_guards_lock:
+        running_bridge._commit_guards[guard_id] = state
+    message = json.dumps(
+        {
+            "type": "request",
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "capability.commit_typed_action",
+            "params": {
+                "reservation_id": "host-bound-reservation",
+                running_bridge._COMMIT_GUARD_PARAM: guard_id,
+            },
+        }
+    )
+
+    # A second hello has already replaced the "current" connection.
+    running_bridge._ws = replacement
+    asyncio.run(running_bridge._send(message, pinned_ws=original))
+
+    assert [name for name, _message in sent] == ["original"]
+    assert state.pinned is True
+    assert state.belongs_to(original)
+
+    fence = sent[0][1]["params"][running_bridge._COMMIT_FENCE_PARAM]
+    asyncio.run(running_bridge._dispatch(json.dumps({"type": "commit_intent", **fence}), original))
+    assert sent[-1][1]["type"] == "commit_authorization"
+    assert sent[-1][1]["authorized"] is True
+
+
 def test_guarded_bridge_commit_rejects_host_replacement_before_send():
     running_bridge = bridge.GodotDccBridge(host="127.0.0.1", port=0)
     sent = []
