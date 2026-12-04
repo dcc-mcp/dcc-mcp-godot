@@ -587,6 +587,10 @@ def test_guarded_bridge_authorizes_exact_host_intent_before_accepting_result():
                 )
             )
             request = json.loads(await asyncio.wait_for(websocket.recv(), timeout=1.0))
+            # Core 0.22 binds a response to the websocket recorded at request
+            # registration. A guarded call must populate that ownership map or
+            # its reply is dropped and the call hangs until timeout.
+            assert running_bridge._pending_websockets[request["id"]] is running_bridge._ws
             fence = request["params"][running_bridge._COMMIT_FENCE_PARAM]
             await websocket.send(json.dumps({"type": "commit_intent", **fence}))
             authorization = json.loads(await websocket.recv())

@@ -190,8 +190,18 @@ class GodotDccBridge(DccBridge):
                 raise BridgeConnectionError("A previous Godot commit fence is still unresolved")
             self._commit_guards[guard_id] = state
         pending = Future()
+        # Core 0.22+ rejects a response whose websocket differs from the one
+        # recorded when the request was registered.  Bind the guarded request
+        # to the connection that is active at dispatch time, exactly as
+        # DccBridge.call() does, otherwise the host's response is silently
+        # dropped and this guarded call waits until timeout.  Older Core
+        # releases have no such ownership map, so degrade gracefully there.
+        target_ws = getattr(self, "_ws", None)
+        pending_websockets = getattr(self, "_pending_websockets", None)
         with self._pending_lock:
             self._pending[request_id] = pending
+            if pending_websockets is not None:
+                pending_websockets[request_id] = target_ws
         params[self._COMMIT_GUARD_PARAM] = guard_id
         message = {
             "type": "request",
@@ -240,6 +250,9 @@ class GodotDccBridge(DccBridge):
                     self._commit_guards.pop(guard_id, None)
             with self._pending_lock:
                 self._pending.pop(request_id, None)
+                pending_websockets = getattr(self, "_pending_websockets", None)
+                if pending_websockets is not None:
+                    pending_websockets.pop(request_id, None)
 
     async def _send(self, text: str, ws: Any = None) -> None:
         if ws is not None:
@@ -449,6 +462,9 @@ class GodotDccBridge(DccBridge):
     ) -> None:
         with self._pending_lock:
             pending = self._pending.pop(request_id, None)
+            pending_websockets = getattr(self, "_pending_websockets", None)
+            if pending_websockets is not None:
+                pending_websockets.pop(request_id, None)
         if pending is not None and not pending.done():
             pending.set_exception(exc)
 
