@@ -1,6 +1,6 @@
 # Embedded server configuration
 
-Requires Core 0.20.41 or newer, the verified public options contract used here.
+Requires Core 0.22.2 or newer, the verified public options contract used here.
 
 `GodotMcpServer(port=None, *, ...)` accepts the following keyword-only Core
 options: `gateway_port`, `registry_dir`, `enable_gateway_failover`,

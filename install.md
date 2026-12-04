@@ -5,7 +5,7 @@
 - Windows 10/11, macOS 12+, or a current Linux distribution.
 - Godot 4.0 or newer. The adapter does not download or cache Godot; install it
   from the official Godot distribution or your operating-system package manager.
-- Python 3.9 or newer and `dcc-mcp-core` 0.20.41 or newer.
+- Python 3.9 or newer and `dcc-mcp-core` 0.22.2 or newer.
 - A Godot project containing `project.godot`.
 
 The Python interpreter runs the adapter outside Godot. The bundled GDScript
@@ -23,8 +23,11 @@ for any other installation. Common paths include:
 
 ## Agent quick path
 
-Install the released wheel into the Python environment that will run the
-adapter:
+Install the official `dccmcp` CLI first using the
+[CLI instructions](README.md#install-or-update-the-cli); the `dcc-mcp-cli`
+binary remains a compatibility alias. The adapter wheel does not provide the
+CLI. Then install the released wheel into the Python environment that will run
+the adapter:
 
 ```bash
 python -m pip install dcc-mcp-godot
@@ -57,10 +60,12 @@ When several Godot editors are registered, `verify` probes them independently
 and accepts only the matching project. An operator may narrow the same check
 with `--instance-id <uuid>`; project-path readback is still mandatory.
 
-## Manual path
+## Manual host-side path
 
-The supported agent path above is preferred. If policy requires manual file
-placement, copy the packaged `godot_addon/addons/dcc_mcp_godot` directory to
+The CLI-driven, receipt-backed agent path above is the standard path. Manual
+file placement is only a host-side supplement for hosts where that lifecycle
+cannot run; it is not the recommended installation route. If policy requires
+it, copy the packaged `godot_addon/addons/dcc_mcp_godot` directory to
 `<project>/addons/dcc_mcp_godot`, enable
 `res://addons/dcc_mcp_godot/plugin.cfg` in the project's `[editor_plugins]`
 section, start `dcc-mcp-godot serve`, and run `verify`. Manual installs have no

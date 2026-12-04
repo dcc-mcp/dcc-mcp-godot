@@ -21,7 +21,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Games/Entertainment",
 ]
-dependencies = ["dcc-mcp-core>=0.20.41,<1.0.0", "websockets>=12", "Pillow>=10"]
+dependencies = ["dcc-mcp-core>=0.22.2,<1.0.0", "websockets>=12", "Pillow>=10"]
 
 [project.urls]
 Homepage = "https://github.com/dcc-mcp/dcc-mcp-godot"
