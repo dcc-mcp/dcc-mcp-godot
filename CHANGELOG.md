@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.1](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.12.0...v0.12.1) (2026-12-04)
+
+
+### Documentation
+
+* align CLI guidance and raise Core floor to 0.22.2 ([d1b8ea6](https://github.com/dcc-mcp/dcc-mcp-godot/commit/d1b8ea65ee4b4123269617455fc22c36d187540c))
+* refresh the generated DCC-MCP host matrix pointer ([#110](https://github.com/dcc-mcp/dcc-mcp-godot/issues/110)) ([48a7350](https://github.com/dcc-mcp/dcc-mcp-godot/commit/48a73501ec35eb9820a32a6ae774d4bbea44d906))
+
 ## [0.12.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.11.0...v0.12.0) (2026-11-20)
 
 
