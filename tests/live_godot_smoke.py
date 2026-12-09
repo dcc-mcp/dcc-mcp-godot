@@ -1208,8 +1208,13 @@ def run_smoke(godot: Path, *, capacity_only: bool = False, windowed: bool = Fals
                         )
                     )
                 except RuntimeError as error:
-                    if "viewport" not in str(error).lower():
+                    message = str(error).lower()
+                    if "viewport" not in message and "windowed godot host" not in message:
                         raise
+                    # Under --headless the host refuses this capability by design:
+                    # the 2x2 editor viewport cannot yield verifiable pixels. Real
+                    # pixel and restoration evidence lives in the windowed lane
+                    # (probe_windowed_target_capture.py).
                     target_capture = {"headless_viewport_unavailable": True}
                 canvas_after_success = _live_canvas_transform()
                 if canvas_before is not None and canvas_after_success is not None:

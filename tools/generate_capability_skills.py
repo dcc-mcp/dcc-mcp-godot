@@ -1367,6 +1367,18 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
                     "maximum": 8,
                     "default": 2,
                 },
+                "width": {
+                    "type": "integer",
+                    "minimum": 32,
+                    "maximum": 2048,
+                    "default": 640,
+                },
+                "height": {
+                    "type": "integer",
+                    "minimum": 32,
+                    "maximum": 2048,
+                    "default": 480,
+                },
                 "budget_ms": {"type": "integer", "minimum": 1, "maximum": 50},
                 "include_base64": {"type": "boolean"},
             },
@@ -1758,10 +1770,11 @@ def generate() -> None:
                 "`docs/scene-preview.md` before promising headless or unattended rendering. "
                 "`capture_target_screenshot` captures one offscreen 2D `Control` or textured "
                 "`Sprite2D` by `node_path` relative to the edited scene: it centers the target "
-                "and fits ~80% of the editor viewport (aspect ratio preserved), waits for real "
-                "editor frames, and restores the original pan and zoom after both success and "
-                "failure. Targets must already be in the open scene; runtime targets use the "
-                "game screenshot path instead."
+                "and fits ~80% of the capture (aspect ratio preserved), renders the target alone "
+                "into a real offscreen viewport for verifiable pixels, waits for real editor "
+                "frames, and restores the original pan and zoom after both success and failure. "
+                "It needs a windowed host (headless rendering is refused). Targets must already "
+                "be in the open scene; runtime targets use the game screenshot path instead."
             )
         if category == "testing-qa":
             search_names += " gut gdunit4 headless unit test suite junit failure assertion"

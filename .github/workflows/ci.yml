@@ -286,3 +286,46 @@ jobs:
             exit 1
           fi
           python tests/probe_windowed_preview.py --gate "${code}"
+      # The live smoke runs headless and cannot read the editor's 2x2 viewport
+      # texture, so it cannot prove that an offscreen target actually enters the
+      # frame. This lane drives capture_target_screenshot on a windowed editor:
+      # it asserts the target pixels and bounds, and that a failure raised after
+      # reframing leaves the live canvas transform unchanged.
+      - name: Probe windowed targeted 2D capture
+        id: target_capture_probe
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          set +e
+          xvfb-run -a -s "-screen 0 1920x1080x24 -ac +extension GLX +render -noreset" \
+            python tests/probe_windowed_target_capture.py \
+              --godot "${{ steps.godot.outputs.path }}" \
+              --out target-capture-probe
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Report windowed target capture probe
+        if: always()
+        run: |
+          if [ -f target-capture-probe/summary.md ]; then
+            cat target-capture-probe/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "windowed target capture probe produced no summary" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload windowed target capture artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windowed-target-capture-probe
+          path: target-capture-probe
+          if-no-files-found: warn
+      - name: Gate windowed target capture probe
+        if: always()
+        run: |
+          code="${{ steps.target_capture_probe.outputs.exit_code }}"
+          if [ ! -f target-capture-probe/target-capture-probe.json ]; then
+            echo "::error::windowed target capture probe left no receipt; a crash is not a skip"
+            exit 1
+          fi
+          python tests/probe_windowed_target_capture.py --gate "${code}"

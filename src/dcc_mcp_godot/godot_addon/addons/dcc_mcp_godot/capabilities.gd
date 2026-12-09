@@ -34,6 +34,12 @@ const MAX_BATCH_COMMANDS := 100
 const TARGET_CAPTURE_FILL := 0.8
 const TARGET_CAPTURE_MIN_FRAMES := 2
 const TARGET_CAPTURE_MAX_FRAMES := 8
+# The editor's 2D viewport texture is a 2x2 placeholder on many hosts, so the
+# target is drawn into a real offscreen SubViewport for verifiable pixels.
+const TARGET_CAPTURE_DEFAULT_WIDTH := 640
+const TARGET_CAPTURE_DEFAULT_HEIGHT := 480
+const TARGET_CAPTURE_MIN_DIMENSION := 32
+const TARGET_CAPTURE_MAX_DIMENSION := 2048
 const RUNTIME_ACTIONS := [
 	"get_game_screenshot", "simulate_key", "simulate_mouse_click", "simulate_mouse_move",
 	"simulate_action", "simulate_sequence", "get_runtime_status", "get_game_scene_tree",
@@ -1136,10 +1142,13 @@ func _get_editor_screenshot(params: Dictionary) -> Dictionary:
 ## Targeted 2D capture -------------------------------------------------------
 ##
 ## Resolve a named target inside the edited scene, reframe the 2D editor canvas
-## so the target is centered and fits ~80% of the viewport, capture the editor
-## viewport, and restore the original canvas transform. The restore is guarded
-## by try/finally semantics across both success and failure: a failed capture
-## must never leave the editor reframed.
+## so the target is centered and fits ~80% of the view, and restore the original
+## canvas transform on every terminal path. The pixels come from a real offscreen
+## SubViewport that draws a duplicate of the target under the same reframe
+## transform: the editor's own 2D viewport texture is a 2x2 placeholder on many
+## hosts, so reading it back would produce a blank image that looks like a
+## success. Restricting the render target to a copy of the requested node also
+## makes the PNG contain the target alone, not the rest of the edited scene.
 
 func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	var started_usec := Time.get_ticks_usec()
@@ -1154,10 +1163,12 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	if target_path.is_empty():
 		return _error("node_path is required: the path of a Control or textured Sprite2D in the edited scene")
 	var mode_fill := clampf(float(params.get("fill", TARGET_CAPTURE_FILL)), 0.05, 0.95)
+	var width := clampi(int(params.get("width", TARGET_CAPTURE_DEFAULT_WIDTH)), TARGET_CAPTURE_MIN_DIMENSION, TARGET_CAPTURE_MAX_DIMENSION)
+	var height := clampi(int(params.get("height", TARGET_CAPTURE_DEFAULT_HEIGHT)), TARGET_CAPTURE_MIN_DIMENSION, TARGET_CAPTURE_MAX_DIMENSION)
 	if not _pending_target_capture.is_empty():
 		return _error("A targeted screenshot is already in progress on this host")
-	var viewport: SubViewport = EditorInterface.get_editor_viewport_2d()
-	if viewport == null: return _error("The 2D editor viewport is unavailable")
+	var editor_viewport: SubViewport = EditorInterface.get_editor_viewport_2d()
+	if editor_viewport == null: return _error("The 2D editor viewport is unavailable")
 	var root := EditorInterface.get_edited_scene_root()
 	if root == null: return _error("No scene is open in the editor; open the scene containing the target")
 	var target := root.get_node_or_null(NodePath(target_path))
@@ -1169,18 +1180,46 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	var mkdir_error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(checked.path.get_base_dir()))
 	if mkdir_error != OK:
 		return _error("Unable to create target screenshot directory: %s" % error_string(mkdir_error))
-	var original := viewport.get_canvas_transform()
+	var tree := _plugin.get_tree() if _plugin != null else null
+	if tree == null: return _error("The DCC-MCP plugin has no SceneTree; targeted 2D capture needs a running editor host")
+	var display_driver := DisplayServer.get_name()
+	if display_driver == "headless":
+		return _error("Targeted 2D capture requires a windowed Godot host: the '%s' display driver degrades rendering to dummy and cannot read back real pixels" % display_driver)
+	var original := editor_viewport.get_canvas_transform()
 	var frame_count := clampi(int(params.get("frame_count", TARGET_CAPTURE_MIN_FRAMES)), TARGET_CAPTURE_MIN_FRAMES, TARGET_CAPTURE_MAX_FRAMES)
-	var reframe := _target_reframe_transform(bounds, Vector2(viewport.size), mode_fill)
+	var reframe := _target_reframe_transform(bounds, Vector2(width, height), mode_fill)
+	# Draw a detached copy of the target into a real SubViewport under the same
+	# reframe transform. The copy is owned by the viewport and released when the
+	# capture finishes; the edited scene is never modified.
+	var viewport := SubViewport.new()
+	viewport.size = Vector2i(width, height)
+	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	viewport.transparent_bg = true
+	viewport.set_canvas_transform(reframe)
+	tree.root.add_child(viewport)
+	var copy := target.duplicate() as Node
+	if copy == null:
+		_free_preview_viewport(viewport)
+		return _error("Unable to duplicate the target for offscreen capture: %s" % target_path)
+	viewport.add_child(copy)
+	# Preserve the original world placement so the reframe transform computed
+	# from the original bounds also centers the copy in the offscreen render.
+	if target is Node2D:
+		(copy as Node2D).set_global_transform((target as Node2D).global_transform)
+	elif target is Control:
+		var source_rect := (target as Control).get_global_rect()
+		(copy as Control).position = source_rect.position
+		(copy as Control).size = source_rect.size
 	# All validation and error paths are above. Once the canvas is reframed the
 	# request parks in _pending_target_capture, whose finish/cancel paths always
-	# restore the original transform (the try/finally boundary).
-	# Publish the pre-reframe canvas matrix as a JSON array so callers can prove
-	# the view was restored without depending on a separate introspection tool.
+	# restore the original transform and free the viewport (try/finally).
+	# Publish the pre-reframe canvas matrix so callers can prove the editor view
+	# was restored without depending on a separate introspection tool.
 	var center_viewport := _canvas_transform_array(original)
-	viewport.set_canvas_transform(reframe)
+	editor_viewport.set_canvas_transform(reframe)
 	_pending_target_capture = {
 		"viewport": viewport,
+		"editor_viewport": editor_viewport,
 		"original": original,
 		"center_viewport": center_viewport,
 		"output": checked.path,
@@ -1188,6 +1227,13 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 		"target_type": target.get_class(),
 		"bounds": bounds,
 		"fill": mode_fill,
+		"width": width,
+		"height": height,
+		"reframe": reframe,
+		# Fault injection to fail AFTER the editor canvas was reframed, so the
+		# restore path can be measured on real hosts. Set through a project
+		# setting so the public tool contract stays unchanged.
+		"fail_after_reframe": bool(ProjectSettings.get_setting("dcc_mcp/target_capture_fail_after_reframe", false)),
 		"budget_ms": budget_ms,
 		"started_usec": started_usec,
 		"frames_target": frame_count,
@@ -1258,18 +1304,21 @@ func has_pending_target_capture() -> bool:
 
 func cancel_pending_target_capture() -> void:
 	if _pending_target_capture.is_empty(): return
-	_restore_target_canvas(_pending_target_capture)
-	_pending_target_capture = {}
+	_finish_target_capture_with_error(_pending_target_capture, "Target screenshot was cancelled")
 
 
 func _restore_target_canvas(pending: Dictionary) -> void:
 	# Idempotent: a cancel after a finish must never reapply the original
 	# transform over a later reframing request.
 	if bool(pending.get("restored", false)): return
-	var viewport = pending.get("viewport")
+	var viewport = pending.get("editor_viewport")
 	if viewport != null and is_instance_valid(viewport):
 		viewport.set_canvas_transform(pending.get("original"))
 	pending["restored"] = true
+	# Release the offscreen SubViewport that drew the target copy.
+	var offscreen = pending.get("viewport")
+	if offscreen != null and is_instance_valid(offscreen):
+		_free_preview_viewport(offscreen)
 
 
 func poll_pending_target_capture():
@@ -1277,9 +1326,15 @@ func poll_pending_target_capture():
 	if _pending_target_capture.is_empty(): return null
 	var viewport = _pending_target_capture.get("viewport")
 	if viewport == null or not is_instance_valid(viewport):
-		_restore_target_canvas(_pending_target_capture)
-		_pending_target_capture = {}
-		return null
+		return _finish_target_capture_with_error(
+			_pending_target_capture, "Target capture viewport was released before it finished rendering"
+		)
+	# The test-only failure hook fires only AFTER the editor canvas was reframed,
+	# so a measured failure genuinely exercises the restore path.
+	if bool(_pending_target_capture.get("fail_after_reframe", false)):
+		return _finish_target_capture_with_error(
+			_pending_target_capture, "Target screenshot failed after reframing (test hook)"
+		)
 	if Engine.get_process_frames() <= int(_pending_target_capture.get("created_frame")):
 		return null
 	_pending_target_capture.frames_done = int(_pending_target_capture.frames_done) + 1
@@ -1288,13 +1343,20 @@ func poll_pending_target_capture():
 	return _finish_target_capture()
 
 
+func _finish_target_capture_with_error(pending: Dictionary, message: String) -> Dictionary:
+	"""Terminal failure path: restore the editor view, release the render target."""
+	_restore_target_canvas(pending)
+	_pending_target_capture = {}
+	return _error(message)
+
+
 func _finish_target_capture() -> Dictionary:
 	var viewport: SubViewport = _pending_target_capture.get("viewport")
 	var result: Dictionary
 	# The read-back itself can fail; the restore still runs in the finally block.
 	var image: Image = viewport.get_texture().get_image()
 	if image == null:
-		result = _error("Target editor viewport image is unavailable")
+		result = _error("Target viewport image is unavailable: this host cannot read back rendered pixels")
 	else:
 		if image.get_format() != Image.FORMAT_RGBA8: image.convert(Image.FORMAT_RGBA8)
 		var pixels := image.get_data()
@@ -1343,7 +1405,8 @@ func _finish_target_capture() -> Dictionary:
 						"byte_length": pixels.size(),
 					},
 				}
-	# finally: restore the original transform on both success and failure.
+	# finally: restore the original transform and release the viewport on both
+	# success and failure.
 	_restore_target_canvas(_pending_target_capture)
 	_pending_target_capture = {}
 	return result

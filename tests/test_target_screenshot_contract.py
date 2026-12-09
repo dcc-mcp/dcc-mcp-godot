@@ -111,38 +111,59 @@ def _capabilities() -> str:
 def test_host_reframes_then_restores_on_every_terminal_path() -> None:
     source = _capabilities()
     setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
-    finish = _func(source, "_finish_target_capture(", "_execute_editor_script")
+    finish = _func(source, "_finish_target_capture(", "_finish_target_capture_with_error")
     restore = _func(source, "_restore_target_canvas(", "poll_pending_target_capture")
 
-    # The target transform is computed from bounds + viewport + fill and applied
-    # before the request is parked; the original is captured first.
-    assert "var original := viewport.get_canvas_transform()" in setup
-    assert "_target_reframe_transform(bounds, Vector2(viewport.size), mode_fill)" in setup
-    assert setup.index("var original := ") < setup.index("viewport.set_canvas_transform(reframe)")
+    # The target is drawn into a real offscreen SubViewport (the editor's own 2D
+    # viewport texture is a 2x2 placeholder) and the editor canvas is reframed.
+    assert "var viewport := SubViewport.new()" in setup
+    assert "SubViewport.UPDATE_ALWAYS" in setup
+    assert "var original := editor_viewport.get_canvas_transform()" in setup
+    assert "_target_reframe_transform(bounds, Vector2(width, height), mode_fill)" in setup
+    assert setup.index("var original := ") < setup.index(
+        "editor_viewport.set_canvas_transform(reframe)"
+    )
     assert '"__deferred_target_capture__": true' in setup
 
-    # Both terminal paths (finish, cancel) call the same idempotent restore.
+    # Both terminal paths (finish, error) call the same idempotent restore.
     assert "_restore_target_canvas(_pending_target_capture)" in finish
-    assert "_restore_target_canvas(_pending_target_capture)" in _func(
-        source, "cancel_pending_target_capture(", "_restore_target_canvas"
-    )
+    error_path = _func(source, "_finish_target_capture_with_error(", "_finish_target_capture(")
+    assert "_restore_target_canvas(pending)" in error_path
+    cancel = _func(source, "cancel_pending_target_capture(", "_restore_target_canvas")
+    assert "_finish_target_capture_with_error(" in cancel
     # Restore is idempotent so a cancel after a finish cannot overwrite a later
-    # reframe.
+    # reframe, and releases the offscreen render viewport.
     assert 'bool(pending.get("restored", false))' in restore
     assert 'viewport.set_canvas_transform(pending.get("original"))' in restore
     assert 'pending["restored"] = true' in restore
+    assert "_free_preview_viewport(offscreen)" in restore
 
 
 def test_host_restores_even_when_readback_or_staging_fails() -> None:
     # The restore is the last statement of the finish function, after every
     # success and error branch, which is the try/finally boundary.
-    finish = _func(_capabilities(), "_finish_target_capture(", "_execute_editor_script")
+    finish = _func(_capabilities(), "_finish_target_capture(", "_finish_target_capture_with_error")
     restore_pos = finish.rindex("_restore_target_canvas(_pending_target_capture)")
     assert "_error(" in finish[:restore_pos]  # an error branch exists before restore
-    assert 'result = _error("Target editor viewport image is unavailable")' in finish
+    assert 'result = _error("Target viewport image is unavailable' in finish
     assert 'result = _error("Unable to stage target screenshot pixels")' in finish
     # Only one restore in the finish path, and it is after both error branches.
     assert finish.count("_restore_target_canvas(") == 1
+
+
+def test_host_has_a_post_reframe_fault_injection_hook() -> None:
+    # The failure must fire only after the editor canvas was reframed, so the
+    # windowed lane measures a genuine restore rather than input validation.
+    source = _capabilities()
+    setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
+    poll = _func(source, "poll_pending_target_capture(", "_finish_target_capture_with_error")
+    assert '"fail_after_reframe":' in setup
+    assert 'ProjectSettings.get_setting("dcc_mcp/target_capture_fail_after_reframe"' in setup
+    assert setup.index("editor_viewport.set_canvas_transform(reframe)") < setup.index(
+        '"fail_after_reframe":'
+    )
+    assert '"fail_after_reframe"' in poll
+    assert "_finish_target_capture_with_error(" in poll
 
 
 def test_host_parks_for_real_frames_and_has_a_timeout() -> None:
@@ -199,10 +220,10 @@ def test_result_publishes_original_canvas_transform() -> None:
     assert "var center_viewport := _canvas_transform_array(original)" in setup
     assert setup.index("var original := ") < setup.index("var center_viewport :=")
     assert setup.index("var center_viewport :=") < setup.index(
-        "viewport.set_canvas_transform(reframe)"
+        "editor_viewport.set_canvas_transform(reframe)"
     )
     assert '"center_viewport": center_viewport' in setup
-    finish = _func(source, "_finish_target_capture(", "_execute_editor_script")
+    finish = _func(source, "_finish_target_capture(", "_finish_target_capture_with_error")
     assert '"center_viewport": _pending_target_capture.get("center_viewport", [])' in finish
     # The captured frame size lets the smoke test branch its pixel assertion on
     # whether this host actually renders a scene viewport image.
@@ -280,22 +301,65 @@ def test_smoke_isolates_target_scene_and_restores_shared_scene() -> None:
     assert block.index("open_scene_tool") > block.index("MissingTarget")
 
 
-def test_smoke_checks_target_pixels_in_windowed_mode() -> None:
-    smoke = (ROOT / "tests/live_godot_smoke.py").read_text(encoding="utf-8")
-    block = smoke.split("# Targeted 2D capture:", 1)[1].split("deadline = time.monotonic()", 1)[0]
-    assert "if windowed:" in block
-    # Geometry proof always runs: the target starts offscreen and its reframed
-    # bounds must project inside the captured frame.
-    assert "abs(reported_center[0]) < image_width" in block
-    assert "origin = (" in block
-    assert "projected_center[0] - half_w" in block
-    assert 'target_capture.get("capture")' in block
-    # Pixel proof runs when the host renders a real (>32px) viewport image.
-    assert "from PIL import Image" in block
-    assert "Image.open(target_capture_path)" in block
-    assert "rgb.getpixel((rgb.width // 2, rgb.height // 2))" in block
-    assert "center[0] < 200" in block
-    assert "image_width >= 32 and image_height >= 32" in block
+def test_windowed_probe_verifies_target_pixels_and_bounds() -> None:
+    # Real pixels cannot come from the headless live smoke (the editor viewport
+    # is a 2x2 placeholder), so the windowed lane owns that evidence.
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    assert "capture_target_screenshot" in probe
+    # A solid-colour target must appear at the frame centre.
+    assert "TARGET_COLOR = (255, 0, 0)" in probe
+    assert "_load_png_center(png)" in probe
+    assert "center != TARGET_COLOR" in probe
+    # The target's projected bounds must fit inside the captured frame.
+    assert "def _projected_bounds(" in probe
+    assert 'bounds["frame"]' in probe
+    assert "right > frame_w + 1e-3" in probe
+    assert "target not centered" in probe
+    # The lane renders into a real offscreen viewport at an explicit size.
+    assert '"width": WIDTH' in probe and '"height": HEIGHT' in probe
+
+
+def test_windowed_probe_measures_post_reframe_restore() -> None:
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    # Fault injection uses a project setting so the public tool schema is clean.
+    assert "dcc_mcp/target_capture_fail_after_reframe" in probe
+    # The live canvas transform is read before and after the failed call.
+    assert "before = canvas()" in probe
+    assert "after = canvas()" in probe
+    assert '"restored": before == after' in probe
+    assert "canvas not restored after failure" in probe
+    # Failure must genuinely be rejected, not silently accepted.
+    assert '"rejected": not failure["ok"]' in probe
+    assert "post-reframe failure was accepted" in probe
+
+
+def test_ci_wires_the_windowed_target_capture_probe() -> None:
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "Probe windowed targeted 2D capture" in ci
+    assert "python tests/probe_windowed_target_capture.py" in ci
+    # The lane is gated so a crash cannot be mistaken for coverage.
+    assert "Gate windowed target capture probe" in ci
+    assert "probe_windowed_target_capture.py --gate" in ci
+    assert "left no receipt; a crash is not a skip" in ci
+
+
+def test_windowed_probe_gate_is_an_allowlist() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "dcc_mcp_godot_windowed_target_probe",
+        ROOT / "tests/probe_windowed_target_capture.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # Importing the probe as a module does not run main(); it only defines helpers.
+    spec.loader.exec_module(module)
+    assert module.gate_decision("0")["outcome"] == "pass"
+    assert module.gate_decision("2")["outcome"] == "skip"
+    assert module.gate_decision("1")["outcome"] == "fail"
+    # An undocumented code (e.g. a missing interpreter) fails closed.
+    assert module.gate_decision("127")["outcome"] == "fail"
+    assert module.gate_decision("")["outcome"] == "fail"
 
 
 def test_smoke_compares_canvas_transform_on_success_and_failure() -> None:
