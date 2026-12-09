@@ -1121,7 +1121,6 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
             "properties": {
                 "project_path": {
                     "type": "string",
-                    "pattern": "^res://",
                     "maxLength": 500,
                     "default": "res://",
                 },

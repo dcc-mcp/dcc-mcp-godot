@@ -5,7 +5,8 @@ requested project-relative paths, detects which installed unit-test framework
 (GUT or gdUnit4) the project uses, launches a short-lived headless Godot child,
 and turns the framework's JUnit XML report plus its console log into a small
 structured result. No project source file is written by this module; the only
-file created outside the project is a temporary JUnit report.
+files created outside the project are a temporary JUnit report and a temporary
+console log, both kept in a dedicated temporary directory.
 """
 
 from __future__ import annotations
@@ -19,8 +20,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 # The raw engine/framework log is diagnostic, not evidence. Keep a bounded tail
-# so a pathological runner cannot flood the bridge or the agent's context.
+# so a pathological runner cannot flood the bridge or the agent's context. The
+# truncation marker is counted toward this budget, so the returned log never
+# exceeds MAX_LOG_BYTES once encoded as UTF-8.
 MAX_LOG_BYTES = 32 * 1024
+TRUNCATION_MARKER = "[... truncated ...]\n"
 MAX_FAILURE_NAME_CHARS = 300
 MAX_FAILURE_MESSAGE_CHARS = 1000
 MAX_FAILURES = 50
@@ -44,8 +48,9 @@ FRAMEWORK_MARKERS = {
 }
 FRAMEWORK_LABELS = {"gut": "GUT", "gdunit4": "gdUnit4"}
 
-# A res:// path is either the project root or a project-relative child. Reject
-# absolute paths, drive/UNC prefixes, option-looking values and traversal.
+# A project path is either ``res://`` (the connected project root), a ``res://``
+# child, or a plain path relative to that root. Reject absolute paths, drive/UNC
+# prefixes, option-looking values and traversal.
 _INVALID_PARTS = frozenset({".", ".."})
 
 
@@ -53,24 +58,26 @@ class ProjectTestError(ValueError):
     """A request that cannot produce a trustworthy test result."""
 
 
-def _validate_res_path(value: Any, label: str, *, allow_root: bool) -> str:
+def _validate_path(value: Any, label: str, *, allow_root: bool, allow_plain: bool = False) -> str:
+    """Validate a path and return its project-relative form (without res://)."""
     if not isinstance(value, str) or not value:
         raise ProjectTestError(f"{label} must be a non-empty string")
     if len(value) > 500:
         raise ProjectTestError(f"{label} exceeds the bounded length")
-    if not value.startswith("res://"):
+    prefix = ""
+    if value.startswith("res://"):
+        prefix = "res://"
+    elif not allow_plain:
         raise ProjectTestError(f"{label} must start with res://")
-    relative = value[len("res://") :]
+    relative = value[len(prefix) :]
     if "\x00" in relative or "\\" in relative or ":" in relative:
-        raise ProjectTestError(f"{label} must be a project-relative res:// path")
+        raise ProjectTestError(f"{label} must be a project-relative path")
     if relative.startswith("/") or relative.startswith("-"):
-        raise ProjectTestError(f"{label} must be a project-relative res:// path")
+        raise ProjectTestError(f"{label} must be a project-relative path")
     if not relative:
         if allow_root:
             return ""
-        raise ProjectTestError(f"{label} must name a path below res://")
-    if relative.startswith("/"):
-        raise ProjectTestError(f"{label} must be relative to the project root")
+        raise ProjectTestError(f"{label} must name a path below the project root")
     parts = relative.split("/")
     if any(part in _INVALID_PARTS or part.startswith("-") for part in parts):
         raise ProjectTestError(f"{label} may not contain traversal or option-like segments")
@@ -84,8 +91,10 @@ def validate_request(params: dict[str, Any]) -> dict[str, Any]:
     if unknown:
         raise ProjectTestError("Unknown run_project_tests parameter: " + ", ".join(sorted(unknown)))
 
-    relative_project = _validate_res_path(
-        params.get("project_path", "res://"), "project_path", allow_root=True
+    # The acceptance contract allows both ``res://`` and plain project-relative
+    # paths for project_path. test_paths stay engine resource paths (res://).
+    relative_project = _validate_path(
+        params.get("project_path", "res://"), "project_path", allow_root=True, allow_plain=True
     )
     framework = params.get("framework", "auto")
     if framework is None or framework == "":
@@ -99,7 +108,7 @@ def validate_request(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_paths, list) or len(raw_paths) > MAX_TEST_PATHS:
         raise ProjectTestError(f"test_paths must be a list of at most {MAX_TEST_PATHS} paths")
     test_paths = [
-        _validate_res_path(item, f"test_paths[{index}]", allow_root=False)
+        _validate_path(item, f"test_paths[{index}]", allow_root=False)
         for index, item in enumerate(raw_paths)
     ]
 
@@ -116,20 +125,34 @@ def validate_request(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_marker(project: Path, marker: str) -> bool:
+    candidate = project.joinpath(*marker.split("/"))
+    return candidate.is_file() and not candidate.is_symlink()
+
+
 def detect_framework(project: Path) -> str | None:
     """Return the first installed framework marker, or ``None`` when absent."""
     for name in ("gut", "gdunit4"):
         for marker in FRAMEWORK_MARKERS[name]:
-            candidate = project.joinpath(*marker.split("/"))
-            if candidate.is_file() and not candidate.is_symlink():
+            if _has_marker(project, marker):
                 return name
     return None
+
+
+def framework_installed(project: Path, framework: str) -> bool:
+    """Whether the *specific* requested framework is installed.
+
+    Detection alone is order-dependent (GUT wins over gdUnit4), which wrongly
+    rejects an explicit ``gdunit4`` choice in a project containing both addons.
+    """
+    return any(_has_marker(project, marker) for marker in FRAMEWORK_MARKERS[framework])
 
 
 def build_command(
     *, executable: str, project: Path, framework: str, test_paths: list[str], junit_path: Path
 ) -> list[str]:
     """Build the bounded headless Godot command for the detected framework.
+
     ``test_paths`` may be project-relative or already carry a ``res://`` prefix.
     """
     test_paths = [
@@ -151,6 +174,12 @@ def build_command(
         else:
             command.extend(["-gdir=res://", "-ginclude_subdirs"])
         return command
+
+    # gdUnit4 v6.2.3 CLI (GdUnitCmdTool.gd / GdUnitTestCIRunner): --add selects a
+    # suite or directory, --report-directory is the base output directory, and
+    # headless runs must opt in with --ignoreHeadlessMode. The runner writes the
+    # JUnit report into a <base>/report_<n>/ subdirectory; --report-count 1 keeps
+    # that index deterministic. Forward slashes are portable on every host.
     command = [
         executable,
         "--headless",
@@ -158,37 +187,80 @@ def build_command(
         str(project),
         "-s",
         "res://addons/gdUnit4/bin/GdUnitCmdTool.gd",
-        "--report",
-        str(junit_path),
+        "--report-directory",
+        junit_path.parent.as_posix(),
+        "--report-count",
+        "1",
+        "--ignoreHeadlessMode",
     ]
-    if test_paths:
-        command.extend("--test=" + "res://" + path for path in test_paths)
+    for path in test_paths:
+        command.extend(("--add", "res://" + path))
+    if not test_paths:
+        command.extend(("--add", "res://"))
     return command
 
 
-def _find_report(junit_path: Path) -> Path | None:
-    """Locate the produced report, tolerating GUT's timestamp suffix.
+def _report_index(path: Path) -> int:
+    """Extract the numeric suffix from a gdUnit4 ``report_<n>`` directory."""
+    match = re.search(r"report_(\d+)$", path.parent.name)
+    return int(match.group(1)) if match else 0
 
-    Some GUT versions append ``<timestamp>.xml`` to the configured file name
-    even when timestamps are disabled on the command line. Search only the
-    dedicated temporary directory and only files we named ourselves.
+
+def _find_report(junit_path: Path, framework: str) -> Path | None:
+    """Locate the produced report for the requested framework.
+
+    GUT writes the configured file directly (some versions add a timestamp
+    suffix). gdUnit4 writes ``<report-directory>/report_<n>/results.xml``.
+    Search only the dedicated temporary directory and only our own file names.
     """
     if junit_path.is_file():
         return junit_path
+    if framework == "gdunit4":
+        candidates = sorted(
+            junit_path.parent.glob("report_*/results.xml"), key=_report_index, reverse=True
+        )
+        return candidates[0] if candidates else None
     candidates = sorted(junit_path.parent.glob(junit_path.stem + "*.xml"))
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _bounded_log(text: str) -> tuple[str, bool]:
-    """Keep at most MAX_LOG_BYTES of UTF-8, preferring the tail of the log."""
+def _bounded_log(text: str, limit: int = MAX_LOG_BYTES) -> tuple[str, bool]:
+    """Keep at most ``limit`` bytes of UTF-8, preferring the tail of the log.
+
+    The truncation marker is part of the budget: a truncated result is never
+    larger than an untruncated one.
+    """
     data = text.encode("utf-8", errors="replace")
-    if len(data) <= MAX_LOG_BYTES:
+    if len(data) <= limit:
         return text, False
-    tail = data[-MAX_LOG_BYTES:].decode("utf-8", errors="replace")
+    budget = limit - len(TRUNCATION_MARKER.encode("utf-8"))
+    tail = data[-budget:].decode("utf-8", errors="replace")
     # Drop a possibly split leading codepoint for a clean UTF-8 boundary.
     if tail.startswith("�"):
         tail = tail[1:]
-    return "[... truncated ...]\n" + tail, True
+    return TRUNCATION_MARKER + tail, True
+
+
+def _read_log_tail(path: Path, limit: int) -> tuple[str, bool]:
+    """Read the bounded tail of a file, applying the same marker as ``_bounded_log``.
+
+    The caller keeps the child's full output on disk rather than in adapter
+    memory; this reads back only what is returned. When the file is larger than
+    ``limit`` we know output was dropped, so we reserve room for the marker and
+    read only the remaining budget from the tail.
+    """
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        if size > limit:
+            budget = limit - len(TRUNCATION_MARKER.encode("utf-8"))
+            stream.seek(size - budget)
+            text = stream.read(budget).decode("utf-8", errors="replace")
+            # Drop a possibly split leading codepoint for a clean UTF-8 boundary.
+            if text.startswith("�"):
+                text = text[1:]
+            return TRUNCATION_MARKER + text, True
+        data = stream.read(limit)
+    return _bounded_log(data.decode("utf-8", errors="replace"), limit)
 
 
 def _text_attr(value: str | None, limit: int) -> str:
@@ -319,14 +391,14 @@ def run_project_tests(
         raise ProjectTestError("Godot executable is not available to this adapter")
 
     framework = request["framework"]
-    detected = detect_framework(project)
     if framework == "auto":
+        detected = detect_framework(project)
         if detected is None:
             raise ProjectTestError(
                 "No supported unit-test framework is installed; add GUT or gdUnit4 addons"
             )
         framework = detected
-    elif framework != detected:
+    elif not framework_installed(project, framework):
         raise ProjectTestError(
             f"Requested framework {FRAMEWORK_LABELS[framework]} is not installed in this project"
         )
@@ -339,6 +411,7 @@ def run_project_tests(
     runner = run or subprocess.run
     with tempfile.TemporaryDirectory(prefix="dcc-mcp-godot-tests-") as temp_dir:
         junit_path = Path(temp_dir) / "results.xml"
+        log_path = Path(temp_dir) / "console.log"
         command = build_command(
             executable=executable,
             project=project,
@@ -346,37 +419,32 @@ def run_project_tests(
             test_paths=request["test_paths"],
             junit_path=junit_path,
         )
-        try:
-            completed = runner(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                timeout=request["timeout_seconds"],
-                check=False,
-                text=True,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise ProjectTestError(
-                f"Headless {FRAMEWORK_LABELS[framework]} run timed out after "
-                f"{request['timeout_seconds']} seconds"
-            ) from error
-        except OSError as error:
-            raise ProjectTestError("Could not start the headless Godot process") from error
+        # Redirect the child's combined output to a temporary file. The OS, not
+        # adapter memory, holds a pathological runner's full output; we only
+        # ever read a bounded trailing slice back.
+        with log_path.open("wb") as log_sink:
+            try:
+                completed = runner(
+                    command,
+                    stdout=log_sink,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    timeout=request["timeout_seconds"],
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ProjectTestError(
+                    f"Headless {FRAMEWORK_LABELS[framework]} run timed out after "
+                    f"{request['timeout_seconds']} seconds"
+                ) from error
+            except OSError as error:
+                raise ProjectTestError("Could not start the headless Godot process") from error
 
-        raw_log = completed.stdout or ""
-        if isinstance(raw_log, bytes):
-            raw_log = raw_log.decode("utf-8", errors="replace")
-        log, truncated = _bounded_log(raw_log)
-        report = _find_report(junit_path)
+        log, truncated = _read_log_tail(log_path, MAX_LOG_BYTES)
+        report = _find_report(junit_path, framework)
         if report is None:
             raise ProjectTestError("Test framework produced no JUnit XML report")
-        try:
-            summary = parse_junit(report)
-        except ProjectTestError:
-            # A non-zero exit with no parseable report is a framework/bootstrap
-            # failure. Surface it explicitly instead of claiming zero-test success.
-            raise
+        summary = parse_junit(report)
 
     framework_label = FRAMEWORK_LABELS[framework]
     failed_count = summary["failed"] + summary["errors"]

@@ -14,10 +14,13 @@ import pytest
 
 from dcc_mcp_godot.project_tests import (
     MAX_LOG_BYTES,
+    TRUNCATION_MARKER,
     ProjectTestError,
     _bounded_log,
+    _find_report,
     build_command,
     detect_framework,
+    framework_installed,
     parse_junit,
     run_project_tests,
     validate_request,
@@ -45,17 +48,35 @@ GUT_XML_PASS = """<?xml version="1.0" encoding="UTF-8"?>
 </testsuites>
 """
 
+# gdUnit4 v6.2.3 root summary carries tests/failures/skipped but no errors attr.
+GDUNIT_XML = """<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites id="x" name="report_1" tests="2" failures="1" skipped="0" flaky="0" time="0.5">
+  <testsuite id="0" name="res://test/test_math.gd" tests="2" failures="1"
+             errors="0" skipped="0" flaky="0">
+    <testcase name="test_add" classname="res://test/test_math.gd" time="0.001"></testcase>
+    <testcase name="test_subtract" classname="res://test/test_math.gd" time="0.002">
+      <failure message="FAILED: res://test/test_math.gd:12" type="FAILURE"
+      >expected 1 but was 2</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"""
 
-def _make_project(tmp_path: Path, framework="gut") -> dict[str, str]:
+
+def _make_project(tmp_path: Path, framework="gut", *, both=False) -> dict[str, str]:
     project = tmp_path / "project"
     (project / "test").mkdir(parents=True)
     (project / "test" / "test_math.gd").write_text("extends GutTest\n", encoding="utf-8")
-    if framework == "gdunit4":
+    if framework == "gdunit4" or both:
         marker = project / "addons" / "gdUnit4" / "bin" / "GdUnitCmdTool.gd"
     else:
         marker = project / "addons" / "gut" / "gut_cmdln.gd"
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("", encoding="utf-8")
+    if both:
+        gut = project / "addons" / "gut" / "gut_cmdln.gd"
+        gut.parent.mkdir(parents=True, exist_ok=True)
+        gut.write_text("", encoding="utf-8")
     executable = tmp_path / "godot"
     executable.write_text("", encoding="utf-8")
     return {
@@ -65,19 +86,24 @@ def _make_project(tmp_path: Path, framework="gut") -> dict[str, str]:
     }
 
 
-def _run_writing(xml: str, exit_code: int = 0, *, log: str = "ok\n"):
+def _run_writing(xml: str, exit_code: int = 0, *, log: str = "ok\n", framework="gut"):
     def fake(command, **kwargs):
-        # The JUnit path is the -gjunit_xml_file= argument (GUT) or the value
-        # after --report (gdUnit4).
+        # GUT writes the configured file; gdUnit4 writes into report_1/results.xml.
         target = None
         for index, arg in enumerate(command):
             if arg.startswith("-gjunit_xml_file="):
                 target = Path(arg.split("=", 1)[1])
-            elif arg == "--report" and index + 1 < len(command):
-                target = Path(command[index + 1])
+            elif arg == "--report-directory" and index + 1 < len(command):
+                target = Path(command[index + 1]) / "report_1" / "results.xml"
         if target is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(xml, encoding="utf-8")
-        return subprocess.CompletedProcess(command, exit_code, stdout=log)
+        # The adapter redirects the child's combined output to a file sink so a
+        # pathological runner never accumulates in adapter memory; emulate that.
+        sink = kwargs.get("stdout")
+        if sink is not None and hasattr(sink, "write"):
+            sink.write(log.encode("utf-8"))
+        return subprocess.CompletedProcess(command, exit_code)
 
     return fake
 
@@ -93,13 +119,25 @@ def test_validate_request_defaults():
     assert result["timeout_seconds"] == 120
 
 
+def test_validate_request_accepts_plain_relative_project_path():
+    # The acceptance contract allows both res:// and plain project-relative
+    # paths for project_path; both normalize to the same relative form.
+    result = validate_request({"project_path": "nested/project"})
+    assert result["project_relative"] == "nested/project"
+    assert validate_request({"project_path": "res://nested/project"})["project_relative"] == (
+        "nested/project"
+    )
+
+
 def test_validate_request_rejects_bad_paths_and_params():
     with pytest.raises(ProjectTestError, match="traversal"):
         validate_request({"project_path": "res://../secret"})
-    with pytest.raises(ProjectTestError, match="res://"):
+    with pytest.raises(ProjectTestError, match="project-relative"):
         validate_request({"project_path": "/abs/path"})
     with pytest.raises(ProjectTestError, match="test_paths"):
         validate_request({"test_paths": "res://test.gd"})
+    with pytest.raises(ProjectTestError, match="res://"):
+        validate_request({"test_paths": ["test.gd"]})
     with pytest.raises(ProjectTestError, match="Unknown"):
         validate_request({"bogus": 1})
     with pytest.raises(ProjectTestError, match="framework"):
@@ -117,6 +155,19 @@ def test_detect_framework_none(tmp_path):
     project = tmp_path / "empty"
     project.mkdir()
     assert detect_framework(project) is None
+
+
+def test_framework_installed_checks_each_framework_independently(tmp_path):
+    # In a dual-framework project auto-detection still prefers GUT, but an
+    # explicit gdunit4 choice must recognize its own installed addon.
+    context = _make_project(tmp_path, both=True)
+    project = Path(context["project_path"])
+    assert detect_framework(project) == "gut"
+    assert framework_installed(project, "gdunit4") is True
+    assert framework_installed(project, "gut") is True
+    gdunit = _make_project(tmp_path / "only-gdunit", framework="gdunit4")
+    assert framework_installed(Path(gdunit["project_path"]), "gdunit4") is True
+    assert framework_installed(Path(gdunit["project_path"]), "gut") is False
 
 
 def test_build_command_contains_headless_and_bounded_flags(tmp_path):
@@ -144,6 +195,36 @@ def test_build_command_contains_headless_and_bounded_flags(tmp_path):
     assert "-ginclude_subdirs" in command_all
 
 
+def test_build_gdunit4_command_uses_upstream_flags(tmp_path):
+    context = _make_project(tmp_path, framework="gdunit4")
+    junit = tmp_path / "results.xml"
+    command = build_command(
+        executable=context["executable"],
+        project=Path(context["project_path"]),
+        framework="gdunit4",
+        test_paths=["res://test/test_math.gd", "res://test/test_extra.gd"],
+        junit_path=junit,
+    )
+    # v6.2.3 uses --add / --report-directory / --ignoreHeadlessMode; the old
+    # --report and --test= flags are not accepted by the upstream CLI.
+    assert "--report" not in command
+    assert not any(arg.startswith("--test=") for arg in command)
+    assert command[command.index("--report-directory") + 1] == junit.parent.as_posix()
+    assert command[command.index("--report-count") + 1] == "1"
+    assert "--ignoreHeadlessMode" in command
+    assert command.count("--add") == 2
+    assert "res://test/test_math.gd" in command
+    assert "res://test/test_extra.gd" in command
+    command_all = build_command(
+        executable=context["executable"],
+        project=Path(context["project_path"]),
+        framework="gdunit4",
+        test_paths=[],
+        junit_path=junit,
+    )
+    assert command_all[command_all.index("--add") + 1] == "res://"
+
+
 # --- JUnit parsing and log bounds -----------------------------------------
 
 
@@ -159,16 +240,36 @@ def test_parse_junit_counts_and_failed_assertions(tmp_path):
     assert "Expected 1 but was 2" in summary["failures"][0]["message"]
 
 
+def test_parse_gdunit4_junit_report(tmp_path):
+    report = tmp_path / "report_1" / "results.xml"
+    report.parent.mkdir()
+    report.write_text(GDUNIT_XML, encoding="utf-8")
+    summary = parse_junit(report)
+    assert summary["total"] == 2
+    assert summary["passed"] == 1
+    assert summary["failed"] == 1
+    assert summary["failures"][0]["name"] == "test_subtract"
+    assert "expected 1 but was 2" in summary["failures"][0]["message"]
+
+
 def test_parse_junit_missing_report(tmp_path):
     with pytest.raises(ProjectTestError, match="no JUnit"):
         parse_junit(tmp_path / "missing.xml")
 
 
-def test_bounded_log_keeps_tail():
+def test_find_report_locates_gdunit4_subdirectory(tmp_path):
+    report = tmp_path / "report_3" / "results.xml"
+    report.parent.mkdir()
+    report.write_text(GDUNIT_XML, encoding="utf-8")
+    junit = tmp_path / "results.xml"
+    assert _find_report(junit, "gdunit4") == report
+
+
+def test_bounded_log_keeps_tail_within_budget():
     log, truncated = _bounded_log("A" * (MAX_LOG_BYTES + 100))
     assert truncated
-    assert len(log.encode("utf-8")) > MAX_LOG_BYTES  # marker + tail
-    assert "truncated" in log
+    assert log.startswith(TRUNCATION_MARKER)
+    assert len(log.encode("utf-8")) <= MAX_LOG_BYTES  # marker counted in budget
     short, flag = _bounded_log("hello")
     assert short == "hello" and not flag
 
@@ -203,6 +304,35 @@ def test_run_reports_pass(tmp_path):
     assert result["total"] == 1
 
 
+def test_run_explicit_gdunit4_in_dual_framework_project(tmp_path):
+    context = _make_project(tmp_path, both=True)
+    result = run_project_tests(
+        {"project_path": "res://", "framework": "gdunit4"},
+        context,
+        run=_run_writing(GDUNIT_XML, framework="gdunit4"),
+    )
+    assert result["framework"] == "gdunit4"
+    assert result["success"] is False
+    assert result["failed"] == 1
+    assert [f["name"] for f in result["failures"]] == ["test_subtract"]
+
+
+def test_run_accepts_plain_relative_project_path(tmp_path):
+    # The host context stays at the root; a plain project_path is resolved
+    # relative to it, exactly like a res://-prefixed one.
+    context = _make_project(tmp_path)
+    nested = Path(context["project_path"]) / "nested"
+    (nested / "addons" / "gut").mkdir(parents=True)
+    (nested / "addons" / "gut" / "gut_cmdln.gd").write_text("", encoding="utf-8")
+    result = run_project_tests(
+        {"project_path": "nested"},
+        context,
+        run=_run_writing(GUT_XML_PASS),
+    )
+    assert result["project_path"] == "res://nested"
+    assert result["success"] is True
+
+
 def test_run_bounds_console_log(tmp_path):
     context = _make_project(tmp_path)
     huge = "x" * (MAX_LOG_BYTES + 500)
@@ -210,7 +340,8 @@ def test_run_bounds_console_log(tmp_path):
         {"project_path": "res://"}, context, run=_run_writing(GUT_XML_PASS, log=huge)
     )
     assert result["log_truncated"] is True
-    assert len(result["log"].encode("utf-8")) < MAX_LOG_BYTES + 200
+    assert result["log"].startswith(TRUNCATION_MARKER)
+    assert len(result["log"].encode("utf-8")) <= MAX_LOG_BYTES
 
 
 def test_run_rejects_missing_framework(tmp_path):
