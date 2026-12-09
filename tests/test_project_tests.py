@@ -18,6 +18,7 @@ from dcc_mcp_godot.project_tests import (
     ProjectTestError,
     _bounded_log,
     _find_report,
+    _read_log_tail,
     build_command,
     detect_framework,
     framework_installed,
@@ -102,7 +103,7 @@ def _run_writing(xml: str, exit_code: int = 0, *, log: str = "ok\n", framework="
         # pathological runner never accumulates in adapter memory; emulate that.
         sink = kwargs.get("stdout")
         if sink is not None and hasattr(sink, "write"):
-            sink.write(log.encode("utf-8"))
+            sink.write(log if isinstance(log, bytes) else log.encode("utf-8"))
         return subprocess.CompletedProcess(command, exit_code)
 
     return fake
@@ -274,6 +275,35 @@ def test_bounded_log_keeps_tail_within_budget():
     assert short == "hello" and not flag
 
 
+def test_bounded_log_non_utf8_stays_within_budget():
+    # Invalid bytes decode to U+FFFD, which re-encodes to three bytes; bounding
+    # the raw byte count alone would blow past the limit.
+    text = "\udcff" * (MAX_LOG_BYTES + 100)
+    log, truncated = _bounded_log(text)
+    assert truncated
+    assert log.startswith(TRUNCATION_MARKER)
+    assert len(log.encode("utf-8", errors="replace")) <= MAX_LOG_BYTES
+
+
+def test_read_log_tail_non_utf8_stays_within_budget(tmp_path):
+    # Reproduces the reviewer case: a non-UTF-8 log just over 32 KiB previously
+    # returned ~96 KiB after replacement-character expansion.
+    path = tmp_path / "console.log"
+    path.write_bytes(b"\xff" * (MAX_LOG_BYTES + 1))
+    log, truncated = _read_log_tail(path, MAX_LOG_BYTES)
+    assert truncated
+    assert log.startswith(TRUNCATION_MARKER)
+    assert len(log.encode("utf-8", errors="replace")) <= MAX_LOG_BYTES
+
+
+def test_read_log_tail_small_file_untouched(tmp_path):
+    path = tmp_path / "console.log"
+    path.write_bytes(b"hello\n")
+    log, truncated = _read_log_tail(path, MAX_LOG_BYTES)
+    assert log == "hello\n"
+    assert truncated is False
+
+
 # --- full run semantics ----------------------------------------------------
 
 
@@ -342,6 +372,17 @@ def test_run_bounds_console_log(tmp_path):
     assert result["log_truncated"] is True
     assert result["log"].startswith(TRUNCATION_MARKER)
     assert len(result["log"].encode("utf-8")) <= MAX_LOG_BYTES
+
+
+def test_run_bounds_non_utf8_console_log(tmp_path):
+    context = _make_project(tmp_path)
+    huge = b"\xff" * (MAX_LOG_BYTES + 500)
+    result = run_project_tests(
+        {"project_path": "res://"}, context, run=_run_writing(GUT_XML_PASS, log=huge)
+    )
+    assert result["log_truncated"] is True
+    assert result["log"].startswith(TRUNCATION_MARKER)
+    assert len(result["log"].encode("utf-8", errors="replace")) <= MAX_LOG_BYTES
 
 
 def test_run_rejects_missing_framework(tmp_path):

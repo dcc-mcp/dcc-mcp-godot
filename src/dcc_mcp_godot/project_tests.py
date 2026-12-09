@@ -224,8 +224,28 @@ def _find_report(junit_path: Path, framework: str) -> Path | None:
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _fitted_tail(text: str, budget: int) -> str:
+    """Return the tail of ``text`` whose UTF-8 re-encoding fits in ``budget`` bytes.
+
+    Invalid bytes decode into ``U+FFFD``, which occupies three bytes when
+    re-encoded, so the byte bound must be applied to the encoded form rather
+    than to the raw byte count. Slicing encoded bytes can split a leading
+    codepoint; stray replacement characters are dropped until the tail fits.
+    """
+    if budget <= 0:
+        return ""
+    data = text.encode("utf-8", errors="replace")
+    tail = data[-budget:].decode("utf-8", errors="replace")
+    # A cut through a multi-byte sequence leaves stray continuation bytes that
+    # each decode to a three-byte U+FFFD. Drop leading replacement characters
+    # until the re-encoded form genuinely fits the budget.
+    while tail and len(tail.encode("utf-8", errors="replace")) > budget:
+        tail = tail[1:]
+    return tail
+
+
 def _bounded_log(text: str, limit: int = MAX_LOG_BYTES) -> tuple[str, bool]:
-    """Keep at most ``limit`` bytes of UTF-8, preferring the tail of the log.
+    """Keep at most ``limit`` encoded bytes of UTF-8, preferring the log tail.
 
     The truncation marker is part of the budget: a truncated result is never
     larger than an untruncated one.
@@ -234,31 +254,27 @@ def _bounded_log(text: str, limit: int = MAX_LOG_BYTES) -> tuple[str, bool]:
     if len(data) <= limit:
         return text, False
     budget = limit - len(TRUNCATION_MARKER.encode("utf-8"))
-    tail = data[-budget:].decode("utf-8", errors="replace")
-    # Drop a possibly split leading codepoint for a clean UTF-8 boundary.
-    if tail.startswith("�"):
-        tail = tail[1:]
-    return TRUNCATION_MARKER + tail, True
+    return TRUNCATION_MARKER + _fitted_tail(text, budget), True
 
 
 def _read_log_tail(path: Path, limit: int) -> tuple[str, bool]:
     """Read the bounded tail of a file, applying the same marker as ``_bounded_log``.
 
     The caller keeps the child's full output on disk rather than in adapter
-    memory; this reads back only what is returned. When the file is larger than
-    ``limit`` we know output was dropped, so we reserve room for the marker and
-    read only the remaining budget from the tail.
+    memory; this reads back only what is returned. The bound is enforced on the
+    decoded-then-re-encoded bytes: raw invalid bytes expand to a three-byte
+    replacement character, so bounding the raw byte count is not sufficient.
     """
     size = path.stat().st_size
+    budget = max(0, limit - len(TRUNCATION_MARKER.encode("utf-8")))
     with path.open("rb") as stream:
         if size > limit:
-            budget = limit - len(TRUNCATION_MARKER.encode("utf-8"))
-            stream.seek(size - budget)
+            # Raw bytes never need *fewer* encoded bytes than their own count
+            # (invalid bytes expand, valid UTF-8 keeps its length), so reading
+            # ``budget`` raw bytes is enough to fill the encoded budget.
+            stream.seek(max(0, size - budget))
             text = stream.read(budget).decode("utf-8", errors="replace")
-            # Drop a possibly split leading codepoint for a clean UTF-8 boundary.
-            if text.startswith("�"):
-                text = text[1:]
-            return TRUNCATION_MARKER + text, True
+            return TRUNCATION_MARKER + _fitted_tail(text, budget), True
         data = stream.read(limit)
     return _bounded_log(data.decode("utf-8", errors="replace"), limit)
 
