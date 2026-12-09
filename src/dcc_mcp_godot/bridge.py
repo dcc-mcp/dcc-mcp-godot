@@ -11,9 +11,21 @@ import secrets
 import threading
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from pathlib import Path
 from typing import Any, Protocol
 
 from dcc_mcp_core.bridge import BridgeConnectionError, BridgeRpcError, BridgeTimeoutError, DccBridge
+
+from .bridge_auth import (
+    TOKEN_ENV,
+    TOKEN_HELLO_FIELD,
+    default_token_file,
+    generate_token,
+    load_or_create_token,
+    revoke_token_file,
+    token_matches,
+    write_token_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +186,61 @@ class GodotDccBridge(DccBridge):
         self._commit_guards: dict[str, _GuardedSendState | HostCommitGuard] = {}
         self._commit_guards_lock = threading.Lock()
         self._peer_message_limits: dict[Any, int] = {}
+        self._auth_lock = threading.Lock()
+        # Three states: DISABLED lets any peer connect (operator opted out),
+        # REVOKED refuses every peer until a token is installed, and a string
+        # requires that exact token in the hello message.
+        self._auth_token: str | None | object = self._AUTH_DISABLED
+        self._authenticated_peers: set[Any] = set()
+
+    _AUTH_DISABLED = object()
+    _AUTH_REVOKED = object()
+
+    def set_auth_token(self, token: str | object | None) -> None:
+        """Install the active token, revoking established sessions.
+
+        Rotation replaces the token and drops authenticated peers so an already
+        connected editor must re-authenticate with the new credential. Passing
+        ``None`` revokes authentication entirely: the bridge then refuses every
+        connection until a new token is installed. Passing the internal
+        ``_AUTH_DISABLED`` sentinel disables authentication (operator opt-out).
+        """
+        with self._auth_lock:
+            if token is self._AUTH_DISABLED or token is self._AUTH_REVOKED:
+                self._auth_token = token
+            else:
+                self._auth_token = token or self._AUTH_REVOKED
+            self._authenticated_peers.clear()
+
+    def requires_auth(self) -> bool:
+        with self._auth_lock:
+            return self._auth_token not in (self._AUTH_DISABLED,)
+
+    def _hello_is_authenticated(self, message: dict[str, Any]) -> bool:
+        with self._auth_lock:
+            expected = self._auth_token
+        if expected is self._AUTH_DISABLED:
+            return True
+        if expected is self._AUTH_REVOKED:
+            return False
+        return token_matches(message.get(TOKEN_HELLO_FIELD), expected)
+
+    async def _reject_unauthenticated(self, ws: Any, reason: str) -> None:
+        """Send a one-shot rejection and close the unauthenticated socket."""
+        try:
+            await self._send_bounded(
+                json.dumps(
+                    {"type": "auth_required", "reason": reason, "authorized": False},
+                    separators=(",", ":"),
+                ),
+                ws,
+            )
+        except Exception:  # pragma: no cover - peer already gone
+            pass
+        try:
+            await ws.close()
+        except Exception:  # pragma: no cover - peer already gone
+            pass
 
     def call_with_commit_guard(
         self,
@@ -369,6 +436,8 @@ class GodotDccBridge(DccBridge):
             limit = LEGACY_BRIDGE_MESSAGE_BYTES
         self._peer_message_limits[ws] = limit
         await super()._handle_hello(message, ws)
+        with self._auth_lock:
+            self._authenticated_peers.add(ws)
 
     @staticmethod
     def _guarded_request_digest(message: dict[str, Any]) -> str:
@@ -379,12 +448,34 @@ class GodotDccBridge(DccBridge):
         try:
             message = json.loads(raw)
         except (TypeError, ValueError):
+            if not self._peer_is_authenticated(ws):
+                await self._reject_unauthenticated(ws, "invalid_message")
+                return
             await super()._dispatch(raw, ws)
             return
-        if message.get("type") != "commit_intent":
+        message_type = message.get("type") if isinstance(message, dict) else None
+        if message_type == "hello":
+            if not self._hello_is_authenticated(message):
+                await self._reject_unauthenticated(ws, "invalid_token")
+                return
+            await self._handle_hello(message, ws)
+            return
+        if not self._peer_is_authenticated(ws):
+            await self._reject_unauthenticated(ws, "hello_required")
+            return
+        if message_type != "commit_intent":
             await super()._dispatch(raw, ws)
             return
         await self._handle_commit_intent(message, ws)
+
+    def _peer_is_authenticated(self, ws: Any) -> bool:
+        with self._auth_lock:
+            current = self._auth_token
+            if current is self._AUTH_DISABLED:
+                return True
+            if current is self._AUTH_REVOKED:
+                return False
+            return ws in self._authenticated_peers
 
     async def _handle_commit_intent(self, message: dict[str, Any], ws: Any) -> None:
         expected_keys = {"type", "guard_id", "request_id", "request_digest"}
@@ -463,6 +554,8 @@ class GodotDccBridge(DccBridge):
         try:
             await super()._handle_dcc(ws)
         finally:
+            with self._auth_lock:
+                self._authenticated_peers.discard(ws)
             self._peer_message_limits.pop(ws, None)
             disconnected: list[tuple[str, _GuardedSendState]] = []
             with self._commit_guards_lock:
@@ -529,17 +622,32 @@ class GodotDccBridge(DccBridge):
 
 
 def get_bridge() -> DccBridge:
-    """Return the process-wide bridge, creating it without starting it."""
+    """Return the process-wide bridge, creating it without starting it.
+
+    Unless an operator explicitly opts out with an empty ``DCC_MCP_GODOT_BRIDGE_TOKEN``,
+    a token is generated on first use and shared with the editor through an
+    owner-only file. The editor reads the same file, so no secret is passed on a
+    command line or stored in project files.
+    """
     global _bridge
     with _lock:
         if _bridge is None:
             port = int(os.environ.get("DCC_MCP_GODOT_BRIDGE_PORT", "3847"))
-            _bridge = GodotDccBridge(
+            instance = GodotDccBridge(
                 host="127.0.0.1",
                 port=port,
                 timeout=float(os.environ.get("DCC_MCP_GODOT_BRIDGE_TIMEOUT", "60")),
                 server_name="dcc-mcp-godot",
             )
+            configured = os.environ.get(TOKEN_ENV)
+            if configured is None:
+                token = load_or_create_token(default_token_file())
+            elif configured:
+                token = configured
+            else:
+                token = instance._AUTH_DISABLED
+            instance.set_auth_token(token)
+            _bridge = instance
             os.environ.setdefault("DCC_MCP_GODOT_BRIDGE_URL", f"ws://127.0.0.1:{port}")
         return _bridge
 
@@ -556,6 +664,31 @@ def stop_bridge() -> None:
         bridge, _bridge = _bridge, None
     if bridge is not None:
         bridge.disconnect()
+
+
+def rotate_bridge_token(path: Path | None = None) -> str:
+    """Mint a new token, persist it, and revoke all current bridge sessions.
+
+    Returns the new token so callers that manage distribution can hand it out.
+    The running bridge (if any) is updated in place so the change takes effect
+    without a restart.
+    """
+    target = path or default_token_file()
+    token = generate_token()
+    write_token_file(target, token)
+    running = _bridge
+    if isinstance(running, GodotDccBridge):
+        running.set_auth_token(token)
+    return token
+
+
+def revoke_bridge_token(path: Path | None = None) -> bool:
+    """Delete the token file and refuse all bridge connections until rotated."""
+    removed = revoke_token_file(path or default_token_file())
+    running = _bridge
+    if isinstance(running, GodotDccBridge):
+        running.set_auth_token(None)
+    return removed
 
 
 def call_host(

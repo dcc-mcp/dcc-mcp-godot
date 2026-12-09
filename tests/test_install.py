@@ -541,3 +541,16 @@ def test_install_addon_copies_packaged_plugin(tmp_path: Path):
 def test_install_addon_requires_godot_project(tmp_path: Path):
     with pytest.raises(ValueError, match="project.godot"):
         install_addon(tmp_path)
+
+
+def test_install_addon_writes_a_verifiable_manifest(tmp_path: Path):
+    from dcc_mcp_godot import addon_manifest
+
+    (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
+
+    destination = install_addon(tmp_path)
+    document = addon_manifest.load_manifest(destination)
+    assert document is not None
+    report = addon_manifest.verify_manifest(destination, document)
+    assert report["ok"] is True
+    assert report["verified_files"] > 0

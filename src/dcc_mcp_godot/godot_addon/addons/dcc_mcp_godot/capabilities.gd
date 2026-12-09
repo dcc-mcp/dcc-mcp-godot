@@ -228,6 +228,7 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"get_export_info": return _get_export_info()
 		"get_export_job_context": return _get_export_job_context()
 		"get_project_test_context": return _get_project_test_context()
+		"verify_addon_integrity": return _verify_addon_integrity(params)
 		"create_fire_vfx": return _create_fire_vfx(params)
 		"create_dynamic_fire_vfx": return _create_vfx_node(params, false)
 		"create_spell_projectile": return _create_vfx_node(params, true)
@@ -319,7 +320,7 @@ func _uid_to_path(params: Dictionary) -> Dictionary:
 
 
 func _path_to_uid(params: Dictionary) -> Dictionary:
-	var path_error := _validated_path(params.get("path", ""), [])
+	var path_error := _validated_path(params.get("path", ""), [], false)
 	if path_error.has("error"):
 		return _error(path_error.error)
 	var uid := ResourceLoader.get_resource_uid(path_error.path)
@@ -1906,6 +1907,61 @@ func _get_project_test_context() -> Dictionary:
 		"executable": OS.get_executable_path(), "engine_version": Engine.get_version_info().string}
 
 
+func _verify_addon_integrity(params: Dictionary) -> Dictionary:
+	# In-editor verifier: compare every addon file's SHA-256 against the release
+	# manifest shipped with the addon. Verification is fail-closed: a missing or
+	# malformed manifest, a missing/extra file, or a digest mismatch is reported
+	# as an error so a caller can refuse to update. Signature verification (HMAC)
+	# is authoritative on the Python side; this host check always reports whether
+	# a signature is present so policy can require one.
+	for field in params:
+		if field not in ["require_signature"]: return _error("Unsupported addon integrity field: %s" % field)
+	if params.has("require_signature") and not params.require_signature is bool:
+		return _error("require_signature must be a boolean")
+	var require_signature := bool(params.get("require_signature", false))
+	var addon_dir := "res://addons/dcc_mcp_godot"
+	var manifest_path := addon_dir + "/.dcc-mcp-manifest.json"
+	var manifest_file := FileAccess.open(manifest_path, FileAccess.READ)
+	if manifest_file == null: return _error("Addon integrity manifest is missing")
+	if manifest_file.get_length() > 1048576: return _error("Addon integrity manifest exceeds bounded size")
+	var parsed = JSON.parse_string(manifest_file.get_as_text())
+	manifest_file.close()
+	if not parsed is Dictionary: return _error("Addon integrity manifest is malformed")
+	var manifest: Dictionary = parsed
+	if int(manifest.get("schema", -1)) != 1 or str(manifest.get("algorithm", "")) != "sha256":
+		return _error("Addon integrity manifest uses an unsupported schema")
+	var declared = manifest.get("files", {})
+	if not declared is Dictionary: return _error("Addon integrity manifest file table is invalid")
+	var signed := bool(manifest.get("signed", false))
+	if require_signature and not signed: return _error("Addon integrity manifest is unsigned")
+	var problems: Array[String] = []
+	var verified := 0
+	# Detect files added after the release manifest was signed. Skip the manifest
+	# itself: it is derived content, not part of the declared file table.
+	for present in _collect_files(addon_dir, []):
+		var rel := present.trim_prefix(addon_dir + "/")
+		if rel == ".dcc-mcp-manifest.json": continue
+		if not declared.has(rel): problems.append("unexpected:%s" % rel)
+	for name in declared.keys():
+		var key := str(name)
+		var expected := str(declared[key])
+		if not expected.begins_with("sha256:"):
+			problems.append("invalid_digest:%s" % key)
+			continue
+		var file_path := addon_dir.path_join(key)
+		if not FileAccess.file_exists(file_path):
+			problems.append("missing:%s" % key)
+			continue
+		var actual := FileAccess.get_sha256(file_path)
+		if actual.is_empty() or not "sha256:%s" % actual == expected:
+			problems.append("digest_mismatch:%s" % key)
+			continue
+		verified += 1
+	if not problems.is_empty():
+		return {"ok": false, "signed": signed, "verified_files": verified, "problems": problems}
+	return {"ok": true, "signed": signed, "verified_files": verified, "problems": []}
+
+
 func _get_export_info() -> Dictionary:
 	var presets := _list_export_presets()
 	return {"project": ProjectSettings.get_setting("application/config/name", ""), "version": ProjectSettings.get_setting("application/config/version", ""), "presets": presets.presets, "executable": OS.get_executable_path()}
@@ -2029,6 +2085,8 @@ func _create_vfx_node(params: Dictionary, projectile: bool) -> Dictionary:
 func _new_vfx_directory(directory) -> Dictionary:
 	if not directory is String or directory.length() > 500 or not directory.begins_with("res://"):
 		return _error("directory must be a new folder below res://")
+	if not _write_is_confined(directory):
+		return _error(_write_confinement_error(directory))
 	var cursor := "res://"
 	for component in directory.trim_prefix("res://").split("/"):
 		if component.is_empty() or component in [".", ".."] or component != component.validate_filename():
@@ -2270,6 +2328,7 @@ func _read_resource(params: Dictionary) -> Dictionary:
 func _edit_resource(params: Dictionary) -> Dictionary:
 	var checked := _existing_path(params.get("path", ""), ["tres", "res"])
 	if checked.has("error"): return _error(checked.error)
+	if not _write_is_confined(checked.path): return _error(_write_confinement_error(checked.path))
 	var resource = load(checked.path)
 	if resource == null: return _error("Unable to load resource")
 	for key in (params.get("properties", {}) as Dictionary):
@@ -3090,6 +3149,7 @@ func _theme(params: Dictionary) -> Theme:
 func _set_theme_item(kind: String, params: Dictionary) -> Dictionary:
 	var theme := _theme(params)
 	if theme == null: return _error("Theme resource not found")
+	if not _write_is_confined(theme.resource_path): return _error(_write_confinement_error(theme.resource_path))
 	var item := StringName(str(params.get("item", "")))
 	var type_name := StringName(str(params.get("type", "Control")))
 	match kind:
@@ -4016,6 +4076,7 @@ func _edit_text(params: Dictionary, extensions: Array) -> Dictionary:
 
 
 func _write_text(path: String, source: String) -> Dictionary:
+	if not _write_is_confined(path): return _error(_write_confinement_error(path))
 	var expected_bytes := source.to_utf8_buffer()
 	var byte_count := expected_bytes.size()
 	if byte_count > MAX_TEXT_BYTES: return _error("Text exceeds %d bytes" % MAX_TEXT_BYTES)
@@ -4056,10 +4117,12 @@ func _unsupported_params(params: Dictionary, supported: Array) -> PackedStringAr
 	return unsupported
 
 
-func _validated_path(raw_path, extensions: Array) -> Dictionary:
+func _validated_path(raw_path, extensions: Array, for_write: bool = true) -> Dictionary:
 	var path := str(raw_path).replace("\\", "/")
 	if not path.begins_with("res://") or ".." in path or path.ends_with("/"):
 		return {"error": "Path must be a file below res:// without '..'"}
+	if for_write and not _write_is_confined(path):
+		return {"error": _write_confinement_error(path)}
 	if not extensions.is_empty() and path.get_extension().to_lower() not in extensions:
 		return {"error": "Path extension must be one of: %s" % ", ".join(extensions)}
 	# A text-only res:// check is not a boundary: a symlink inside the project
@@ -4101,8 +4164,29 @@ func _validated_directory(raw_path: String) -> Dictionary:
 	return {"path": path.trim_suffix("/")}
 
 
+# Central write denylist. Project configuration and Godot's private cache are
+# reserved for the editor and installer; no general-purpose write tool may
+# create, replace, or stage a file under those names. Component matching is
+# case-insensitive and applies at every depth so res://x/project.godot and a
+# Windows-style res://.godot\cache path are rejected too.
+const PROTECTED_WRITE_COMPONENTS := ["project.godot", "override.cfg", ".godot"]
+
+
+func _write_is_confined(path: String) -> bool:
+	return _write_confinement_error(path).is_empty()
+
+
+func _write_confinement_error(path: String) -> String:
+	var components := path.to_lower().split("/")
+	for component in components:
+		if component in PROTECTED_WRITE_COMPONENTS:
+			if component == ".godot": return "Write to Godot's private .godot/ directory is forbidden"
+			return "Write to project configuration is forbidden"
+	return ""
+
+
 func _existing_path(raw_path, extensions: Array) -> Dictionary:
-	var checked := _validated_path(raw_path, extensions)
+	var checked := _validated_path(raw_path, extensions, false)
 	if not checked.has("error") and not FileAccess.file_exists(checked.path): return {"error": "Project file not found: %s" % checked.path}
 	return checked
 

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
-from . import install, server, unattended
+from . import addon_manifest, bridge, install, server, unattended
+from .bridge_auth import default_token_file
 from .domain_policy import ENV_EXCLUDE_DOMAINS, parse_domains
 
 LIFECYCLE_VERBS = {"install", "status", "verify", "uninstall", "upgrade", "adopt"}
@@ -57,11 +60,52 @@ def _run_serve(arguments: Sequence[str]) -> int:
     return 0
 
 
+def _security_main(verb: str, rest: list[str]) -> int:
+    """Handle the security-maintenance subcommands with machine-readable output."""
+    if verb == "rotate-token":
+        import hashlib
+
+        token = bridge.rotate_bridge_token()
+        fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+        # Never print the token itself: it is shared with the editor through the
+        # owner-only file. A short fingerprint is enough to confirm rotation.
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "token_file": str(default_token_file()),
+                    "token_fingerprint": fingerprint,
+                }
+            )
+        )
+        return 0
+    if verb == "revoke-token":
+        removed = bridge.revoke_bridge_token()
+        print(json.dumps({"status": "ok", "revoked": removed}))
+        return 0
+    if verb == "verify-addon":
+        root = addon_manifest.addon_source() if not rest else Path(rest[0])
+        document = addon_manifest.load_manifest(root)
+        if document is None:
+            print(json.dumps({"ok": False, "problems": ["manifest_missing"]}))
+            return 1
+        report = addon_manifest.verify_manifest(root, document)
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["ok"] else 1
+    raise SystemExit(f"unknown security command: {verb}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Route lifecycle verbs while preserving the historical no-argument server."""
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] in LIFECYCLE_VERBS:
         return install.main(arguments)
+    if arguments and arguments[0] in {
+        "rotate-token",
+        "revoke-token",
+        "verify-addon",
+    }:
+        return _security_main(arguments[0], arguments[1:])
     if arguments and arguments[0] == "unattended":
         return unattended.main(arguments[1:])
     if arguments and arguments[0] == "serve":

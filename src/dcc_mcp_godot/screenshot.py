@@ -11,6 +11,8 @@ import zlib
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from .write_confinement import write_confinement_error
+
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _FORMATS = {
     "rgb8": (3, 2),
@@ -150,6 +152,12 @@ def _prepare_screenshot(
         or raw_path.suffix.lower() != ".raw"
     ):
         raise ValueError("Godot screenshot snapshot paths are invalid")
+    # Confinement is checked against the host's own output declaration before
+    # any bytes are encoded or published. A staged snapshot must not become a
+    # route around the write denylist just because its raw pixels look valid.
+    denial = write_confinement_error(snapshot["output_path"])
+    if denial is not None:
+        raise ValueError(denial)
     width = _required_positive_int(result, "width")
     height = _required_positive_int(result, "height")
     format_name = _required_string(snapshot, "format").lower()

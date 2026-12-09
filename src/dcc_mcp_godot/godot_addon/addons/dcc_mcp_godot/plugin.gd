@@ -8,6 +8,9 @@ const RUNTIME_AUTOLOAD_PATH := "res://addons/dcc_mcp_godot/runtime_peer.gd"
 const BOOTSTRAP_STATUS_PATH := "res://.godot/dcc_mcp_godot_bootstrap.json"
 const HIDE_WINDOW_ENV := "DCC_MCP_GODOT_HIDE_WINDOW"
 const HIDE_WINDOW_ARG := "--dcc-mcp-hide-window"
+const BRIDGE_TOKEN_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN"
+const BRIDGE_TOKEN_FILE_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN_FILE"
+const BRIDGE_TOKEN_HELLO_FIELD := "auth_token"
 const PREVIEW_REQUEST_TIMEOUT_MS := 20000
 const MENU_PLUGIN_STATUS_ID := 1
 const MENU_BRIDGE_STATUS_ID := 2
@@ -137,6 +140,26 @@ func _truthy_env(name: String) -> bool:
 	return raw != "" and raw != "0" and raw != "false" and raw != "no"
 
 
+func _bridge_token() -> String:
+	# Prefer an explicit token, then the owner-only token file shared by the
+	# adapter. An empty file or missing path yields no token, which the bridge
+	# rejects when it requires authentication.
+	var explicit := OS.get_environment(BRIDGE_TOKEN_ENV).strip_edges()
+	if not explicit.is_empty(): return explicit
+	var path := OS.get_environment(BRIDGE_TOKEN_FILE_ENV).strip_edges()
+	if path.is_empty():
+		var default_dir := OS.get_environment("TMPDIR")
+		if default_dir.is_empty(): default_dir = OS.get_environment("TEMP")
+		if default_dir.is_empty(): default_dir = OS.get_environment("TMP")
+		if default_dir.is_empty(): return ""
+		path = default_dir.path_join("dcc-mcp-godot-bridge.token")
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null: return ""
+	var token := file.get_as_text().strip_edges()
+	file.close()
+	return token
+
+
 func _write_bootstrap_status(status: String, message := "") -> void:
 	var directory_error := DirAccess.make_dir_recursive_absolute(
 		ProjectSettings.globalize_path("res://.godot")
@@ -173,12 +196,15 @@ func _process(_delta: float) -> void:
 	var state := _socket.get_ready_state()
 	if state == WebSocketPeer.STATE_OPEN:
 		if not _hello_sent:
-			_send_json({
+			var hello := {
 				"type": "hello",
 				"client": "godot",
 				"version": Engine.get_version_info().get("string", "unknown"),
 				"transport": {"max_message_bytes": MAX_BRIDGE_MESSAGE_BYTES},
-			})
+			}
+			var token := _bridge_token()
+			if not token.is_empty(): hello[BRIDGE_TOKEN_HELLO_FIELD] = token
+			_send_json(hello)
 			_hello_sent = true
 		while _socket.get_available_packet_count() > 0:
 			_handle_packet(_socket.get_packet().get_string_from_utf8())

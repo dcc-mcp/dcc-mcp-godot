@@ -422,6 +422,19 @@ def atomic_write(
         raise
 
 
+def _write_installed_manifest(destination: Path) -> None:
+    """Generate the addon checksum manifest for the bytes actually installed.
+
+    Generating at install/upgrade time keeps the manifest authoritative for the
+    installed tree and avoids a stale manifest checked into source. Signature
+    material comes from the operator environment, never from project files.
+    """
+    from .addon_manifest import SIGNING_KEY_ENV, write_manifest
+
+    key = os.environ.get(SIGNING_KEY_ENV)
+    write_manifest(destination, signing_key=key.encode("utf-8") if key else None)
+
+
 def install_addon(project: Path, *, overwrite: bool = False) -> Path:
     """Copy the EditorPlugin for the legacy install-only entry point."""
     project = project.resolve()
@@ -433,6 +446,7 @@ def install_addon(project: Path, *, overwrite: bool = False) -> Path:
     if destination.exists() and not overwrite:
         raise FileExistsError(f"Addon already exists: {destination}; pass --force to replace it")
     shutil.copytree(addon_source(), destination, dirs_exist_ok=overwrite)
+    _write_installed_manifest(destination)
     return destination
 
 
@@ -468,6 +482,7 @@ def stage_addon(
             shutil.copytree(addon_source(), staged, dirs_exist_ok=True)
         else:
             shutil.copytree(addon_source(), staged)
+        _write_installed_manifest(staged)
         if had_destination:
             os.replace(destination, backup)
             if backup_binding is not None:
@@ -612,6 +627,24 @@ def write_receipt(
             if expected is None or digest != expected:
                 raise ReceiptError("owned_file_changed_since_verify")
         owned_files.append({"path": path.relative_to(project).as_posix(), "sha256": digest})
+    # The integrity manifest is derived from the installed bytes at stage time.
+    # Include it in ownership so uninstall removes it and any post-install edit
+    # is detected by the same receipt check as the rest of the addon. A release
+    # wheel already ships the manifest in the source loop above, so only add a
+    # destination-only manifest that has not already been recorded.
+    from .addon_manifest import MANIFEST_NAME
+
+    manifest_relative = (destination / MANIFEST_NAME).relative_to(project).as_posix()
+    recorded = {entry["path"] for entry in owned_files}
+    manifest_path = destination / MANIFEST_NAME
+    if manifest_path.is_file() and manifest_relative not in recorded:
+        _lstat_regular_file(manifest_path, "owned_file_not_regular")
+        manifest_digest = _sha256(manifest_path)
+        if expected_digests is not None:
+            expected = expected_digests.get(MANIFEST_NAME)
+            if expected is None or manifest_digest != expected:
+                raise ReceiptError("owned_file_changed_since_verify")
+        owned_files.append({"path": manifest_relative, "sha256": manifest_digest})
     if not owned_files:
         raise ReceiptError("owned_files_empty")
     target = receipt_path(project)

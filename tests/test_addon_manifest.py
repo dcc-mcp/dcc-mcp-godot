@@ -1,0 +1,106 @@
+"""Tests for addon checksum manifests and fail-closed verification."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from dcc_mcp_godot import addon_manifest
+
+
+@pytest.fixture
+def addon_dir(tmp_path: Path) -> Path:
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    (addon / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    (addon / "plugin.gd").write_text("@tool\nextends EditorPlugin\n", encoding="utf-8")
+    return addon
+
+
+def test_manifest_covers_every_file_with_sha256(addon_dir: Path) -> None:
+    document = addon_manifest.build_manifest(addon_dir)
+    assert document["signed"] is False
+    assert set(document["files"]) == {"plugin.cfg", "plugin.gd"}
+    assert all(value.startswith("sha256:") for value in document["files"].values())
+
+
+def test_verify_accepts_an_unchanged_addon(addon_dir: Path) -> None:
+    document = addon_manifest.build_manifest(addon_dir)
+    report = addon_manifest.verify_manifest(addon_dir, document)
+    assert report["ok"] is True
+    assert report["verified_files"] == 2
+
+
+def test_verify_rejects_a_modified_file(addon_dir: Path) -> None:
+    document = addon_manifest.build_manifest(addon_dir)
+    (addon_dir / "plugin.gd").write_text("tampered", encoding="utf-8")
+    report = addon_manifest.verify_manifest(addon_dir, document)
+    assert report["ok"] is False
+    assert any(problem.startswith("digest_mismatch:") for problem in report["problems"])
+
+
+def test_verify_rejects_a_missing_file(addon_dir: Path) -> None:
+    document = addon_manifest.build_manifest(addon_dir)
+    (addon_dir / "plugin.gd").unlink()
+    report = addon_manifest.verify_manifest(addon_dir, document)
+    assert report["ok"] is False
+    assert "missing:plugin.gd" in report["problems"]
+
+
+def test_verify_rejects_an_unexpected_file(addon_dir: Path) -> None:
+    document = addon_manifest.build_manifest(addon_dir)
+    (addon_dir / "extra.gd").write_text("not in release", encoding="utf-8")
+    report = addon_manifest.verify_manifest(addon_dir, document)
+    assert report["ok"] is False
+    assert "unexpected:extra.gd" in report["problems"]
+
+
+def test_signed_manifest_detects_tampering(addon_dir: Path, monkeypatch) -> None:
+    monkeypatch.setenv(addon_manifest.SIGNING_KEY_ENV, "release-secret")
+    document = addon_manifest.build_manifest(addon_dir, signing_key=b"release-secret")
+    assert document["signed"] is True
+    report = addon_manifest.verify_manifest(addon_dir, document, require_signature=True)
+    assert report["ok"] is True
+    assert report["signature_verified"] is True
+
+    document["files"]["plugin.cfg"] = "sha256:" + "0" * 64
+    report = addon_manifest.verify_manifest(addon_dir, document, require_signature=True)
+    assert report["ok"] is False
+    assert "signature_mismatch" in report["problems"]
+
+
+def test_unsigned_manifest_fails_when_signature_is_required(addon_dir: Path) -> None:
+    document = addon_manifest.build_manifest(addon_dir)
+    report = addon_manifest.verify_manifest(addon_dir, document, require_signature=True)
+    assert report["ok"] is False
+    assert "signature_required" in report["problems"]
+
+
+def test_write_and_load_manifest_roundtrip(addon_dir: Path) -> None:
+    path = addon_manifest.write_manifest(addon_dir)
+    assert path.name == addon_manifest.MANIFEST_NAME
+    loaded = addon_manifest.load_manifest(addon_dir)
+    assert loaded is not None
+    assert loaded["schema"] == addon_manifest.MANIFEST_SCHEMA
+    assert json.loads(path.read_text(encoding="utf-8")) == loaded
+
+
+def test_in_editor_verifier_is_wired_to_the_manifest() -> None:
+    source = (
+        Path(__file__).parents[1]
+        / "src"
+        / "dcc_mcp_godot"
+        / "godot_addon"
+        / "addons"
+        / "dcc_mcp_godot"
+        / "capabilities.gd"
+    ).read_text(encoding="utf-8")
+    assert '"verify_addon_integrity": return _verify_addon_integrity(params)' in source
+    assert ".dcc-mcp-manifest.json" in source
+    start = source.index("func _verify_addon_integrity(")
+    body = source[start : source.index("func _get_export_info(", start)]
+    assert "require_signature" in body
+    assert "digest_mismatch:" in body
+    assert "FileAccess.get_sha256" in body
