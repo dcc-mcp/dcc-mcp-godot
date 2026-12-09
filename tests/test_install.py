@@ -554,3 +554,65 @@ def test_install_addon_writes_a_verifiable_manifest(tmp_path: Path):
     report = addon_manifest.verify_manifest(destination, document)
     assert report["ok"] is True
     assert report["verified_files"] > 0
+
+
+def test_release_install_refuses_to_regenerate_a_missing_or_invalid_manifest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A release payload must fail closed instead of self-certifying its bytes.
+
+    When the packaged addon ships a manifest (as release wheels do), an install
+    whose copied manifest is missing or invalid must be refused. Regenerating a
+    digest from the staged bytes would make integrity verification circular.
+    """
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+
+    # Simulate a release source that ships a manifest. Keep the source separate
+    # from the install destination so deleting the destination manifest does not
+    # also delete the source manifest.
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    document = addon_manifest.build_manifest(source)
+    manifest_text = json.dumps(document, sort_keys=True, indent=2) + "\n"
+    (source / addon_manifest.MANIFEST_NAME).write_text(manifest_text, encoding="utf-8")
+    (destination / addon_manifest.MANIFEST_NAME).write_text(manifest_text, encoding="utf-8")
+
+    # A clean release install verifies the shipped manifest without regenerating.
+    install_project._write_installed_manifest(destination)
+    assert addon_manifest.load_manifest(destination) == document
+
+    # A missing manifest must be refused, not minted from the staged bytes.
+    (destination / addon_manifest.MANIFEST_NAME).unlink()
+    with pytest.raises(install_project.ReceiptError, match="installed_addon_manifest"):
+        install_project._write_installed_manifest(destination)
+    assert not (destination / addon_manifest.MANIFEST_NAME).exists()
+
+    # An unreadable/invalid manifest must also be refused.
+    (destination / addon_manifest.MANIFEST_NAME).write_text("not json", encoding="utf-8")
+    with pytest.raises(install_project.ReceiptError, match="installed_addon_manifest"):
+        install_project._write_installed_manifest(destination)
+    assert (destination / addon_manifest.MANIFEST_NAME).read_text(encoding="utf-8") == "not json"
+
+
+def test_dev_source_tree_still_mints_a_local_manifest(tmp_path: Path, monkeypatch) -> None:
+    """Editable/dev checkout (no shipped manifest) still gets a local manifest."""
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    empty_source = tmp_path / "source"
+    empty_source.mkdir()
+    monkeypatch.setattr(install_project, "addon_source", lambda: empty_source)
+
+    install_project._write_installed_manifest(destination)
+    document = addon_manifest.load_manifest(destination)
+    assert document is not None
+    assert document["signed"] is False

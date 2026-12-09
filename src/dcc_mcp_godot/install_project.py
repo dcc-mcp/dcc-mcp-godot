@@ -422,30 +422,51 @@ def atomic_write(
         raise
 
 
-def _write_installed_manifest(destination: Path) -> None:
-    """Install the addon integrity manifest, verifying a shipped one fail-closed.
+def _source_ships_manifest() -> bool:
+    """True when the packaged addon ships a build-time integrity manifest.
 
-    Release wheels carry a manifest generated at build time from the exact bytes
-    shipped. Copying that manifest (it is already present from ``copytree``) and
-    verifying it here keeps it authoritative for the installed tree: a tampered
-    or truncated release is refused. Editable/dev source trees have no shipped
-    manifest, so one is generated for local installs; such a manifest is never
-    treated as a release signature.
+    Release wheels stamp a manifest at build time; editable/dev source trees do
+    not. This is the authoritative signal for whether an install must verify a
+    shipped manifest or may mint a local one.
     """
-    from .addon_manifest import (
-        SIGNING_KEY_ENV,
-        load_manifest,
-        verify_manifest,
-        write_manifest,
-    )
+    from .addon_manifest import MANIFEST_NAME
+
+    return (addon_source() / MANIFEST_NAME).is_file()
+
+
+def _verify_shipped_manifest(destination: Path) -> bool:
+    """Verify a manifest that ships with the addon; never mint a new one here.
+
+    A manifest missing or unreadable at install time means the release payload
+    is incomplete. Minting a replacement from the staged bytes would bless
+    whatever content is present, so this fails closed.
+    """
+    from .addon_manifest import load_manifest, verify_manifest
 
     shipped = load_manifest(destination)
-    if shipped is not None:
-        report = verify_manifest(destination, shipped)
-        if not report["ok"]:
-            raise ReceiptError("installed_addon_integrity_failed")
+    if shipped is None:
+        return False
+    return bool(verify_manifest(destination, shipped)["ok"])
+
+
+def _write_installed_manifest(destination: Path) -> None:
+    """Verify the shipped manifest, or mint one only for a dev source tree.
+
+    Release wheels carry a manifest generated at build time from the exact bytes
+    shipped. Verifying that manifest here (it is already copied by ``copytree``)
+    keeps it authoritative for the installed tree: a tampered, truncated, or
+    missing release manifest is refused. A local manifest is minted only when
+    the source tree ships none (editable/dev checkout); a release payload never
+    regenerates its own digest at install time.
+    """
+    from .addon_manifest import SIGNING_KEY_ENV, write_manifest
+
+    if _source_ships_manifest():
+        if not _verify_shipped_manifest(destination):
+            raise ReceiptError("installed_addon_manifest_missing_or_invalid")
         return
     # Dev/editable checkout: no release manifest ships, so mint one locally.
+    # Such a manifest is never treated as a release signature.
     key = os.environ.get(SIGNING_KEY_ENV)
     write_manifest(destination, signing_key=key.encode("utf-8") if key else None)
 

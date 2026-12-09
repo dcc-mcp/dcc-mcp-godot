@@ -234,3 +234,84 @@ def test_rotation_revokes_an_existing_session() -> None:
         asyncio.run(probe())
     finally:
         running.disconnect()
+
+
+def test_idle_session_dropped_by_cross_process_rotation_without_message(tmp_path) -> None:
+    """An idle editor must lose its session when another process rotates the token.
+
+    No message is sent by the editor after hello and ``sync_token_file`` is
+    never called by the test: the bridge's own watchdog must notice the file
+    change and close the authenticated socket.
+    """
+    path = tmp_path / "shared.token"
+    first, second = generate_token(), generate_token()
+    write_token_file(path, first)
+    port = _free_port()
+    running = bridge.GodotDccBridge(host="127.0.0.1", port=port)
+    running._token_file = path
+    running._token_poll_interval = 0.05
+    running.set_auth_token(first)
+    running.connect(wait_for_dcc=False)
+
+    async def probe() -> None:
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as websocket:
+            await websocket.send(
+                json.dumps({"type": "hello", "client": "godot", TOKEN_HELLO_FIELD: first})
+            )
+            assert (
+                json.loads(await asyncio.wait_for(websocket.recv(), timeout=2.0))["type"]
+                == "hello_ack"
+            )
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not running.is_connected() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert running.is_connected()
+
+            # Rotate in a separate process. The editor sends nothing and the
+            # test never calls sync_token_file: the watchdog must close it.
+            write_token_file(path, second)
+            await asyncio.wait_for(websocket.wait_closed(), timeout=3.0)
+            assert running._auth_token == second
+            assert running._authenticated_peers == set()
+
+    try:
+        asyncio.run(probe())
+    finally:
+        running.disconnect()
+
+
+def test_idle_session_dropped_by_cross_process_revocation(tmp_path) -> None:
+    """An idle editor must lose its session when another process revokes the token."""
+    path = tmp_path / "shared.token"
+    token = generate_token()
+    write_token_file(path, token)
+    port = _free_port()
+    running = bridge.GodotDccBridge(host="127.0.0.1", port=port)
+    running._token_file = path
+    running._token_poll_interval = 0.05
+    running.set_auth_token(token)
+    running.connect(wait_for_dcc=False)
+
+    async def probe() -> None:
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as websocket:
+            await websocket.send(
+                json.dumps({"type": "hello", "client": "godot", TOKEN_HELLO_FIELD: token})
+            )
+            assert (
+                json.loads(await asyncio.wait_for(websocket.recv(), timeout=2.0))["type"]
+                == "hello_ack"
+            )
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not running.is_connected() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert running.is_connected()
+
+            # Revoke in a separate process while the editor is completely idle.
+            revoke_token_file(path)
+            await asyncio.wait_for(websocket.wait_closed(), timeout=3.0)
+            assert running._auth_token is running._AUTH_REVOKED
+
+    try:
+        asyncio.run(probe())
+    finally:
+        running.disconnect()

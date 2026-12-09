@@ -7,6 +7,8 @@ assert the GDScript host applies the same rule at its validation boundary.
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -121,3 +123,80 @@ def test_vfx_directory_checks_confinement() -> None:
     start = source.index("func _new_vfx_directory(")
     body = source[start : source.index("func _create_spellcasting_demo(", start)]
     assert "_write_is_confined(directory)" in body
+
+
+# --------------------------------------------------------------------------
+# Symlink-aware containment: string prefixes are not sufficient
+# --------------------------------------------------------------------------
+
+
+def test_resolved_path_is_within_project(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "file.gd").write_text("x", encoding="utf-8")
+    assert write_confinement.resolved_path_is_within(project / "file.gd", project)
+    assert not write_confinement.resolved_path_is_within(project.parent / "outside.gd", project)
+
+
+def test_resolved_path_is_within_project_follows_symlink(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = project / "linked"
+    try:
+        if os.name == "nt":  # pragma: no cover - Windows CI
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/D", str(link), str(outside)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                pytest.skip("symlink creation is not permitted")
+        else:
+            os.symlink(outside, link, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+    # The path looks inside the project but resolves outside it.
+    assert not write_confinement.resolved_path_is_within(link / "file.gd", project)
+
+
+def test_path_has_symlink_detects_leaf_and_ancestor_links(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file.gd").write_text("x", encoding="utf-8")
+    (project / "real.gd").write_text("x", encoding="utf-8")
+
+    def _link(target: str, link: Path) -> bool:
+        if os.name == "nt":  # pragma: no cover - Windows CI
+            command = (
+                ["cmd", "/c", "mklink", "/D", str(link), str(target)]
+                if Path(target).is_dir()
+                else ["cmd", "/c", "mklink", str(link), str(target)]
+            )
+            return subprocess.run(command, capture_output=True, check=False).returncode == 0
+        try:
+            os.symlink(target, link, target_is_directory=Path(target).is_dir())
+            return True
+        except OSError:
+            return False
+
+    assert not write_confinement.path_has_symlink(project / "real.gd", project)
+    assert write_confinement.path_has_symlink(project / "absent.gd", project) is False
+    if _link(str(outside), project / "linked"):
+        assert write_confinement.path_has_symlink(project / "linked" / "file.gd", project)
+    if _link(str(outside / "file.gd"), project / "leaf_link.gd"):
+        assert write_confinement.path_has_symlink(project / "leaf_link.gd", project)
+
+
+def test_host_rejects_symlink_traversal() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    start = source.index("func _write_confinement_error(")
+    body = source[start : source.index("func _existing_path(", start)]
+    assert "_path_has_symlink(resource_path)" in body
+    assert "symbolic link" in body
+    symlink_walk = source[source.index("func _path_has_symlink(") :]
+    assert "directory.is_link(part)" in symlink_walk

@@ -104,3 +104,31 @@ def test_in_editor_verifier_is_wired_to_the_manifest() -> None:
     assert "require_signature" in body
     assert "digest_mismatch:" in body
     assert "FileAccess.get_sha256" in body
+
+
+def test_reload_plugin_is_gated_by_integrity_verification() -> None:
+    """The in-editor reload/update path must refuse unverified addon content."""
+    source = (
+        Path(__file__).parents[1]
+        / "src"
+        / "dcc_mcp_godot"
+        / "godot_addon"
+        / "addons"
+        / "dcc_mcp_godot"
+        / "capabilities.gd"
+    ).read_text(encoding="utf-8")
+    start = source.index("func _reload_plugin(")
+    body = source[start : source.index("func _reload_project(", start)]
+    assert "_verify_addon_integrity({})" in body
+    assert 'integrity.has("__error__")' in body
+    assert "refusing to reload" in body
+    assert 'return {"reloading": true' in body
+
+
+def test_generated_uid_metadata_does_not_fail_verification(addon_dir: Path) -> None:
+    """Godot creates .uid files on import; they are not release content."""
+    document = addon_manifest.build_manifest(addon_dir)
+    (addon_dir / "plugin.gd.uid").write_text("uid://created_by_godot_import\n", encoding="utf-8")
+    report = addon_manifest.verify_manifest(addon_dir, document)
+    assert report["ok"] is True, report["problems"]
+    assert "plugin.gd.uid" not in document["files"]

@@ -27,6 +27,14 @@ MANIFEST_SCHEMA = 1
 SIGNING_KEY_ENV = "DCC_MCP_ADDON_SIGNING_KEY"
 _SIGNATURE_FIELD = "signature"
 _ALGORITHM = "sha256"
+# Godot regenerates a ``.uid`` metadata file for each script/shader when it
+# imports the addon. These are derived editor metadata, not release content:
+# tracking them would make every editor launch look like a tampered addon.
+GENERATED_SUFFIXES = (".uid",)
+
+
+def _is_generated(path: Path) -> bool:
+    return path.name == MANIFEST_NAME or path.name.endswith(GENERATED_SUFFIXES)
 
 
 class ManifestError(ValueError):
@@ -49,7 +57,7 @@ def _canonical(document: dict[str, Any]) -> bytes:
 
 def _relative_files(root: Path) -> list[Path]:
     return sorted(
-        (path for path in root.rglob("*") if path.is_file() and path.name != MANIFEST_NAME),
+        (path for path in root.rglob("*") if path.is_file() and not _is_generated(path)),
         key=lambda path: path.relative_to(root).as_posix(),
     )
 

@@ -15,6 +15,7 @@ traversal segment or any protected path component at any depth.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 WRITE_CONFINEMENT_VIOLATION = "write_confinement_violation"
@@ -63,8 +64,72 @@ def is_write_confined(path: str | Path) -> bool:
     return write_confinement_error(path) is None
 
 
+def resolved_path_is_within(path: str | Path, project_root: str | Path) -> bool:
+    """True when ``path`` resolves to a location inside ``project_root``.
+
+    ``Path.resolve()`` follows symlinks in every existing component, so this
+    closes the escape route where a project-looking path redirects the actual
+    write outside the project. Symlink loops and missing paths resolve without
+    raising on modern Python and are compared by containment, never by string
+    prefix. ``project_root`` is resolved the same way so a symlinked project
+    directory itself remains the trusted boundary.
+    """
+    try:
+        target = Path(path).resolve()
+        root = Path(project_root).resolve()
+    except (OSError, RuntimeError):
+        return False
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def path_has_symlink(path: str | Path, stop_at: str | Path | None = None) -> bool:
+    """True when any existing component of ``path`` up to ``stop_at`` is a link.
+
+    This is the adapter-side companion to the GDScript symlink walk: it refuses
+    a write target that reaches through a symlink even when the resolved
+    destination happens to remain inside the project, keeping the two hosts on
+    the same fail-closed rule. Only existing components are inspected; a path
+    whose leaf does not exist yet simply has no link at that leaf.
+    """
+    candidate = Path(path)
+    stop = Path(stop_at).resolve() if stop_at is not None else None
+    parts: list[Path] = []
+    current = candidate
+    # Collect from the leaf upwards so we can stop at the project boundary
+    # without ever inspecting the parent directories of the project itself.
+    while True:
+        if stop is not None:
+            try:
+                if current.resolve() == stop:
+                    break
+            except (OSError, RuntimeError):
+                pass
+        parts.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for part in reversed(parts):
+        if stop is not None and part.resolve() == stop:
+            continue
+        try:
+            info = os.lstat(part)
+        except OSError:
+            continue
+        import stat as _stat
+
+        if _stat.S_ISLNK(info.st_mode):
+            return True
+    return False
+
+
 __all__ = [
     "WRITE_CONFINEMENT_VIOLATION",
     "is_write_confined",
+    "path_has_symlink",
+    "resolved_path_is_within",
     "write_confinement_error",
 ]

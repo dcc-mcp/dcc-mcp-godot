@@ -1477,12 +1477,19 @@ func _set_editor_selection(params: Dictionary) -> Dictionary:
 
 
 func _reload_plugin() -> Dictionary:
+	# Mandatory pre-update integrity gate: a reload activates whatever addon
+	# bytes are currently installed, so refuse to proceed when the release
+	# manifest is missing or does not match. This is not a separate opt-in
+	# command -- every in-editor reload/update passes through it.
+	var integrity := _verify_addon_integrity({})
+	if integrity.has("__error__") or not bool(integrity.get("ok", false)):
+		return _error("Addon integrity gate failed; refusing to reload: %s" % str(integrity.get("__error__", integrity.get("problems", []))))
 	# Disabling the plugin synchronously destroys this very call stack before
 	# the matching enable can run. Queue both operations on the persistent
 	# EditorInterface singleton so the RPC response completes first.
 	EditorInterface.set_plugin_enabled.call_deferred("dcc_mcp_godot", false)
 	EditorInterface.set_plugin_enabled.call_deferred("dcc_mcp_godot", true)
-	return {"reloading": true}
+	return {"reloading": true, "integrity_verified_files": int(integrity.get("verified_files", 0))}
 
 
 func _reload_project() -> Dictionary:
@@ -1939,14 +1946,17 @@ func _verify_addon_integrity(params: Dictionary) -> Dictionary:
 	if require_signature and not signed: return _error("Addon integrity manifest is unsigned")
 	var problems: Array[String] = []
 	var verified := 0
-	# Detect files added after the release manifest was signed. Skip the manifest
-	# itself: it is derived content, not part of the declared file table.
+	# Detect files added after the release manifest was signed. Skip derived
+	# content: the manifest itself and Godot-generated .uid resource-id metadata
+	# (created on import) are never part of the declared release file table.
 	for present in _collect_files(addon_dir, []):
 		var rel := present.trim_prefix(addon_dir + "/")
 		if rel == ".dcc-mcp-manifest.json": continue
+		if rel.ends_with(".uid"): continue
 		if not declared.has(rel): problems.append("unexpected:%s" % rel)
 	for name in declared.keys():
 		var key := str(name)
+		if key.ends_with(".uid"): continue
 		var expected := str(declared[key])
 		if not expected.begins_with("sha256:"):
 			problems.append("invalid_digest:%s" % key)
@@ -4184,17 +4194,30 @@ func _write_confinement_error(path: String) -> String:
 	# protected file via an absolute global path or a symlinked directory, and
 	# the denylist must apply to the path that will actually be written.
 	var resolved := path.replace("\\", "/")
+	var resource_path := resolved
 	if resolved.begins_with("res://"):
 		resolved = ProjectSettings.globalize_path(resolved).replace("\\", "/")
+	else:
+		# Globalized absolute paths (the host hands those to the adapter when
+		# staging a screenshot) must localize back into the project before their
+		# components can be inspected for links. An absolute path that does not
+		# localize stays absolute and is rejected by the containment check below.
+		resource_path = ProjectSettings.localize_path(resolved).replace("\\", "/")
 	var components := resolved.to_lower().split("/")
 	for component in components:
 		if component in PROTECTED_WRITE_COMPONENTS:
 			if component == ".godot": return "Write to Godot's private .godot/ directory is forbidden"
 			return "Write to project configuration is forbidden"
-	# A res:// target that resolves outside the project is never writable, even
-	# when the spelling contains no protected component.
+	# A target that resolves outside the project is never writable, even when
+	# the spelling contains no protected component.
 	if resolved.is_absolute_path() and not _path_is_within_project(resolved):
 		return "Write path must resolve inside the project"
+	# globalize_path is a string operation: it does not follow symlinks. Because
+	# GDScript exposes no path canonicalizer and FileAccess follows links, a
+	# symlink component is the only way a project-looking path can redirect the
+	# write outside the project. Refuse any link in a path we are asked to write.
+	if resource_path.begins_with("res://") and _path_has_symlink(resource_path):
+		return "Write path must not traverse a symbolic link"
 	return ""
 
 
@@ -4203,6 +4226,27 @@ func _path_is_within_project(global_path: String) -> bool:
 	var target := global_path.replace("\\", "/")
 	if target == project_root: return false
 	return target.begins_with(project_root + "/")
+
+
+# Walk a res://-relative path component by component and report any symlink.
+# DirAccess.is_link() works on each entry relative to the directory we open, so
+# this detects links at any depth (including the final file itself). Traversal
+# segments and unknown components are refused so no escape route is left
+# uninspected. A directory that does not exist yet simply has no link to follow
+# and is left for the normal write path to create.
+func _path_has_symlink(resource_path: String) -> bool:
+	var relative := resource_path.trim_prefix("res://")
+	var current := "res://"
+	var parts := relative.split("/")
+	for index in parts.size():
+		var part: String = parts[index]
+		if part.is_empty() or part == ".": continue
+		if part == "..": return true
+		var directory := DirAccess.open(current)
+		if directory == null: return false
+		if directory.is_link(part): return true
+		if index < parts.size() - 1: current = current.path_join(part)
+	return false
 
 
 func _existing_path(raw_path, extensions: Array) -> Dictionary:

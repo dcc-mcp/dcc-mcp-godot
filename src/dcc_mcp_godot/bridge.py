@@ -36,6 +36,10 @@ logger = logging.getLogger(__name__)
 # normally in the microsecond range; the bound only keeps a stalled or stopped
 # loop from blocking the caller forever.
 _TERMINAL_CANCEL_SYNC_TIMEOUT = 1.0
+# How often the bridge checks the shared token file for a cross-process
+# rotation/revocation while no editor message is arriving. Short enough that an
+# idle authenticated session is dropped promptly, long enough to stay idle.
+TOKEN_FILE_POLL_INTERVAL = 0.5
 # Entire UTF-8 JSON messages, not source characters. Old addons retain Godot's
 # default 65,535-byte receive buffer until their own connection advertises more.
 MAX_BRIDGE_MESSAGE_BYTES = 1024 * 1024
@@ -198,6 +202,11 @@ class GodotDccBridge(DccBridge):
         # revocation performed by the CLI in a *different* process can be picked
         # up and applied to this live bridge.
         self._token_file: Path | None = None
+        # Cross-process rotation/revocation must take effect for an *idle*
+        # editor, not only on its next message. A watchdog on the bridge event
+        # loop polls the shared token file and drops stale sessions itself.
+        self._token_watchdog: asyncio.Task[Any] | None = None
+        self._token_poll_interval = TOKEN_FILE_POLL_INTERVAL
 
     _AUTH_DISABLED = object()
     _AUTH_REVOKED = object()
@@ -669,6 +678,29 @@ class GodotDccBridge(DccBridge):
         if pending is not None and not pending.done():
             pending.set_exception(exc)
 
+    async def _token_file_watchdog(self, shutdown_event: asyncio.Event) -> None:
+        """Poll the shared token file so cross-process changes drop idle peers.
+
+        Dispatch-time syncing only reacts when a peer sends another message; an
+        idle authenticated editor would otherwise keep a live session after the
+        CLI rotated or revoked its credential. The watchdog runs on the same
+        event loop and calls :meth:`sync_token_file`, which drops stale sockets
+        as soon as the file changes.
+        """
+        try:
+            while not shutdown_event.is_set():
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=self._token_poll_interval)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                if self._token_file is not None:
+                    self.sync_token_file()
+        except asyncio.CancelledError:  # pragma: no cover - shutdown race
+            raise
+        except Exception:  # pragma: no cover - never let polling kill the loop
+            logger.exception("Godot bridge token watchdog failed")
+
     async def _serve(self) -> None:
         try:
             import websockets  # type: ignore[import-untyped]
@@ -695,8 +727,16 @@ class GodotDccBridge(DccBridge):
                 self._ws_server = server
                 self._server_ready.set()
                 logger.debug("Godot DccBridge listening on %s", self.endpoint)
+                if self._token_file is not None:
+                    self._token_watchdog = asyncio.create_task(
+                        self._token_file_watchdog(shutdown_event)
+                    )
                 await shutdown_event.wait()
         finally:
+            watchdog = self._token_watchdog
+            self._token_watchdog = None
+            if watchdog is not None and not watchdog.done():
+                watchdog.cancel()
             self._shutdown_event = None
             self._ws_server = None
 
