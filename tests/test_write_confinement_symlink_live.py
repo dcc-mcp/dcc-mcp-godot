@@ -69,6 +69,7 @@ def test_host_rejects_symlinked_write_targets(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "escape.gd").write_text("extends Node\n", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in outside.iterdir() if p.is_file()}
 
     linked = _make_link(str(outside), project / "linked")
     linked_file = _make_link(str(outside / "escape.gd"), project / "linked_file.gd")
@@ -84,5 +85,6 @@ def test_host_rejects_symlinked_write_targets(tmp_path: Path) -> None:
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "WRITE_CONFINEMENT_SYMLINK_CHECKS=6" in completed.stdout
-    # Nothing escaped into the outside tree.
-    assert not (outside / "ordinary.gd").exists()
+    # Nothing escaped into the outside tree: names and contents are unchanged.
+    after = {p.name: p.read_bytes() for p in outside.iterdir() if p.is_file()}
+    assert after == before

@@ -9,7 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import addon_manifest, bridge, install, server, unattended
+from . import addon_manifest, bridge, install, install_project, server, unattended
 from .bridge_auth import default_token_file
 from .domain_policy import ENV_EXCLUDE_DOMAINS, parse_domains
 
@@ -84,12 +84,18 @@ def _security_main(verb: str, rest: list[str]) -> int:
         print(json.dumps({"status": "ok", "revoked": removed}))
         return 0
     if verb == "verify-addon":
-        root = addon_manifest.addon_source() if not rest else Path(rest[0])
+        # ``addon_source`` belongs to install_project, not addon_manifest. Use
+        # its real binding so a no-path verification targets the packaged addon.
+        root = install_project.addon_source() if not rest else Path(rest[0])
         document = addon_manifest.load_manifest(root)
         if document is None:
             print(json.dumps({"ok": False, "problems": ["manifest_missing"]}))
             return 1
-        report = addon_manifest.verify_manifest(root, document)
+        # Enforce signatures whenever a signing key is configured, matching the
+        # policy in ``addon_manifest``'s own CLI. Without a key, plain checksum
+        # verification remains available for unsigned development manifests.
+        key = os.environ.get(addon_manifest.SIGNING_KEY_ENV)
+        report = addon_manifest.verify_manifest(root, document, require_signature=bool(key))
         print(json.dumps(report, sort_keys=True))
         return 0 if report["ok"] else 1
     raise SystemExit(f"unknown security command: {verb}")

@@ -26,18 +26,23 @@ The adapter binds its editor bridge and MCP gateway to loopback only. An
 optional rotating token (enabled by default) authenticates the editor's bridge
 connection; rotating or revoking it drops idle sessions as well as active ones,
 and a background watcher applies cross-process changes without waiting for the
-editor to send another message. A write-confinement denylist forbids AI-facing
-write tools from touching `project.godot`, `override.cfg`, and `.godot/`; targets
-are resolved before the check and any symlink component is refused, so a
-`res://` path cannot redirect a write outside the project. Addon installs are
-owned by SHA-256 receipts, and release artifacts carry a checksum manifest that
-the in-editor verifier checks before accepting an update. A release install
-fails closed when its shipped manifest is missing or invalid rather than
-re-generating a digest from the content being installed; Godot-generated `.uid`
+editor to send another message. Token files are accepted only from a regular,
+non-linked, owner-only file; a credential supplied through the environment
+cannot be "rotated" by rewriting the file, and those commands refuse instead of
+reporting a change that did not happen. A write-confinement denylist forbids
+AI-facing write tools from touching `project.godot`, `override.cfg`, and
+`.godot/`; targets are resolved before the check and any symlink component is
+refused, so a `res://` path cannot redirect a write outside the project. Addon
+installs are owned by SHA-256 receipts, and release artifacts carry a checksum
+manifest that the in-editor verifier checks before accepting an update. A
+release install fails closed when its shipped manifest is missing or invalid
+rather than re-generating a digest from the content being installed; preserved
+unowned files are tolerated so upgrades still complete. Godot-generated `.uid`
 metadata is excluded because it is derived on import. In-editor reload is gated
-on a passing integrity check. These controls reduce risk but are not a sandbox;
-run the editor with the privileges you would accept for any local scripting
-tool.
+on a passing full-tree integrity check, and when a signing key is configured a
+valid HMAC signature is required before an update is accepted. These controls
+reduce risk but are not a sandbox; run the editor with the privileges you would
+accept for any local scripting tool.
 
 ## Disclosure process
 

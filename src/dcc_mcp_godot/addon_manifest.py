@@ -56,6 +56,10 @@ def _canonical(document: dict[str, Any]) -> bytes:
 
 
 def _relative_files(root: Path) -> list[Path]:
+    # ``Path.rglob("*")`` includes dot-prefixed entries on every supported
+    # Python version, so the manifest covers the complete addon tree. There is
+    # deliberately no result cap: an integrity check that stops early would let
+    # a tampered file beyond the limit pass verification.
     return sorted(
         (path for path in root.rglob("*") if path.is_file() and not _is_generated(path)),
         key=lambda path: path.relative_to(root).as_posix(),
@@ -91,14 +95,38 @@ def write_manifest(root: Path, *, signing_key: bytes | None = None) -> Path:
     return path
 
 
+def signature_is_valid(document: dict[str, Any], key: bytes | None) -> bool:
+    """True only when a signed manifest's HMAC matches ``key``.
+
+    A manifest merely claiming ``signed: true`` is not evidence. Callers that
+    require a signature must use this result, not the ``signed`` flag, before
+    trusting the manifest.
+    """
+    if document.get("signed") is not True:
+        return False
+    signature = document.get(_SIGNATURE_FIELD)
+    if not isinstance(signature, str) or len(signature) != 64 or key is None:
+        return False
+    return hmac.compare_digest(signature, _signature(_canonical(document), key))
+
+
 def verify_manifest(
-    root: Path, document: dict[str, Any], *, require_signature: bool = False
+    root: Path,
+    document: dict[str, Any],
+    *,
+    require_signature: bool = False,
+    allow_extra: bool = False,
 ) -> dict[str, Any]:
     """Verify an installed addon against ``document``.
 
     Returns a structured report. Never raises for a content mismatch; a bad
     file is reported as ``ok: False`` so the in-editor verifier can surface it.
     ``require_signature`` makes an unsigned or badly signed manifest fail.
+    ``allow_extra`` skips the "unexpected file" check; it exists solely so an
+    install can verify the release-owned files while tolerating the unowned
+    files a staged upgrade deliberately preserves. Every other caller (the CLI,
+    the in-editor verifier, the build contract) keeps the strict full-tree
+    check.
     """
     root = root.resolve()
     problems: list[str] = []
@@ -108,15 +136,16 @@ def verify_manifest(
         problems.append("unsupported_algorithm")
     signed = document.get("signed") is True
     signature = document.get(_SIGNATURE_FIELD)
+    key = _signing_key_from_env()
+    valid_signature = signature_is_valid(document, key)
     if require_signature and not signed:
         problems.append("signature_required")
-    key = _signing_key_from_env()
     if signed:
         if not isinstance(signature, str) or len(signature) != 64:
             problems.append("invalid_signature_format")
         elif key is None:
             problems.append("signing_key_unavailable")
-        elif not hmac.compare_digest(signature, _signature(_canonical(document), key)):
+        elif not valid_signature:
             problems.append("signature_mismatch")
 
     declared = document.get("files")
@@ -125,7 +154,10 @@ def verify_manifest(
         problems.append("invalid_file_table")
     current = {path.relative_to(root).as_posix(): path for path in _relative_files(root)}
     verified = 0
-    for name in sorted(set(declared) | set(current)):
+    names = set(declared)
+    if not allow_extra:
+        names |= set(current)
+    for name in sorted(names):
         if name not in current:
             problems.append(f"missing:{name}")
             continue
@@ -146,7 +178,9 @@ def verify_manifest(
     return {
         "ok": ok,
         "signed": signed,
-        "signature_verified": signed and "signature_mismatch" not in problems,
+        # Only a successful HMAC comparison may certify signature verification;
+        # a missing key, bad format, or mismatch must never report success.
+        "signature_verified": valid_signature,
         "verified_files": verified,
         "file_count": len(current),
         "problems": problems,
@@ -200,6 +234,7 @@ __all__ = [
     "ManifestError",
     "build_manifest",
     "load_manifest",
+    "signature_is_valid",
     "verify_manifest",
     "write_manifest",
 ]

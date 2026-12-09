@@ -41,6 +41,43 @@ def test_verify_addon_reports_integrity(capsys, monkeypatch, tmp_path) -> None:
     assert payload["ok"] is True
 
 
+def test_verify_addon_without_path_uses_packaged_addon(capsys, monkeypatch, tmp_path) -> None:
+    """The no-path branch must resolve the addon via install_project."""
+    from dcc_mcp_godot import addon_manifest
+
+    addon = tmp_path / "packaged"
+    addon.mkdir()
+    (addon / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    document = addon_manifest.build_manifest(addon)
+    (addon / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True), encoding="utf-8"
+    )
+    monkeypatch.setattr(cli.install_project, "addon_source", lambda: addon)
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    code = cli.main(["verify-addon"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["ok"] is True
+
+
+def test_verify_addon_enforces_signature_when_key_configured(capsys, monkeypatch, tmp_path) -> None:
+    """A configured signing key must make verify-addon require a valid HMAC."""
+    from dcc_mcp_godot import addon_manifest
+
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    (addon / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    addon_manifest.write_manifest(addon)  # unsigned manifest
+    monkeypatch.setenv(addon_manifest.SIGNING_KEY_ENV, "release-secret")
+
+    code = cli.main(["verify-addon", str(addon)])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["ok"] is False
+    assert "signature_required" in payload["problems"]
+
+
 def test_verify_addon_fails_when_manifest_missing(capsys, tmp_path) -> None:
     empty = tmp_path / "empty"
     empty.mkdir()

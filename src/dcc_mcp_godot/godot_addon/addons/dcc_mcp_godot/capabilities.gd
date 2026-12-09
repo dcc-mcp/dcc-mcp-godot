@@ -475,9 +475,17 @@ func _save_scene(params: Dictionary) -> Dictionary:
 		if checked.has("error"): return _error(checked.error)
 		EditorInterface.save_scene_as(checked.path, false)
 		return {"saved": true, "scene_path": checked.path}
-	if DisplayServer.get_name() == "headless" and not root.scene_file_path.is_empty():
-		EditorInterface.save_scene_as(root.scene_file_path, false)
-		return {"saved": true, "scene_path": root.scene_file_path}
+	# An implicit save (no explicit path) must not bypass the write denylist.
+	# The current scene file is reachable via _open_scene too, so a scene under
+	# res://.godot/ can be opened then saved by omitting path. Validate it before
+	# either save branch, including the headless re-save path.
+	var implicit := root.scene_file_path
+	if not implicit.is_empty():
+		var checked_implicit := _validated_path(implicit, ["tscn"])
+		if checked_implicit.has("error"): return _error(checked_implicit.error)
+	if DisplayServer.get_name() == "headless" and not implicit.is_empty():
+		EditorInterface.save_scene_as(implicit, false)
+		return {"saved": true, "scene_path": implicit}
 	var save_error := EditorInterface.save_scene()
 	if save_error != OK: return _error("Unable to save scene: %s" % error_string(save_error))
 	return {"saved": true, "scene_path": root.scene_file_path}
@@ -1481,7 +1489,11 @@ func _reload_plugin() -> Dictionary:
 	# bytes are currently installed, so refuse to proceed when the release
 	# manifest is missing or does not match. This is not a separate opt-in
 	# command -- every in-editor reload/update passes through it.
-	var integrity := _verify_addon_integrity({})
+	# A configured signing key makes signatures mandatory for updates, matching
+	# the adapter-side CLI policy. Without a key, checksum verification still
+	# gates the reload so corrupted/unknown content is refused.
+	var require_signature := not OS.get_environment("DCC_MCP_ADDON_SIGNING_KEY").strip_edges().is_empty()
+	var integrity := _verify_addon_integrity({"require_signature": require_signature})
 	if integrity.has("__error__") or not bool(integrity.get("ok", false)):
 		return _error("Addon integrity gate failed; refusing to reload: %s" % str(integrity.get("__error__", integrity.get("problems", []))))
 	# Disabling the plugin synchronously destroys this very call stack before
@@ -1917,25 +1929,53 @@ func _get_project_test_context() -> Dictionary:
 		"executable": OS.get_executable_path(), "engine_version": Engine.get_version_info().string}
 
 
+# Normalize a parsed JSON value into the form Python's json.dumps(sort_keys=True,
+# separators=(",", ":")) emits: sorted object keys and whole numbers as ints.
+# Godot's JSON parser yields floats for every number, so without this step a
+# schema value of 1 would serialize as "1.0" and break HMAC parity with the
+# release signer.
+func _json_canonical(value) -> Variant:
+	if value is Dictionary:
+		var out := {}
+		var keys = value.keys()
+		keys.sort()
+		for k in keys:
+			out[str(k)] = _json_canonical(value[k])
+		return out
+	elif value is Array:
+		var out := []
+		for item in value:
+			out.append(_json_canonical(item))
+		return out
+	elif value is float and is_equal_approx(value, round(value)):
+		return int(value)
+	return value
+
+
 func _verify_addon_integrity(params: Dictionary) -> Dictionary:
 	# In-editor verifier: compare every addon file's SHA-256 against the release
 	# manifest shipped with the addon. Verification is fail-closed: a missing or
 	# malformed manifest, a missing/extra file, or a digest mismatch is reported
-	# as an error so a caller can refuse to update. Signature verification (HMAC)
-	# is authoritative on the Python side; this host check always reports whether
-	# a signature is present so policy can require one.
+	# as an error so a caller can refuse to update. When "require_signature" is
+	# true the manifest's HMAC is checked here too, using a signing key supplied
+	# in params or the environment; a claimed "signed" flag alone is never
+	# sufficient to authenticate a manifest.
 	for field in params:
-		if field not in ["require_signature"]: return _error("Unsupported addon integrity field: %s" % field)
+		if field not in ["require_signature", "signing_key"]: return _error("Unsupported addon integrity field: %s" % field)
 	if params.has("require_signature") and not params.require_signature is bool:
 		return _error("require_signature must be a boolean")
 	var require_signature := bool(params.get("require_signature", false))
 	var addon_dir := "res://addons/dcc_mcp_godot"
-	var manifest_path := addon_dir + "/.dcc-mcp-manifest.json"
+	var manifest_name := ".dcc-mcp-manifest.json"
+	var manifest_path := addon_dir + "/" + manifest_name
 	var manifest_file := FileAccess.open(manifest_path, FileAccess.READ)
 	if manifest_file == null: return _error("Addon integrity manifest is missing")
-	if manifest_file.get_length() > 1048576: return _error("Addon integrity manifest exceeds bounded size")
-	var parsed = JSON.parse_string(manifest_file.get_as_text())
+	var manifest_text := manifest_file.get_as_text()
+	if manifest_file.get_length() > 1048576:
+		manifest_file.close()
+		return _error("Addon integrity manifest exceeds bounded size")
 	manifest_file.close()
+	var parsed = JSON.parse_string(manifest_text)
 	if not parsed is Dictionary: return _error("Addon integrity manifest is malformed")
 	var manifest: Dictionary = parsed
 	if int(manifest.get("schema", -1)) != 1 or str(manifest.get("algorithm", "")) != "sha256":
@@ -1943,15 +1983,38 @@ func _verify_addon_integrity(params: Dictionary) -> Dictionary:
 	var declared = manifest.get("files", {})
 	if not declared is Dictionary: return _error("Addon integrity manifest file table is invalid")
 	var signed := bool(manifest.get("signed", false))
-	if require_signature and not signed: return _error("Addon integrity manifest is unsigned")
+	var signature_verified := false
+	if signed:
+		# Compute the HMAC over the canonical document exactly the way the Python
+		# builder does: sorted keys, no spaces, integer values kept as integers.
+		# Godot parses all JSON numbers as floats, so normalize whole numbers back
+		# to ints (schema: 1 must stay "1", not "1.0") before stringifying.
+		var key_text := str(params.get("signing_key", OS.get_environment("DCC_MCP_ADDON_SIGNING_KEY")))
+		var expected_signature := str(manifest.get("signature", ""))
+		if not key_text.is_empty() and expected_signature.length() == 64:
+			var unsigned: Dictionary = manifest.duplicate(true)
+			unsigned.erase("signature")
+			var canonical := _json_canonical(unsigned)
+			var context := HMACContext.new()
+			# 2 is HMACContext's SHA-256 method id (verified against Python's
+			# hmac.new(key, canonical_json, sha256) on Godot 4.7).
+			if context.start(2, key_text.to_utf8_buffer()) == OK:
+				context.update(JSON.stringify(canonical).to_utf8_buffer())
+				var digest := context.finish().hex_encode()
+				signature_verified = digest == expected_signature
+	if require_signature and not signature_verified:
+		return _error("Addon integrity signature could not be verified")
 	var problems: Array[String] = []
 	var verified := 0
-	# Detect files added after the release manifest was signed. Skip derived
-	# content: the manifest itself and Godot-generated .uid resource-id metadata
-	# (created on import) are never part of the declared release file table.
-	for present in _collect_files(addon_dir, []):
+	# Full-tree traversal including dot-prefixed entries. The shared _collect_files
+	# is bounded by MAX_RESULTS and skips hidden files, so it cannot prove the tree
+	# is complete; use a dedicated unbounded walk and fail closed at the cap.
+	var present_files: Array[String] = []
+	var traversal = _collect_all_addon_files(addon_dir, present_files, 0)
+	if traversal != 0: return _error("Addon integrity traversal incomplete")
+	for present in present_files:
 		var rel := present.trim_prefix(addon_dir + "/")
-		if rel == ".dcc-mcp-manifest.json": continue
+		if rel == manifest_name: continue
 		if rel.ends_with(".uid"): continue
 		if not declared.has(rel): problems.append("unexpected:%s" % rel)
 	for name in declared.keys():
@@ -1971,8 +2034,32 @@ func _verify_addon_integrity(params: Dictionary) -> Dictionary:
 			continue
 		verified += 1
 	if not problems.is_empty():
-		return {"ok": false, "signed": signed, "verified_files": verified, "problems": problems}
-	return {"ok": true, "signed": signed, "verified_files": verified, "problems": []}
+		return {"ok": false, "signed": signed, "signature_verified": signature_verified, "verified_files": verified, "problems": problems}
+	return {"ok": true, "signed": signed, "signature_verified": signature_verified, "verified_files": verified, "problems": []}
+
+
+# Enumerate every file under a res:// directory, including dot-prefixed entries.
+# Returns 0 on success or a non-zero code when the traversal exceeded its bound.
+func _collect_all_addon_files(path: String, output: Array[String], depth: int) -> int:
+	if depth > 64 or output.size() >= 100000: return 1
+	var directory := DirAccess.open(path)
+	if directory == null: return 1
+	directory.list_dir_begin()
+	var name := directory.get_next()
+	while not name.is_empty():
+		if name == "." or name == "..":
+			name = directory.get_next()
+			continue
+		var child := path.path_join(name)
+		if directory.current_is_dir():
+			if _collect_all_addon_files(child, output, depth + 1) != 0:
+				directory.list_dir_end()
+				return 1
+		else:
+			output.append(child)
+		name = directory.get_next()
+	directory.list_dir_end()
+	return 0
 
 
 func _get_export_info() -> Dictionary:

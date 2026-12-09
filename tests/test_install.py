@@ -579,6 +579,9 @@ def test_release_install_refuses_to_regenerate_a_missing_or_invalid_manifest(
     source.mkdir()
     (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
     monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    # Release status is independent of manifest presence: force it via metadata
+    # so a missing manifest fails closed instead of being misread as dev mode.
+    monkeypatch.setattr(install_project, "_source_is_release", lambda: True)
     document = addon_manifest.build_manifest(source)
     manifest_text = json.dumps(document, sort_keys=True, indent=2) + "\n"
     (source / addon_manifest.MANIFEST_NAME).write_text(manifest_text, encoding="utf-8")
@@ -601,6 +604,81 @@ def test_release_install_refuses_to_regenerate_a_missing_or_invalid_manifest(
     assert (destination / addon_manifest.MANIFEST_NAME).read_text(encoding="utf-8") == "not json"
 
 
+def test_receipt_records_shipped_manifest_once(tmp_path: Path, monkeypatch) -> None:
+    """A release source shipping a manifest must not duplicate it in the receipt.
+
+    The source loop already records every shipped file. Appending the manifest
+    a second time produced ``owned_path_duplicate`` and made a normal wheel
+    install impossible to validate.
+    """
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "project.godot").write_text("[application]\n", encoding="utf-8")
+    destination = project / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    document = addon_manifest.build_manifest(source)
+    (source / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True), encoding="utf-8"
+    )
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    # Ship the same manifest bytes into the installed tree.
+    import shutil
+
+    for item in source.iterdir():
+        if item.is_file():
+            shutil.copy2(item, destination / item.name)
+
+    receipt_path = install_project.write_receipt(
+        project,
+        destination,
+        plugin_config_action="entry_added",
+        godot={"path": str(tmp_path / "godot"), "version": "4.4.1"},
+        python=Path("python"),
+    )
+    entries = json.loads(receipt_path.read_text(encoding="utf-8"))["owned_files"]
+    paths = [entry["path"] for entry in entries]
+    assert len(paths) == len(set(paths))
+    # The installed tree validates without an owned_path_duplicate error.
+    loaded, owned = install_project.validate_receipt(project)
+    assert len(owned) == len(paths)
+
+
+def test_unowned_files_survive_a_release_upgrade(tmp_path: Path, monkeypatch) -> None:
+    """An upgrade preserves unowned files and still verifies the release manifest."""
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    project = tmp_path / "project"
+    project.mkdir()
+    destination = project / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    monkeypatch.setattr(install_project, "_source_is_release", lambda: True)
+    document = addon_manifest.build_manifest(source)
+    manifest = json.dumps(document, sort_keys=True)
+    (source / addon_manifest.MANIFEST_NAME).write_text(manifest, encoding="utf-8")
+
+    # An unowned file created by a previous install must be preserved and must
+    # not make verification of the owned release files fail.
+    (destination / "user-note.txt").write_text("keep me\n", encoding="utf-8")
+    (destination / addon_manifest.MANIFEST_NAME).write_text(manifest, encoding="utf-8")
+
+    backup = install_project.stage_addon(destination)
+    assert backup is not None
+    assert (destination / "user-note.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert addon_manifest.load_manifest(destination) is not None
+
+
 def test_dev_source_tree_still_mints_a_local_manifest(tmp_path: Path, monkeypatch) -> None:
     """Editable/dev checkout (no shipped manifest) still gets a local manifest."""
     from dcc_mcp_godot import addon_manifest, install_project
@@ -611,6 +689,8 @@ def test_dev_source_tree_still_mints_a_local_manifest(tmp_path: Path, monkeypatc
     empty_source = tmp_path / "source"
     empty_source.mkdir()
     monkeypatch.setattr(install_project, "addon_source", lambda: empty_source)
+    monkeypatch.setattr(install_project, "_source_is_release", lambda: False)
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
 
     install_project._write_installed_manifest(destination)
     document = addon_manifest.load_manifest(destination)

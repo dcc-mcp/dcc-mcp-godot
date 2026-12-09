@@ -41,10 +41,15 @@ def generate_token() -> str:
 
 
 def token_matches(presented: Any, expected: str) -> bool:
-    """Constant-time comparison for a presented token against the active one."""
-    if not isinstance(presented, str) or not presented:
+    """Constant-time comparison for a presented token against the active one.
+
+    Compare UTF-8 bytes rather than ``str`` objects: ``compare_digest`` rejects
+    non-ASCII strings, which would make a valid non-ASCII credential fail every
+    hello. Encoding both sides keeps the comparison constant-time and correct.
+    """
+    if not isinstance(presented, str) or not presented or not isinstance(expected, str):
         return False
-    return hmac.compare_digest(presented, expected)
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
 def default_token_file() -> Path:
@@ -94,8 +99,55 @@ def write_token_file(path: Path, token: str) -> None:
             pass
 
 
+def _token_file_is_private(path: Path) -> bool:
+    """True only for a regular, non-linked file owned by this user and private.
+
+    A token file is a credential: adopting a symlink, a file owned by another
+    user, or a world-readable file would let a different local process read or
+    redirect the bridge credential. Windows has no useful POSIX mode bits, so
+    there ownership and the owner-only temp directory are the practical checks;
+    the reparse-point check rejects junctions/symlinks there too.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    # Reject symlinks and junctions and require a regular file.
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    attributes = int(getattr(info, "st_file_attributes", 0))
+    reparse = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    if attributes & reparse:
+        return False
+    # Reject a file owned by a different user when ownership can be checked.
+    owner = getattr(info, "st_uid", None)
+    current_uid = getattr(os, "getuid", lambda: None)()
+    if owner is not None and current_uid is not None and owner != current_uid:
+        return False
+    # On POSIX, refuse group/world accessibility; a token file is owner-only.
+    if os.name != "nt":
+        if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            return False
+        # The containing directory must not be group/world writable either, or a
+        # different user could replace the file even if it is currently private.
+        try:
+            parent = os.stat(path.parent)
+        except OSError:
+            return False
+        if parent.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+    return True
+
+
 def read_token_file(path: Path) -> str | None:
-    """Read a stored token, or ``None`` when absent or unusable."""
+    """Read a stored token, or ``None`` when absent or unusable.
+
+    The same ownership/permission/symlink checks apply to the initial load and
+    to every watchdog poll, so a credential swapped in behind the bridge's back
+    is never adopted from an unsafe file.
+    """
+    if not _token_file_is_private(path):
+        return None
     try:
         token = path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):

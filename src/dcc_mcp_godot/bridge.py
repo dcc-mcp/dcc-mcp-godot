@@ -50,6 +50,10 @@ _bridge: DccBridge | None = None
 _lock = threading.Lock()
 
 
+class BridgeTokenConfigurationError(RuntimeError):
+    """Raised when rotate/revoke cannot affect an explicitly configured token."""
+
+
 class HostCommitGuard(Protocol):
     """One-shot cancellation claim evaluated where a host mutation is sent."""
 
@@ -207,6 +211,14 @@ class GodotDccBridge(DccBridge):
         # loop polls the shared token file and drops stale sessions itself.
         self._token_watchdog: asyncio.Task[Any] | None = None
         self._token_poll_interval = TOKEN_FILE_POLL_INTERVAL
+        # Bumped on every credential change. A hello that was authenticated
+        # against generation N must not register a session after a rotation to
+        # N+1 completes between its token check and its async handshake.
+        self._auth_generation = 0
+        # True when the bridge's credential came from an explicit environment
+        # token rather than the shared file; rotate/revoke must not report
+        # success while such a credential remains active.
+        self._explicit_token = False
 
     _AUTH_DISABLED = object()
     _AUTH_REVOKED = object()
@@ -226,6 +238,8 @@ class GodotDccBridge(DccBridge):
                 self._auth_token = token
             else:
                 self._auth_token = token or self._AUTH_REVOKED
+            # Any credential change invalidates in-flight hellos.
+            self._auth_generation += 1
             stale_peers = self._authenticated_peers
             self._authenticated_peers = set()
         # Drop the live sockets too. Cleaning the peer set alone would leave the
@@ -301,14 +315,29 @@ class GodotDccBridge(DccBridge):
         with self._auth_lock:
             return self._auth_token not in (self._AUTH_DISABLED,)
 
-    def _hello_is_authenticated(self, message: dict[str, Any]) -> bool:
+    def _authenticate_hello(self, message: dict[str, Any]) -> tuple[bool, int]:
+        """Check the hello token and snapshot the credential generation atomically.
+
+        Returning the generation from the same lock acquisition that reads the
+        token closes the gap where a rotation between the check and the async
+        handshake could otherwise admit a socket authenticated with the old
+        credential.
+        """
         with self._auth_lock:
             expected = self._auth_token
+            generation = self._auth_generation
         if expected is self._AUTH_DISABLED:
-            return True
+            return True, generation
         if expected is self._AUTH_REVOKED:
-            return False
-        return token_matches(message.get(TOKEN_HELLO_FIELD), expected)
+            return False, generation
+        return token_matches(message.get(TOKEN_HELLO_FIELD), expected), generation
+
+    def _hello_is_authenticated(self, message: dict[str, Any]) -> bool:
+        return self._authenticate_hello(message)[0]
+
+    def _auth_generation_snapshot(self) -> int:
+        with self._auth_lock:
+            return self._auth_generation
 
     async def _reject_unauthenticated(self, ws: Any, reason: str) -> None:
         """Send a one-shot rejection and close the unauthenticated socket."""
@@ -512,7 +541,9 @@ class GodotDccBridge(DccBridge):
         if target is not None:
             await target.send(text)
 
-    async def _handle_hello(self, message: dict[str, Any], ws: Any) -> None:
+    async def _handle_hello(
+        self, message: dict[str, Any], ws: Any, generation: int | None = None
+    ) -> None:
         transport = message.get("transport")
         limit = transport.get("max_message_bytes") if isinstance(transport, dict) else None
         if type(limit) is not int or not LEGACY_BRIDGE_MESSAGE_BYTES <= limit <= (
@@ -520,9 +551,19 @@ class GodotDccBridge(DccBridge):
         ):
             limit = LEGACY_BRIDGE_MESSAGE_BYTES
         self._peer_message_limits[ws] = limit
+        if generation is None:
+            generation = self._auth_generation_snapshot()
         await super()._handle_hello(message, ws)
         with self._auth_lock:
-            self._authenticated_peers.add(ws)
+            stale = self._auth_generation != generation
+            if not stale:
+                self._authenticated_peers.add(ws)
+        if stale:
+            # A rotation landed while the core registered this socket. Drop the
+            # session it just created so the old-credential hello cannot leave a
+            # live, authenticated connection behind.
+            self._drop_peers({ws})
+            await self._reject_unauthenticated(ws, "credentials changed")
 
     @staticmethod
     def _guarded_request_digest(message: dict[str, Any]) -> str:
@@ -544,10 +585,11 @@ class GodotDccBridge(DccBridge):
             return
         message_type = message.get("type") if isinstance(message, dict) else None
         if message_type == "hello":
-            if not self._hello_is_authenticated(message):
+            authenticated, generation = self._authenticate_hello(message)
+            if not authenticated:
                 await self._reject_unauthenticated(ws, "invalid_token")
                 return
-            await self._handle_hello(message, ws)
+            await self._handle_hello(message, ws, generation)
             return
         if not self._peer_is_authenticated(ws):
             await self._reject_unauthenticated(ws, "hello_required")
@@ -769,6 +811,10 @@ def get_bridge() -> DccBridge:
                 os.environ[TOKEN_FILE_ENV] = str(token_file)
             elif configured:
                 token = configured
+                # The credential lives in the environment, not the token file.
+                # Rotate/revoke must refuse rather than report success while this
+                # active credential stays valid.
+                instance._explicit_token = True
             else:
                 token = instance._AUTH_DISABLED
             instance.set_auth_token(token)
@@ -791,17 +837,34 @@ def stop_bridge() -> None:
         bridge.disconnect()
 
 
+def _assert_token_file_backed(running: DccBridge | None) -> None:
+    """Refuse token-file operations when the active credential is not file-backed.
+
+    With ``DCC_MCP_GODOT_BRIDGE_TOKEN`` set, the bridge reads the credential from
+    the environment on every connection; rewriting the token file changes
+    nothing. Reporting success there would be a lie, so callers must be told the
+    token is externally configured and must be rotated by updating that source.
+    """
+    if isinstance(running, GodotDccBridge) and running._explicit_token:
+        raise BridgeTokenConfigurationError(
+            "bridge token is configured through the environment; "
+            "rotate it by updating that configuration and restarting"
+        )
+
+
 def rotate_bridge_token(path: Path | None = None) -> str:
     """Mint a new token, persist it, and revoke all current bridge sessions.
 
     Returns the new token so callers that manage distribution can hand it out.
     The running bridge (if any) is updated in place so the change takes effect
-    without a restart.
+    without a restart. An explicitly configured (environment) token cannot be
+    rotated this way and is rejected instead of silently doing nothing.
     """
+    running = _bridge
+    _assert_token_file_backed(running)
     target = path or default_token_file()
     token = generate_token()
     write_token_file(target, token)
-    running = _bridge
     if isinstance(running, GodotDccBridge):
         running._token_file = target
         running.set_auth_token(token)
@@ -809,10 +872,15 @@ def rotate_bridge_token(path: Path | None = None) -> str:
 
 
 def revoke_bridge_token(path: Path | None = None) -> bool:
-    """Delete the token file and refuse all bridge connections until rotated."""
+    """Delete the token file and refuse all bridge connections until rotated.
+
+    An explicitly configured (environment) token is not affected by the file, so
+    this raises rather than reporting a revocation that did not happen.
+    """
+    running = _bridge
+    _assert_token_file_backed(running)
     target = path or default_token_file()
     removed = revoke_token_file(target)
-    running = _bridge
     if isinstance(running, GodotDccBridge):
         running._token_file = target
         running.set_auth_token(None)

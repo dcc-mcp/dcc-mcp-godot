@@ -422,16 +422,44 @@ def atomic_write(
         raise
 
 
-def _source_ships_manifest() -> bool:
-    """True when the packaged addon ships a build-time integrity manifest.
+def _source_is_release() -> bool:
+    """True when the addon comes from an installed release, not a dev checkout.
 
-    Release wheels stamp a manifest at build time; editable/dev source trees do
-    not. This is the authoritative signal for whether an install must verify a
-    shipped manifest or may mint a local one.
+    Release status is derived from packaging metadata, never from whether a
+    manifest happens to be present. A release whose manifest is missing or
+    unreadable is still a release and must fail closed; treating manifest
+    absence as "dev" would let it re-mint a digest from the very bytes being
+    installed, which is self-certification. An editable/dev checkout (or a
+    source tree with no installed distribution) is the only case where a local
+    manifest may be minted. ``DCC_MCP_GODOT_DEV_SOURCE=1`` forces dev mode for
+    local source builds that install a wheel without going through the build
+    hook.
     """
-    from .addon_manifest import MANIFEST_NAME
+    import importlib.metadata
+    import sysconfig
 
-    return (addon_source() / MANIFEST_NAME).is_file()
+    if os.environ.get("DCC_MCP_GODOT_DEV_SOURCE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    try:
+        distribution = importlib.metadata.distribution("dcc-mcp-godot")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    # An editable install points at a source tree; it is a dev checkout even
+    # though a distribution record exists.
+    try:
+        direct = json.loads(distribution.read_text("direct_url.json") or "{}")
+        if isinstance(direct, dict) and isinstance(direct.get("dir_info"), dict):
+            if direct["dir_info"].get("editable"):
+                return False
+    except (OSError, ValueError, TypeError):
+        pass
+    # A regular wheel install places the package inside site-packages.
+    purelib = sysconfig.get_paths().get("purelib", "")
+    if not purelib:
+        return False
+    base = Path(purelib).resolve()
+    package = Path(__file__).resolve().parent
+    return base in package.parents
 
 
 def _verify_shipped_manifest(destination: Path) -> bool:
@@ -439,34 +467,33 @@ def _verify_shipped_manifest(destination: Path) -> bool:
 
     A manifest missing or unreadable at install time means the release payload
     is incomplete. Minting a replacement from the staged bytes would bless
-    whatever content is present, so this fails closed.
+    whatever content is present, so this fails closed. Unowned files are
+    tolerated: an upgrade deliberately preserves files the receipt does not
+    own, and those must not invalidate the release-owned files being verified.
+    The strict full-tree check remains in force for every other caller.
     """
     from .addon_manifest import load_manifest, verify_manifest
 
     shipped = load_manifest(destination)
     if shipped is None:
         return False
-    return bool(verify_manifest(destination, shipped)["ok"])
+    return bool(verify_manifest(destination, shipped, allow_extra=True)["ok"])
 
 
 def _write_installed_manifest(destination: Path) -> None:
-    """Verify the shipped manifest, or mint one only for a dev source tree.
+    """Verify the shipped manifest for a release; mint one only for a dev tree.
 
-    Release wheels carry a manifest generated at build time from the exact bytes
-    shipped. Verifying that manifest here (it is already copied by ``copytree``)
-    keeps it authoritative for the installed tree: a tampered, truncated, or
-    missing release manifest is refused. A local manifest is minted only when
-    the source tree ships none (editable/dev checkout); a release payload never
-    regenerates its own digest at install time.
+    Release installs verify the manifest stamped into the wheel from the exact
+    shipped bytes. A tampered, truncated, or missing release manifest is
+    refused rather than regenerated. Only an editable/dev checkout mints a
+    local manifest, and that manifest is never treated as a release signature.
     """
     from .addon_manifest import SIGNING_KEY_ENV, write_manifest
 
-    if _source_ships_manifest():
+    if _source_is_release():
         if not _verify_shipped_manifest(destination):
             raise ReceiptError("installed_addon_manifest_missing_or_invalid")
         return
-    # Dev/editable checkout: no release manifest ships, so mint one locally.
-    # Such a manifest is never treated as a release signature.
     key = os.environ.get(SIGNING_KEY_ENV)
     write_manifest(destination, signing_key=key.encode("utf-8") if key else None)
 
@@ -666,13 +693,15 @@ def write_receipt(
     # The integrity manifest is derived from the installed bytes at stage time.
     # Include it in ownership so uninstall removes it and any post-install edit
     # is detected by the same receipt check as the rest of the addon. A release
-    # wheel already ships the manifest in the source loop above, so only add a
-    # destination-only manifest that has not already been recorded.
+    # wheel already ships the manifest inside the source tree, so the loop above
+    # recorded it; add it only for a dev checkout that mints it after staging.
+    # Recording a path twice trips ``owned_path_duplicate`` on validation and
+    # makes an otherwise valid install impossible to commit.
     from .addon_manifest import MANIFEST_NAME
 
-    manifest_relative = (destination / MANIFEST_NAME).relative_to(project).as_posix()
-    recorded = {entry["path"] for entry in owned_files}
     manifest_path = destination / MANIFEST_NAME
+    manifest_relative = manifest_path.relative_to(project).as_posix()
+    recorded = {entry["path"] for entry in owned_files}
     if manifest_path.is_file() and manifest_relative not in recorded:
         _lstat_regular_file(manifest_path, "owned_file_not_regular")
         manifest_digest = _sha256(manifest_path)

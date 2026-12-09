@@ -119,7 +119,8 @@ def test_reload_plugin_is_gated_by_integrity_verification() -> None:
     ).read_text(encoding="utf-8")
     start = source.index("func _reload_plugin(")
     body = source[start : source.index("func _reload_project(", start)]
-    assert "_verify_addon_integrity({})" in body
+    assert "_verify_addon_integrity(" in body
+    assert "require_signature" in body
     assert 'integrity.has("__error__")' in body
     assert "refusing to reload" in body
     assert 'return {"reloading": true' in body
@@ -132,3 +133,39 @@ def test_generated_uid_metadata_does_not_fail_verification(addon_dir: Path) -> N
     report = addon_manifest.verify_manifest(addon_dir, document)
     assert report["ok"] is True, report["problems"]
     assert "plugin.gd.uid" not in document["files"]
+
+
+def test_hidden_files_are_covered_by_manifest_and_detected_as_extra(
+    addon_dir: Path,
+) -> None:
+    """A dot-prefixed file must not escape the integrity tree check."""
+    document = addon_manifest.build_manifest(addon_dir)
+    hidden = addon_dir / ".hidden-secret.gd"
+    hidden.write_text("extra\n", encoding="utf-8")
+    report = addon_manifest.verify_manifest(addon_dir, document)
+    assert report["ok"] is False
+    assert "unexpected:.hidden-secret.gd" in report["problems"]
+
+
+def test_signature_verified_requires_a_successful_hmac(addon_dir: Path, monkeypatch) -> None:
+    """A claimed 'signed' flag alone must never certify signature verification."""
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+    document = addon_manifest.build_manifest(addon_dir, signing_key=b"release-secret")
+    # No key available: the signature cannot be verified.
+    report = addon_manifest.verify_manifest(addon_dir, document)
+    assert report["signed"] is True
+    assert report["signature_verified"] is False
+    assert "signing_key_unavailable" in report["problems"]
+    assert "ok" in report and report["ok"] is False
+
+    # Wrong key: mismatch, still not verified.
+    monkeypatch.setenv(addon_manifest.SIGNING_KEY_ENV, "wrong-key")
+    report = addon_manifest.verify_manifest(addon_dir, document, require_signature=True)
+    assert report["signature_verified"] is False
+    assert "signature_mismatch" in report["problems"]
+
+    # Correct key: verified only now.
+    monkeypatch.setenv(addon_manifest.SIGNING_KEY_ENV, "release-secret")
+    report = addon_manifest.verify_manifest(addon_dir, document, require_signature=True)
+    assert report["signature_verified"] is True
+    assert report["ok"] is True

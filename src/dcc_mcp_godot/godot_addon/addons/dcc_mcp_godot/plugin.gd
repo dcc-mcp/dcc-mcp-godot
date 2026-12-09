@@ -148,6 +148,10 @@ func _bridge_token() -> String:
 	if not explicit.is_empty(): return explicit
 	var path := OS.get_environment(BRIDGE_TOKEN_FILE_ENV).strip_edges()
 	if path.is_empty():
+		# Match Python's tempfile.gettempdir() candidate order: TMPDIR, TEMP,
+		# TMP. The adapter publishes the exact path via the env var when
+		# available, but a separately launched editor must derive the same
+		# default or it silently reads no credential and fails to connect.
 		var default_dir := OS.get_environment("TMPDIR")
 		if default_dir.is_empty(): default_dir = OS.get_environment("TEMP")
 		if default_dir.is_empty(): default_dir = OS.get_environment("TMP")

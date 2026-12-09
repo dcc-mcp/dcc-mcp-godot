@@ -11,7 +11,11 @@ import zlib
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .write_confinement import write_confinement_error
+from .write_confinement import (
+    path_has_symlink,
+    resolved_path_is_within,
+    write_confinement_error,
+)
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _FORMATS = {
@@ -158,6 +162,15 @@ def _prepare_screenshot(
     denial = write_confinement_error(snapshot["output_path"])
     if denial is not None:
         raise ValueError(denial)
+    # A lexically valid path can still redirect the published PNG outside the
+    # project when a parent directory is a symlink. The staging file is created
+    # by the host inside the project next to the declared output, so its parent
+    # chain is the trusted project boundary. Refuse links in either path and
+    # require the resolved output to stay within that boundary.
+    if path_has_symlink(raw_path) or path_has_symlink(output_path):
+        raise ValueError("Godot screenshot path must not traverse a symbolic link")
+    if not resolved_path_is_within(output_path, raw_path.parent):
+        raise ValueError("Godot screenshot output must resolve inside the project")
     width = _required_positive_int(result, "width")
     height = _required_positive_int(result, "height")
     format_name = _required_string(snapshot, "format").lower()

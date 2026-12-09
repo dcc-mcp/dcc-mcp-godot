@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 
+import pytest
 import websockets
 
 from dcc_mcp_godot import bridge
@@ -50,11 +52,44 @@ def test_token_file_roundtrip_and_revocation(tmp_path) -> None:
     assert revoke_token_file(path) is False
 
 
+def test_token_file_rejects_symlink_and_non_owner_file(tmp_path) -> None:
+    """A credential must not be adopted from a symlink or a foreign-owned file."""
+    real = tmp_path / "real.token"
+    token = generate_token()
+    write_token_file(real, token)
+
+    link = tmp_path / "link.token"
+    try:
+        link.symlink_to(real)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is not permitted")
+    # A symlinked credential path is never adopted.
+    assert read_token_file(link) is None
+
+    # A file that is group-readable is not private on POSIX.
+    if os.name != "nt":
+        real.chmod(0o644)
+        try:
+            assert read_token_file(real) is None
+        finally:
+            real.chmod(0o600)
+
+
+def test_non_ascii_token_is_compared_as_utf8_bytes() -> None:
+    """Non-ASCII credentials must still authenticate (constant-time)."""
+    from dcc_mcp_godot.bridge_auth import token_matches
+
+    token = "secret-令牌-🔑"
+    assert token_matches(token, token)
+    assert not token_matches("other", token)
+
+
 def test_rotate_changes_active_token(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(bridge, "_bridge", None)
-    monkeypatch.setenv(bridge.TOKEN_ENV, generate_token())
+    monkeypatch.delenv(bridge.TOKEN_ENV, raising=False)
     monkeypatch.setattr(bridge, "default_token_file", lambda: tmp_path / "token")
-    monkeypatch.setattr(bridge, "load_or_create_token", lambda _path: generate_token())
+    initial = generate_token()
+    write_token_file(tmp_path / "token", initial)
     started = bridge.get_bridge()
     assert isinstance(started, bridge.GodotDccBridge)
     original = started._auth_token
@@ -69,9 +104,9 @@ def test_rotate_changes_active_token(tmp_path, monkeypatch) -> None:
 
 def test_revoke_refuses_all_connections_until_rotated(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(bridge, "_bridge", None)
-    monkeypatch.setenv(bridge.TOKEN_ENV, generate_token())
+    monkeypatch.delenv(bridge.TOKEN_ENV, raising=False)
     monkeypatch.setattr(bridge, "default_token_file", lambda: tmp_path / "token")
-    monkeypatch.setattr(bridge, "load_or_create_token", lambda _path: generate_token())
+    write_token_file(tmp_path / "token", generate_token())
     started = bridge.get_bridge()
     assert isinstance(started, bridge.GodotDccBridge)
     assert started.requires_auth()
@@ -79,6 +114,25 @@ def test_revoke_refuses_all_connections_until_rotated(tmp_path, monkeypatch) -> 
     bridge.revoke_bridge_token(tmp_path / "token")
     assert started._auth_token is started._AUTH_REVOKED
     assert not started._peer_is_authenticated(object())
+    bridge.stop_bridge()
+
+
+def test_rotate_revoke_reject_explicitly_configured_token(tmp_path, monkeypatch) -> None:
+    """Rotate/revoke must not report success on an environment-backed token.
+
+    With DCC_MCP_GODOT_BRIDGE_TOKEN set, rewriting the file changes nothing the
+    bridge reads. The commands must refuse instead of silently doing nothing.
+    """
+    monkeypatch.setattr(bridge, "_bridge", None)
+    monkeypatch.setenv(bridge.TOKEN_ENV, generate_token())
+    monkeypatch.setattr(bridge, "default_token_file", lambda: tmp_path / "token")
+    started = bridge.get_bridge()
+    assert started._explicit_token is True
+    with pytest.raises(bridge.BridgeTokenConfigurationError):
+        bridge.rotate_bridge_token(tmp_path / "token")
+    with pytest.raises(bridge.BridgeTokenConfigurationError):
+        bridge.revoke_bridge_token(tmp_path / "token")
+    assert started.requires_auth()
     bridge.stop_bridge()
 
 
@@ -273,6 +327,49 @@ def test_idle_session_dropped_by_cross_process_rotation_without_message(tmp_path
             await asyncio.wait_for(websocket.wait_closed(), timeout=3.0)
             assert running._auth_token == second
             assert running._authenticated_peers == set()
+
+    try:
+        asyncio.run(probe())
+    finally:
+        running.disconnect()
+
+
+def test_hello_authenticated_with_stale_token_is_not_admitted_after_rotation() -> None:
+    """A rotation between the hello token check and handshake must not admit it.
+
+    The credential generation is snapshotted atomically with the token check;
+    a rotation in between changes the generation, so the socket is registered
+    neither as an authenticated peer nor as a live session.
+    """
+    port = _free_port()
+    token = generate_token()
+    running = bridge.GodotDccBridge(host="127.0.0.1", port=port)
+    running.set_auth_token(token)
+    _original_handle_hello = running._handle_hello
+
+    async def rotate_during_handshake(message, ws, generation=None):
+        # Simulate a rotation landing after the token was checked but before the
+        # core registered the session (the race the generation guard closes).
+        running.set_auth_token(generate_token())
+        await _original_handle_hello(message, ws, generation)
+
+    running._handle_hello = rotate_during_handshake  # type: ignore[method-assign]
+    running.connect(wait_for_dcc=False)
+
+    async def probe() -> None:
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as websocket:
+            await websocket.send(
+                json.dumps({"type": "hello", "client": "godot", TOKEN_HELLO_FIELD: token})
+            )
+            # The core sends hello_ack while registering the socket; the guard
+            # must immediately tear the stale session down afterwards.
+            await asyncio.wait_for(websocket.recv(), timeout=2.0)
+            await asyncio.wait_for(websocket.wait_closed(), timeout=2.0)
+
+        # No authenticated peer and no connected session may remain.
+        await asyncio.sleep(0.05)
+        assert running._authenticated_peers == set()
+        assert not running.is_connected()
 
     try:
         asyncio.run(probe())
