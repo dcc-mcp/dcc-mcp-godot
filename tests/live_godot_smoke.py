@@ -1128,6 +1128,59 @@ def run_smoke(godot: Path, *, capacity_only: bool = False, windowed: bool = Fals
                         f"Nested editor screenshot was not finalized: {nested_editor_screenshot!r}"
                     )
 
+                # Targeted 2D capture: add a Control far outside the viewport,
+                # capture it by node path, and verify the host restored the view.
+                # Under --headless the editor viewport image is unavailable, so
+                # this is only an assertion on a windowed host; the contract and
+                # geometry are covered by test_target_screenshot_contract.py.
+                target_capture_tool = _resolve_tool_name(mcp_url, "capture_target_screenshot")
+                set_property_tool = _resolve_tool_name(mcp_url, "update_property")
+                _call_tool(
+                    mcp_url,
+                    add_node_tool,
+                    {"type": "ColorRect", "name": "OffscreenHUD", "parent_path": "."},
+                )
+                for prop_name, prop_value in (
+                    ("position", [5000, 5000]),
+                    ("size", [240, 120]),
+                ):
+                    _call_tool(
+                        mcp_url,
+                        set_property_tool,
+                        {
+                            "node_path": "OffscreenHUD",
+                            "property": prop_name,
+                            "value": prop_value,
+                        },
+                    )
+                target_capture_path = project / "captures" / "target" / "hud.png"
+                try:
+                    target_capture = _tool_context(
+                        _call_tool(
+                            mcp_url,
+                            target_capture_tool,
+                            {
+                                "node_path": "OffscreenHUD",
+                                "path": "res://captures/target/hud.png",
+                                "mode": "2d",
+                            },
+                        )
+                    )
+                except RuntimeError as error:
+                    if "viewport" not in str(error).lower():
+                        raise
+                    target_capture = {"headless_viewport_unavailable": True}
+                if not target_capture.get("headless_viewport_unavailable"):
+                    if (
+                        target_capture.get("target_path") != "OffscreenHUD"
+                        or target_capture.get("viewport_restored") is not True
+                        or not target_capture_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+                        or list(target_capture_path.parent.glob("hud.png.dcc-mcp-*.raw"))
+                    ):
+                        raise RuntimeError(
+                            f"Targeted offscreen capture was not finalized: {target_capture!r}"
+                        )
+
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     context = _get_context(mcp_url)

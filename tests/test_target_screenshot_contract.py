@@ -1,0 +1,228 @@
+"""Contract tests for the targeted offscreen 2D screenshot path.
+
+``capture_target_screenshot`` reframes the Godot 2D editor canvas so a named
+``Control`` or textured ``Sprite2D`` that is currently outside the viewport can
+be captured on its own, then restores the original pan/zoom. These tests pin
+the decisions that make that safe: the fit-to-80% geometry, the try/finally
+restore on success and failure, invalid-target rejection, the fail-closed
+snapshot handoff, and the published tool contract.
+
+The host runs GDScript, so the geometry is checked as a pure-Python mirror of
+the host formula and the host source is inspected for the structural guards.
+Keeping both in one file makes a host-side regression visible next to the
+formula it must satisfy.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).parents[1]
+CAPABILITIES = ROOT / "src/dcc_mcp_godot/godot_addon/addons/dcc_mcp_godot/capabilities.gd"
+PLUGIN = ROOT / "src/dcc_mcp_godot/godot_addon/addons/dcc_mcp_godot/plugin.gd"
+TOOLS = ROOT / "src/dcc_mcp_godot/skills/godot-editor/tools.yaml"
+
+
+# --------------------------------------------------------------------------
+# Pure geometry mirror of _target_reframe_transform (no Godot required).
+# --------------------------------------------------------------------------
+def reframe(
+    center: tuple[float, float],
+    size: tuple[float, float],
+    viewport: tuple[float, float],
+    fill: float,
+) -> tuple[float, float, float, float]:
+    """Return (scale_x, scale_y, origin_x, origin_y) for a centered fit.
+
+    Mirrors the host: scale is the limiting axis of (viewport*fill)/size, so
+    the target fits in both axes without distortion, and the canvas origin is
+    placed so the target center lands at the viewport center.
+    """
+    safe_size = (max(size[0], 0.0001), max(size[1], 0.0001))
+    safe_viewport = (max(viewport[0], 1.0), max(viewport[1], 1.0))
+    scale = min(
+        safe_viewport[0] * fill / safe_size[0],
+        safe_viewport[1] * fill / safe_size[1],
+    )
+    origin = (
+        safe_viewport[0] * 0.5 - center[0] * scale,
+        safe_viewport[1] * 0.5 - center[1] * scale,
+    )
+    return (scale, scale, origin[0], origin[1])
+
+
+def project(point: tuple[float, float], transform: tuple[float, float, float, float]):
+    sx, sy, ox, oy = transform
+    return (sx * point[0] + ox, sy * point[1] + oy)
+
+
+def test_reframe_centers_the_target_and_preserves_aspect_ratio() -> None:
+    # A wide 200x100 target far offscreen, in a 1000x800 viewport at 80% fill.
+    center = (5000.0, 5100.0)
+    size = (200.0, 100.0)
+    viewport = (1000.0, 800.0)
+    transform = reframe(center, size, viewport, 0.8)
+
+    # Aspect ratio preserved: both axes share one scale factor.
+    assert transform[0] == transform[1]
+    # The limiting axis is width (1000*0.8/200 = 4.0 vs 800*0.8/100 = 6.4).
+    assert transform[0] == pytest.approx(4.0)
+
+    # The target center maps to the viewport center.
+    assert project(center, transform) == pytest.approx((500.0, 400.0))
+
+    # The whole target fits within 80% of each axis: width 200*4=800=80% of
+    # 1000, height 100*4=400 (<80% of 800).
+    left_top = project((center[0] - 100, center[1] - 50), transform)
+    right_bottom = project((center[0] + 100, center[1] + 50), transform)
+    assert right_bottom[0] - left_top[0] == pytest.approx(viewport[0] * 0.8)
+    assert right_bottom[1] - left_top[1] <= viewport[1] * 0.8 + 1e-9
+    assert 0 <= left_top[0] <= right_bottom[0] <= viewport[0]
+    assert 0 <= left_top[1] <= right_bottom[1] <= viewport[1]
+
+
+def test_reframe_handles_tall_target_and_degenerate_bounds() -> None:
+    # A tall target is limited by height instead of width.
+    transform = reframe((20.0, 30.0), (50.0, 200.0), (800.0, 1000.0), 0.8)
+    assert transform[0] == pytest.approx(transform[1])
+    assert transform[0] == pytest.approx(4.0)  # 1000*0.8/200
+    assert project((20.0, 30.0), transform) == pytest.approx((400.0, 500.0))
+
+    # A zero-size target cannot make the scale infinite.
+    transform = reframe((0.0, 0.0), (0.0, 0.0), (100.0, 100.0), 0.8)
+    assert 0 < transform[0] < float("inf")
+    assert project((0.0, 0.0), transform) == pytest.approx((50.0, 50.0))
+
+
+# --------------------------------------------------------------------------
+# Host source structural guards.
+# --------------------------------------------------------------------------
+def _func(source: str, name: str, following: str) -> str:
+    return source.split(f"func {name}", 1)[1].split(f"func {following}", 1)[0]
+
+
+def _capabilities() -> str:
+    return CAPABILITIES.read_text(encoding="utf-8")
+
+
+def test_host_reframes_then_restores_on_every_terminal_path() -> None:
+    source = _capabilities()
+    setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
+    finish = _func(source, "_finish_target_capture(", "_execute_editor_script")
+    restore = _func(source, "_restore_target_canvas(", "poll_pending_target_capture")
+
+    # The target transform is computed from bounds + viewport + fill and applied
+    # before the request is parked; the original is captured first.
+    assert "var original := viewport.get_canvas_transform()" in setup
+    assert "_target_reframe_transform(bounds, Vector2(viewport.size), mode_fill)" in setup
+    assert setup.index("var original := ") < setup.index("viewport.set_canvas_transform(reframe)")
+    assert '"__deferred_target_capture__": true' in setup
+
+    # Both terminal paths (finish, cancel) call the same idempotent restore.
+    assert "_restore_target_canvas(_pending_target_capture)" in finish
+    assert "_restore_target_canvas(_pending_target_capture)" in _func(
+        source, "cancel_pending_target_capture(", "_restore_target_canvas"
+    )
+    # Restore is idempotent so a cancel after a finish cannot overwrite a later
+    # reframe.
+    assert 'bool(pending.get("restored", false))' in restore
+    assert 'viewport.set_canvas_transform(pending.get("original"))' in restore
+    assert 'pending["restored"] = true' in restore
+
+
+def test_host_restores_even_when_readback_or_staging_fails() -> None:
+    # The restore is the last statement of the finish function, after every
+    # success and error branch, which is the try/finally boundary.
+    finish = _func(_capabilities(), "_finish_target_capture(", "_execute_editor_script")
+    restore_pos = finish.rindex("_restore_target_canvas(_pending_target_capture)")
+    assert "_error(" in finish[:restore_pos]  # an error branch exists before restore
+    assert 'result = _error("Target editor viewport image is unavailable")' in finish
+    assert 'result = _error("Unable to stage target screenshot pixels")' in finish
+    # Only one restore in the finish path, and it is after both error branches.
+    assert finish.count("_restore_target_canvas(") == 1
+
+
+def test_host_parks_for_real_frames_and_has_a_timeout() -> None:
+    source = _capabilities()
+    poll = _func(source, "poll_pending_target_capture(", "_finish_target_capture")
+    assert (
+        'Engine.get_process_frames() <= int(_pending_target_capture.get("created_frame"))' in poll
+    )
+    assert "_pending_target_capture.frames_done = " in poll
+    assert '"frames_target"' in source
+    # The plugin parks the request with a deadline and cancels on timeout.
+    plugin = PLUGIN.read_text(encoding="utf-8")
+    assert '"__deferred_target_capture__"' in plugin
+    assert "_advance_pending_target_capture()" in plugin
+    assert "cancel_pending_target_capture()" in plugin
+    assert "Target screenshot did not finish" in plugin
+
+
+def test_host_resolves_only_control_or_textured_sprite2d() -> None:
+    source = _capabilities()
+    bounds = _func(source, "_target_bounds(", "_target_reframe_transform")
+    assert "target is Control" in bounds
+    assert "get_global_rect()" in bounds
+    assert "target is Sprite2D" in bounds
+    assert "sprite.texture" in bounds
+    # Other node types return an empty dict, which the caller rejects.
+    setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
+    assert "bounds.is_empty()" in setup
+    assert "Unsupported target" in setup
+    assert "node_path is required" in setup
+    assert "get_node_or_null(NodePath(target_path))" in setup
+
+
+def test_target_capture_rejects_non_2d_mode_and_keeps_path_confinement() -> None:
+    setup = _func(_capabilities(), "_capture_target_screenshot(", "_target_bounds")
+    assert 'mode != "2d"' in setup
+    assert "runtime targets are a separate path" in setup
+    assert '_validated_path(path, ["png"])' in setup
+
+
+def test_target_capture_reuses_the_fail_closed_snapshot_handoff() -> None:
+    finish = _func(_capabilities(), "_finish_target_capture(", "_execute_editor_script")
+    assert "__raw_snapshot__" in finish
+    assert '"format": "rgba8"' in finish
+    assert '"byte_length": pixels.size()' in finish
+    assert "save_png" not in finish
+    # The adapter encodes this snapshot off the Godot thread exactly like the
+    # existing editor/game screenshot tools.
+    dispatch = (ROOT / "src/dcc_mcp_godot/capability_dispatch.py").read_text(encoding="utf-8")
+    assert '"capture_target_screenshot"' in dispatch
+    assert "finalize_screenshot(" in dispatch
+
+
+def test_published_tool_requires_node_path_and_is_main_lane() -> None:
+    text = TOOLS.read_text(encoding="utf-8")
+    block = re.search(
+        r"(?ms)^  - name: capture_target_screenshot\n(?P<body>.*?)(?=^  - name: |\Z)", text
+    )
+    assert block is not None
+    body = block.group("body")
+    assert '"required":["node_path"]' in body
+    assert '"enum":["2d"]' in body
+    assert '"default":0.8' in body  # fill default matches TARGET_CAPTURE_FILL
+    assert "\n    execution: sync\n" in body
+    assert "\n    affinity: main\n" in body
+    assert "\n    enforce_thread_affinity: true\n" in body
+    assert "\n    read_only: true\n" in body
+    assert "source_file: scripts/dispatch.py" in body
+
+
+def test_generator_emits_the_target_capture_tool() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "dcc_mcp_godot_target_generator", ROOT / "tools" / "generate_capability_skills.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert any(name == "capture_target_screenshot" for name, _ in module.CATEGORIES["editor"])
+    generated = module._tool_yaml("editor", "capture_target_screenshot", "Capture one 2D target.")
+    assert '"required":["node_path"]' in generated
+    assert "\n    affinity: main\n" in generated

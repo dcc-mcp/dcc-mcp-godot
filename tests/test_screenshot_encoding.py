@@ -169,6 +169,55 @@ def test_screenshot_refuses_a_resolved_output_outside_the_staging_root(tmp_path)
             }
         )
     assert not output_path.exists()
+
+
+def test_target_screenshot_forwards_node_path_and_finalizes_off_thread(monkeypatch, tmp_path):
+    raw_path = tmp_path / "target.png.dcc-mcp-1.raw"
+    output_path = tmp_path / "target.png"
+    pixels = bytes((200, 10, 20, 255, 10, 200, 20, 255))
+    raw_path.write_bytes(pixels)
+    host_calls = []
+
+    def call_host(method, params):
+        host_calls.append((method, dict(params)))
+        return {
+            "path": "res://.dcc-mcp/target.png",
+            "width": 2,
+            "height": 1,
+            "target_path": "HUD/ScoreLabel",
+            "target_type": "Label",
+            "viewport_restored": True,
+            "__raw_snapshot__": {
+                "path": str(raw_path),
+                "output_path": str(output_path),
+                "format": "rgba8",
+                "byte_length": len(pixels),
+            },
+        }
+
+    monkeypatch.setattr(capability_dispatch, "call_host", call_host)
+
+    result = capability_dispatch.dispatch(
+        "capture_target_screenshot",
+        {"node_path": "HUD/ScoreLabel", "path": "res://.dcc-mcp/target.png", "fill": 0.75},
+    )
+
+    assert host_calls == [
+        (
+            "capability.capture_target_screenshot",
+            {
+                "node_path": "HUD/ScoreLabel",
+                "path": "res://.dcc-mcp/target.png",
+                "fill": 0.75,
+            },
+        )
+    ]
+    context = result["context"]
+    assert context["target_path"] == "HUD/ScoreLabel"
+    assert context["viewport_restored"] is True
+    png = output_path.read_bytes()
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert struct.unpack(">II", png[16:24]) == (2, 1)
     assert not raw_path.exists()
 
 

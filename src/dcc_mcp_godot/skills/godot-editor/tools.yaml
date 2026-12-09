@@ -23,6 +23,18 @@ tools:
     enforce_thread_affinity: true
     timeout_hint_secs: 60
     source_file: scripts/dispatch.py
+  - name: capture_target_screenshot
+    description: "Capture one offscreen 2D Control or textured Sprite2D by node path, reframing to fit and restoring pan/zoom. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","additionalProperties":false,"required":["node_path"],"properties":{"node_path":{"type":"string","minLength":1,"maxLength":500},"path":{"type":"string","pattern":"^res://","maxLength":500},"mode":{"type":"string","enum":["2d"],"default":"2d"},"fill":{"type":"number","minimum":0.05,"maximum":0.95,"default":0.8},"frame_count":{"type":"integer","minimum":2,"maximum":8,"default":2},"budget_ms":{"type":"integer","minimum":1,"maximum":50},"include_base64":{"type":"boolean"}}}
+    output_schema: {type: object}
+    read_only: true
+    destructive: false
+    idempotent: true
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
   - name: render_scene_preview
     description: "Render a scene offscreen to a PNG and report the rendering method and unique-color count you judge a frame by. Both are diagnostics, not proof. Requires a windowed host. The call is refused under --headless instead of returning a blank frame, and a requested rendering_method that is not the active one is an error, never a silent fallback. See docs/scene-preview.md for the per-platform support matrix. Parameters are validated again by the Godot host."
     input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"node_path":{"type":"string","maxLength":500},"node_paths":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":100},"mode":{"type":"string","enum":["2d","3d"]},"viewport":{"type":"integer","minimum":0,"maximum":3},"method":{"type":"string","maxLength":500},"arguments":{},"include_base64":{"type":"boolean"},"budget_ms":{"type":"integer","minimum":1,"maximum":50},"chunked":{"type":"boolean"},"scene_path":{"type":"string","pattern":"^res://","maxLength":500},"camera_path":{"type":"string","maxLength":500},"rendering_method":{"type":"string","maxLength":500},"width":{"type":"integer","minimum":16,"maximum":4096},"height":{"type":"integer","minimum":16,"maximum":4096},"frame_count":{"type":"integer","minimum":1,"maximum":8}},"additionalProperties":true}

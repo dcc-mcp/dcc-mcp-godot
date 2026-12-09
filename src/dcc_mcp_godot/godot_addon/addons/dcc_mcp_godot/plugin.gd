@@ -71,6 +71,7 @@ var _debugger
 var _runtime_ready := false
 var _pending_guarded_commits: Dictionary = {}
 var _pending_preview_request: Dictionary = {}
+var _pending_target_capture_request: Dictionary = {}
 var _pending_resource_preview_request: Dictionary = {}
 var _menu_button: MenuButton
 var _menu_popup: PopupMenu
@@ -97,9 +98,11 @@ func _exit_tree() -> void:
 	set_process(false)
 	if _commands != null:
 		_commands.capabilities().cancel_pending_preview()
+		_commands.capabilities().cancel_pending_target_capture()
 		_commands.capabilities().cancel_pending_resource_preview()
 	_teardown_menu()
 	_pending_preview_request = {}
+	_pending_target_capture_request = {}
 	_pending_resource_preview_request = {}
 	if _socket != null:
 		_socket.close()
@@ -247,10 +250,34 @@ func _process(_delta: float) -> void:
 	if state != WebSocketPeer.STATE_OPEN:
 		if _commands != null:
 			_commands.capabilities().cancel_pending_resource_preview()
+			_commands.capabilities().cancel_pending_target_capture()
 		_pending_resource_preview_request = {}
+		_pending_target_capture_request = {}
 	else:
 		_advance_pending_resource_preview()
 	_advance_pending_preview()
+	_advance_pending_target_capture()
+
+
+func _advance_pending_target_capture() -> void:
+	if _pending_target_capture_request.is_empty(): return
+	var request_id = _pending_target_capture_request.get("id")
+	var pending: Variant = _commands.capabilities().poll_pending_target_capture()
+	if pending == null:
+		if Time.get_ticks_msec() > int(_pending_target_capture_request.get("deadline_ms")):
+			_commands.capabilities().cancel_pending_target_capture()
+			_pending_target_capture_request = {}
+			_send_json({
+				"type": "response",
+				"id": request_id,
+				"error": {
+					"code": -32003,
+					"message": "Target screenshot did not finish: the editor stopped rendering frames",
+				},
+			})
+		return
+	_pending_target_capture_request = {}
+	_send_bridge_result(request_id, pending)
 
 
 func _advance_pending_resource_preview() -> void:
@@ -303,8 +330,10 @@ func _connect_bridge() -> void:
 	_pending_guarded_commits.clear()
 	if _commands != null:
 		_commands.capabilities().cancel_pending_preview()
+		_commands.capabilities().cancel_pending_target_capture()
 		_commands.capabilities().cancel_pending_resource_preview()
 	_pending_preview_request = {}
+	_pending_target_capture_request = {}
 	_pending_resource_preview_request = {}
 	_socket = WebSocketPeer.new()
 	_socket.inbound_buffer_size = BRIDGE_BUFFER_BYTES
@@ -490,6 +519,14 @@ func _execute_bridge_request(message: Dictionary) -> void:
 	)
 	if result.has("__deferred_resource_preview__"):
 		_pending_resource_preview_request = {"id": request_id}
+		return
+	if result.has("__deferred_target_capture__"):
+		# Reframing needs real editor frames before the readback; park the
+		# response and restore the viewport when it finishes (or times out).
+		_pending_target_capture_request = {
+			"id": request_id,
+			"deadline_ms": Time.get_ticks_msec() + PREVIEW_REQUEST_TIMEOUT_MS,
+		}
 		return
 	if result.has("__deferred_preview__"):
 		# A scene render needs real editor frames, so the response is parked and

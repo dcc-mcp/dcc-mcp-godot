@@ -27,6 +27,13 @@ const BATCH_COMMANDS := [
 	"add_node", "delete_node", "duplicate_node", "move_node", "update_property", "rename_node",
 ]
 const MAX_BATCH_COMMANDS := 100
+
+# A targeted 2D capture fits the resolved target into this fraction of the
+# editor viewport while preserving its aspect ratio. Offscreen targets are
+# brought into view by reframing the canvas, not by cropping the current frame.
+const TARGET_CAPTURE_FILL := 0.8
+const TARGET_CAPTURE_MIN_FRAMES := 2
+const TARGET_CAPTURE_MAX_FRAMES := 8
 const RUNTIME_ACTIONS := [
 	"get_game_screenshot", "simulate_key", "simulate_mouse_click", "simulate_mouse_move",
 	"simulate_action", "simulate_sequence", "get_runtime_status", "get_game_scene_tree",
@@ -141,6 +148,7 @@ class BatchUndo extends RefCounted:
 var _plugin: EditorPlugin
 var _messages: Array[Dictionary] = []
 var _pending_preview: Dictionary = {}
+var _pending_target_capture: Dictionary = {}
 var _pending_resource_preview: Dictionary = {}
 var _resource_preview_generation := 0
 var _batch_undo: BatchUndo = null
@@ -200,6 +208,7 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"search_in_files": return _search_in_files(params)
 		"get_editor_errors", "get_output_log": return {"messages": _messages.duplicate(true)}
 		"get_editor_screenshot": return _get_editor_screenshot(params)
+		"capture_target_screenshot": return _capture_target_screenshot(params)
 		"render_scene_preview": return _render_scene_preview(params)
 		"execute_editor_script": return _execute_editor_script(params)
 		"clear_output": _messages.clear(); return {"cleared": true}
@@ -1122,6 +1131,191 @@ func _get_editor_screenshot(params: Dictionary) -> Dictionary:
 			"byte_length": pixels.size(),
 		},
 	}
+
+
+## Targeted 2D capture -------------------------------------------------------
+##
+## Resolve a named target inside the edited scene, reframe the 2D editor canvas
+## so the target is centered and fits ~80% of the viewport, capture the editor
+## viewport, and restore the original canvas transform. The restore is guarded
+## by try/finally semantics across both success and failure: a failed capture
+## must never leave the editor reframed.
+
+func _capture_target_screenshot(params: Dictionary) -> Dictionary:
+	var started_usec := Time.get_ticks_usec()
+	var budget_ms := _main_thread_budget_ms(params)
+	var path := str(params.get("path", "res://.dcc-mcp/target.png"))
+	var checked := _validated_path(path, ["png"])
+	if checked.has("error"): return _error(checked.error)
+	var mode := str(params.get("mode", "2d"))
+	if mode != "2d":
+		return _error("capture_target_screenshot supports only the 2D editor viewport (mode=2d); runtime targets are a separate path")
+	var target_path := str(params.get("node_path", params.get("target_node_path", ""))).strip_edges()
+	if target_path.is_empty():
+		return _error("node_path is required: the path of a Control or textured Sprite2D in the edited scene")
+	var mode_fill := clampf(float(params.get("fill", TARGET_CAPTURE_FILL)), 0.05, 0.95)
+	if not _pending_target_capture.is_empty():
+		return _error("A targeted screenshot is already in progress on this host")
+	var viewport: SubViewport = EditorInterface.get_editor_viewport_2d()
+	if viewport == null: return _error("The 2D editor viewport is unavailable")
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return _error("No scene is open in the editor; open the scene containing the target")
+	var target := root.get_node_or_null(NodePath(target_path))
+	if target == null:
+		return _error("Target node not found in the edited scene: %s" % target_path)
+	var bounds := _target_bounds(target)
+	if bounds.is_empty():
+		return _error("Unsupported target: %s. Targets must be a Control or a Sprite2D with a non-empty texture" % target_path)
+	var mkdir_error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(checked.path.get_base_dir()))
+	if mkdir_error != OK:
+		return _error("Unable to create target screenshot directory: %s" % error_string(mkdir_error))
+	var original := viewport.get_canvas_transform()
+	var frame_count := clampi(int(params.get("frame_count", TARGET_CAPTURE_MIN_FRAMES)), TARGET_CAPTURE_MIN_FRAMES, TARGET_CAPTURE_MAX_FRAMES)
+	var reframe := _target_reframe_transform(bounds, Vector2(viewport.size), mode_fill)
+	# All validation and error paths are above. Once the canvas is reframed the
+	# request parks in _pending_target_capture, whose finish/cancel paths always
+	# restore the original transform (the try/finally boundary).
+	viewport.set_canvas_transform(reframe)
+	_pending_target_capture = {
+		"viewport": viewport,
+		"original": original,
+		"output": checked.path,
+		"target_path": target_path,
+		"target_type": target.get_class(),
+		"bounds": bounds,
+		"fill": mode_fill,
+		"budget_ms": budget_ms,
+		"started_usec": started_usec,
+		"frames_target": frame_count,
+		"frames_done": 0,
+		"created_frame": Engine.get_process_frames(),
+		"restored": false,
+	}
+	return {"__deferred_target_capture__": true}
+
+
+func _target_bounds(target: Node) -> Dictionary:
+	"""Return world-space {center, size, kind} for a supported 2D target."""
+	if target is Control:
+		var rect := (target as Control).get_global_rect()
+		if rect.size.x <= 0.0 or rect.size.y <= 0.0: return {}
+		return {"center": rect.position + rect.size * 0.5, "size": rect.size, "kind": "control"}
+	if target is Sprite2D:
+		var sprite := target as Sprite2D
+		var texture := sprite.texture
+		if texture == null: return {}
+		var rect2 := sprite.get_rect()
+		var scale := sprite.global_scale
+		var size := Vector2(absf(scale.x) * rect2.size.x, absf(scale.y) * rect2.size.y)
+		if size.x <= 0.0 or size.y <= 0.0: return {}
+		return {"center": sprite.global_position, "size": size, "kind": "sprite2d"}
+	return {}
+
+
+func _target_reframe_transform(bounds: Dictionary, viewport_size: Vector2, fill: float) -> Transform2D:
+	"""Canvas transform centering ``bounds`` in ``viewport_size`` at ``fill`` ratio.
+
+	Scale is the limiting axis of (viewport*fill)/target, so the target fits in
+	both axes without distortion. Pure geometry: no Godot objects required.
+	"""
+	var size: Vector2 = bounds.get("size", Vector2.ZERO)
+	var center: Vector2 = bounds.get("center", Vector2.ZERO)
+	var safe_size := Vector2(maxf(size.x, 0.0001), maxf(size.y, 0.0001))
+	var safe_viewport := Vector2(maxf(viewport_size.x, 1.0), maxf(viewport_size.y, 1.0))
+	var scale := minf(safe_viewport.x * fill / safe_size.x, safe_viewport.y * fill / safe_size.y)
+	return Transform2D(
+		Vector2(scale, 0.0),
+		Vector2(0.0, scale),
+		safe_viewport * 0.5 - center * scale
+	)
+
+
+func has_pending_target_capture() -> bool:
+	return not _pending_target_capture.is_empty()
+
+
+func cancel_pending_target_capture() -> void:
+	if _pending_target_capture.is_empty(): return
+	_restore_target_canvas(_pending_target_capture)
+	_pending_target_capture = {}
+
+
+func _restore_target_canvas(pending: Dictionary) -> void:
+	# Idempotent: a cancel after a finish must never reapply the original
+	# transform over a later reframing request.
+	if bool(pending.get("restored", false)): return
+	var viewport = pending.get("viewport")
+	if viewport != null and is_instance_valid(viewport):
+		viewport.set_canvas_transform(pending.get("original"))
+	pending["restored"] = true
+
+
+func poll_pending_target_capture():
+	"""Advance a parked capture one editor frame; return the result when done."""
+	if _pending_target_capture.is_empty(): return null
+	var viewport = _pending_target_capture.get("viewport")
+	if viewport == null or not is_instance_valid(viewport):
+		_restore_target_canvas(_pending_target_capture)
+		_pending_target_capture = {}
+		return null
+	if Engine.get_process_frames() <= int(_pending_target_capture.get("created_frame")):
+		return null
+	_pending_target_capture.frames_done = int(_pending_target_capture.frames_done) + 1
+	if int(_pending_target_capture.frames_done) < int(_pending_target_capture.frames_target):
+		return null
+	return _finish_target_capture()
+
+
+func _finish_target_capture() -> Dictionary:
+	var viewport: SubViewport = _pending_target_capture.get("viewport")
+	var result: Dictionary
+	# The read-back itself can fail; the restore still runs in the finally block.
+	var image: Image = viewport.get_texture().get_image()
+	if image == null:
+		result = _error("Target editor viewport image is unavailable")
+	else:
+		if image.get_format() != Image.FORMAT_RGBA8: image.convert(Image.FORMAT_RGBA8)
+		var pixels := image.get_data()
+		var output_path := str(_pending_target_capture.get("output"))
+		var staging_path := "%s.dcc-mcp-%d.raw" % [output_path, Time.get_ticks_usec()]
+		var staging_file := FileAccess.open(staging_path, FileAccess.WRITE)
+		if staging_file == null:
+			result = _error("Unable to stage target screenshot pixels")
+		else:
+			staging_file.store_buffer(pixels)
+			var write_error := staging_file.get_error()
+			staging_file.close()
+			if write_error != OK:
+				DirAccess.remove_absolute(ProjectSettings.globalize_path(staging_path))
+				result = _error("Unable to stage target screenshot pixels: %s" % error_string(write_error))
+			else:
+				var elapsed_ms := int((Time.get_ticks_usec() - int(_pending_target_capture.get("started_usec"))) / 1000)
+				var budget_ms := int(_pending_target_capture.get("budget_ms"))
+				result = {
+					"path": output_path,
+					"width": image.get_width(),
+					"height": image.get_height(),
+					"target_path": str(_pending_target_capture.get("target_path")),
+					"target_type": str(_pending_target_capture.get("target_type")),
+					"target_center": _json_value(_pending_target_capture.get("bounds", {}).get("center", Vector2.ZERO)),
+					"target_size": _json_value(_pending_target_capture.get("bounds", {}).get("size", Vector2.ZERO)),
+					"fill": float(_pending_target_capture.get("fill")),
+					"frame_count": int(_pending_target_capture.frames_done),
+					"budget_ms": budget_ms,
+					"elapsed_ms": elapsed_ms,
+					"budget_exceeded": elapsed_ms >= budget_ms,
+					"viewport_restored": true,
+					"__raw_snapshot__": {
+						"path": ProjectSettings.globalize_path(staging_path),
+						"output_path": ProjectSettings.globalize_path(output_path),
+						"format": "rgba8",
+						"byte_length": pixels.size(),
+					},
+				}
+	# finally: restore the original transform on both success and failure.
+	_restore_target_canvas(_pending_target_capture)
+	_pending_target_capture = {}
+	return result
 
 
 func _execute_editor_script(params: Dictionary) -> Dictionary:
