@@ -14,6 +14,7 @@ from dcc_mcp_core.server_base import DccServerBase
 
 from .__version__ import __version__
 from .bridge import call_host, get_bridge, start_bridge, stop_bridge
+from .client_config import register_client_config_tool
 from .context import GodotContextMonitor, GodotContextPublisher
 from .dispatcher import GodotBridgeDispatcher
 from .export_jobs import configure_export_jobs, shutdown_export_jobs
@@ -91,6 +92,10 @@ class GodotMcpServer(DccServerBase):
         )
         self._godot_options = options
         super().__init__(options=options)
+        # Register the loopback-only client-config tool next to Core's built-ins,
+        # before start(). It is a Python-handler registry entry with no external
+        # source file, so loading YAML skills cannot silently override it.
+        register_client_config_tool(self._server, dcc_name=options.dcc_name)
         self._readiness_binder = AdapterReadinessBinder(
             self,
             dcc_ready_probe=self._bridge_connected,

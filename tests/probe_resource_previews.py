@@ -43,7 +43,17 @@ def run(godot: str, out: Path, limit: int | None = None, windowed: bool = False)
         project = Path(temporary)
         addon = project / "addons/dcc_mcp_godot"
         addon.mkdir(parents=True)
-        for name in ["capabilities.gd", "ui_texture.gd", "plugin.gd", "commands.gd"]:
+        # plugin.gd preloads client_config.gd, so omitting it makes the whole
+        # addon fail to resolve ("Could not resolve class ... plugin.gd") and
+        # skips the windowed preview lane. Keep this list in sync with the
+        # scripts the addon preloads.
+        for name in [
+            "capabilities.gd",
+            "ui_texture.gd",
+            "plugin.gd",
+            "commands.gd",
+            "client_config.gd",
+        ]:
             shutil.copyfile(ADDON / name, addon / name)
         fixture = project / "addons/probe"
         fixture.mkdir()
