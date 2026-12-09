@@ -2487,6 +2487,33 @@ func _execute_authoring(action: String, params: Dictionary) -> Dictionary:
 		"set_theme_stylebox": return _set_theme_item("stylebox", params)
 		"get_theme_info": return _get_theme_info(params)
 		"compare_screenshots": return _compare_screenshots(params)
+		"csg_create": return _csg_create(params)
+		"csg_set_operation": return _csg_set_operation(params)
+		"csg_bake": return _csg_bake(params)
+		"csg_get_info": return _csg_get_info(params)
+		"gridmap_set_item": return _gridmap_set_item(params)
+		"gridmap_fill": return _gridmap_fill(params)
+		"gridmap_clear": return _gridmap_clear(params)
+		"gridmap_get_cell": return _gridmap_get_cell(params)
+		"gridmap_get_used_cells": return _gridmap_get_used_cells(params)
+		"gridmap_library_items": return _gridmap_library_items(params)
+		"camera_2d_configure": return _camera_2d_configure(params)
+		"read_project_file": return _read_project_file(params)
+		"write_project_file": return _write_project_file(params)
+		"search_project_files": return _search_project_files(params)
+		"move_project_file": return _move_project_file(params, false)
+		"rename_project_file": return _move_project_file(params, true)
+		"reimport_project_file": return _reimport_project_file(params)
+		"scan_project_files": return _scan_project_files()
+		"get_class_info": return _get_class_info(params)
+		"get_selection": return _get_selection()
+		"set_selection": return _set_selection(params)
+		"apply_animation_preset": return _apply_animation_preset(params)
+		"transition_animation_state": return _transition_animation_state(params)
+		"visual_shader_create": return _visual_shader_create(params)
+		"visual_shader_add_node": return _visual_shader_add_node(params)
+		"visual_shader_connect": return _visual_shader_connect(params)
+		"visual_shader_get_graph": return _visual_shader_get_graph(params)
 		_:
 			return _error("Runtime game peer is required for capability: %s" % action)
 
@@ -3117,6 +3144,470 @@ func _configure_properties(object: Object, properties) -> void:
 
 func _vector2(value) -> Vector2:
 	return Vector2(float(value[0]), float(value[1])) if value is Array and value.size() >= 2 else Vector2.ZERO
+
+
+# --- CSG -------------------------------------------------------------------
+
+const CSG_PRIMITIVES := {"box": "CSGBox3D", "sphere": "CSGSphere3D", "cylinder": "CSGCylinder3D", "cone": "CSGCone3D", "torus": "CSGTorus3D", "polygon": "CSGPolygon3D"}
+const CSG_OPERATIONS := {"union": CSGShape3D.OPERATION_UNION, "intersection": CSGShape3D.OPERATION_INTERSECTION, "subtraction": CSGShape3D.OPERATION_SUBTRACTION}
+
+func _csg_node(params: Dictionary) -> CSGShape3D:
+	return _scene_node(str(params.get("node_path", "."))) as CSGShape3D
+
+
+func _csg_create(params: Dictionary) -> Dictionary:
+	var primitive := str(params.get("primitive", "box"))
+	if not CSG_PRIMITIVES.has(primitive): return _error("Unsupported CSG primitive: %s" % primitive)
+	var node = ClassDB.instantiate(CSG_PRIMITIVES[primitive])
+	if not node is CSGShape3D:
+		if node != null: node.free()
+		return _error("CSG primitive is not a CSGShape3D")
+	node.name = str(params.get("name", CSG_PRIMITIVES[primitive]))
+	var shape_properties := params.get("properties", {}) as Dictionary
+	for key in shape_properties:
+		if _has_property(node, str(key)):
+			node.set(str(key), _coerce_value(node.get(str(key)), shape_properties[key]))
+	var added := _add_existing_node(node, str(params.get("parent_path", ".")))
+	if added.has("__error__"): return added
+	return {"created": true, "path": added.path, "primitive": primitive, "type": node.get_class()}
+
+
+func _csg_set_operation(params: Dictionary) -> Dictionary:
+	var node := _csg_node(params)
+	if node == null: return _error("node_path must identify a CSGShape3D")
+	var operation_name := str(params.get("operation", ""))
+	if not CSG_OPERATIONS.has(operation_name): return _error("Unsupported CSG operation: %s" % operation_name)
+	var previous := node.operation
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Set CSG operation")
+	undo.add_do_property(node, "operation", CSG_OPERATIONS[operation_name])
+	undo.add_undo_property(node, "operation", previous)
+	undo.commit_action()
+	return {"updated": true, "path": str(node.get_path()), "operation": operation_name, "previous_operation": previous}
+
+
+func _csg_bake(params: Dictionary) -> Dictionary:
+	var node := _csg_node(params)
+	if node == null: return _error("node_path must identify a CSGShape3D")
+	if not node.is_root_shape(): return _error("Only a root CSGShape3D can be baked")
+	var baked = node.bake_static_mesh()
+	if not baked is Mesh: return _error("CSG bake produced no mesh")
+	var parent := node.get_parent()
+	if parent == null: return _error("Root CSG shape must be in the scene tree")
+	var instance := MeshInstance3D.new()
+	instance.name = str(params.get("name", "%sBaked" % node.name))
+	instance.mesh = baked
+	instance.transform = node.transform
+	var added := _add_existing_node(instance, str(parent.get_path()))
+	if added.has("__error__"):
+		baked.free()
+		return added
+	return {"baked": true, "path": added.path, "source_path": str(node.get_path()), "surface_count": baked.get_surface_count()}
+
+
+func _csg_get_info(params: Dictionary) -> Dictionary:
+	var node := _csg_node(params)
+	if node == null: return _error("node_path must identify a CSGShape3D")
+	var names := []
+	for key in CSG_OPERATIONS:
+		if CSG_OPERATIONS[key] == node.operation: names.append(str(key))
+	return {
+		"path": str(node.get_path()), "type": node.get_class(),
+		"operation": names[0] if not names.is_empty() else str(node.operation),
+		"root_shape": node.is_root_shape(), "using_collision": node.is_using_collision(),
+		"properties": _stored_properties(node),
+	}
+
+
+# --- GridMap ---------------------------------------------------------------
+
+func _gridmap(params: Dictionary) -> GridMap:
+	return _scene_node(str(params.get("node_path", "."))) as GridMap
+
+
+func _vector3i(value) -> Vector3i:
+	return Vector3i(int(value[0]), int(value[1]), int(value[2])) if value is Array and value.size() >= 3 else Vector3i.ZERO
+
+
+func _gridmap_set_item(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var cell := _vector3i(params.get("cell", [0, 0, 0]))
+	var item := int(params.get("item", -1))
+	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
+	var orientation := int(params.get("orientation", 0))
+	grid.set_cell_item(cell, item, orientation)
+	return {"updated": true, "cell": _json_value(cell), "item": item, "orientation": orientation}
+
+
+func _gridmap_fill(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var rect_position := _vector3i(params.get("position", [0, 0, 0]))
+	var size := _vector3i(params.get("size", [1, 1, 1]))
+	if size.x <= 0 or size.y <= 0 or size.z <= 0: return _error("size components must be positive")
+	var limit := clampi(int(params.get("limit", 200)), 1, 2000)
+	var total := size.x * size.y * size.z
+	if total > limit: return _error("Fill of %d cells exceeds limit %d" % [total, limit])
+	var item := int(params.get("item", -1))
+	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
+	var orientation := int(params.get("orientation", 0))
+	for x in range(size.x):
+		for y in range(size.y):
+			for z in range(size.z):
+				grid.set_cell_item(rect_position + Vector3i(x, y, z), item, orientation)
+	return {"filled": true, "cell_count": total, "item": item, "orientation": orientation}
+
+
+func _gridmap_clear(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var count := grid.get_used_cells().size()
+	grid.clear()
+	return {"cleared": true, "cell_count": count}
+
+
+func _gridmap_get_cell(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var cell := _vector3i(params.get("cell", [0, 0, 0]))
+	return {"cell": _json_value(cell), "item": grid.get_cell_item(cell), "orientation": grid.get_cell_item_orientation(cell)}
+
+
+func _gridmap_get_used_cells(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var cells: Array[Dictionary] = []
+	var filter := int(params.get("item", -2147483648))
+	for cell in grid.get_used_cells():
+		if filter != -2147483648 and grid.get_cell_item(cell) != filter: continue
+		cells.append({"cell": _json_value(cell), "item": grid.get_cell_item(cell), "orientation": grid.get_cell_item_orientation(cell)})
+	if params.has("limit"):
+		var limit := clampi(int(params.limit), 1, 2000)
+		if cells.size() > limit: return _error("Result exceeds limit %d" % limit)
+	return {"cells": cells, "count": cells.size()}
+
+
+func _gridmap_library_items(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var library := grid.mesh_library
+	if library == null: return _error("GridMap has no MeshLibrary assigned")
+	var items: Array[Dictionary] = []
+	for id in library.get_item_list(): items.append({"id": int(id), "name": library.get_item_name(id)})
+	return {"node_path": str(grid.get_path()), "library_path": library.resource_path, "items": items, "count": items.size()}
+
+
+# --- Camera2D --------------------------------------------------------------
+
+func _camera_2d_configure(params: Dictionary) -> Dictionary:
+	# An explicit node_path configures an existing Camera2D; omitting it creates
+	# one under parent_path. Without this split, an empty node_path resolves to
+	# the scene root and silently becomes "node_path must identify a Camera2D".
+	var explicit_path := str(params.get("node_path", ""))
+	var node: Node = null
+	if not explicit_path.is_empty():
+		node = _scene_node(explicit_path)
+		if node == null: return _error("node_path does not resolve inside the scene: %s" % explicit_path)
+	else:
+		var added := _add_node({"type": "Camera2D", "name": params.get("name", "Camera2D"), "parent_path": params.get("parent_path", ".")})
+		if added.has("__error__"): return added
+		node = _scene_node(added.path)
+	if not node is Camera2D: return _error("node_path must identify a Camera2D")
+	var camera := node as Camera2D
+	var follow_path := str(params.get("follow_node_path", ""))
+	var follow_node: Node = null
+	if not follow_path.is_empty():
+		follow_node = _scene_node(follow_path)
+		if follow_node == null: return _error("follow_node_path does not resolve inside the scene: %s" % follow_path)
+		if camera == follow_node or camera.is_ancestor_of(follow_node):
+			return _error("follow_node_path would create a scene-tree cycle")
+	var properties := params.get("properties", {}) as Dictionary
+	var applied: Dictionary = {}
+	var limits := {"left": "limit_left", "top": "limit_top", "right": "limit_right", "bottom": "limit_bottom"}
+	for key in limits:
+		if params.has(limits[key]): applied[limits[key]] = int(params[limits[key]])
+	# Friendly parameter names map onto Godot's actual Camera2D properties.
+	var aliases := {
+		"limits_enabled": "limit_enabled",
+		"drag_enabled": "drag_horizontal_enabled",
+		"smoothing_enabled": "position_smoothing_enabled",
+		"smoothing_speed": "position_smoothing_speed",
+	}
+	for key in aliases:
+		if params.has(key): applied[aliases[key]] = params[key]
+	for key in ["offset", "zoom", "current", "limit_enabled", "position_smoothing_enabled", "position_smoothing_speed"]:
+		if params.has(key): applied[key] = params[key]
+	for key in properties: applied[key] = properties[key]
+	if applied.is_empty() and follow_path.is_empty(): return _error("No Camera2D properties or follow_node_path supplied")
+	for key in applied:
+		if not _has_property(camera, key): return _error("Camera2D property not found: %s" % key)
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Configure Camera2D")
+	for key in applied:
+		var previous = camera.get(key)
+		undo.add_do_property(camera, key, _coerce_value(previous, applied[key]))
+		undo.add_undo_property(camera, key, previous)
+	# Godot Camera2D follows its parent transform with no script. Authoring a
+	# follow target therefore means reparenting the camera under that node, with
+	# undo, so the native transform propagation drives it in the running game.
+	if follow_node != null:
+		var previous_parent := camera.get_parent()
+		undo.add_do_method(camera, "reparent", follow_node, true)
+		undo.add_undo_method(camera, "reparent", previous_parent, true)
+	undo.commit_action()
+	return {
+		"configured": true, "path": str(camera.get_path()), "limits_enabled": camera.limit_enabled,
+		"drag_enabled": camera.drag_horizontal_enabled or camera.drag_vertical_enabled,
+		"smoothing_enabled": camera.position_smoothing_enabled, "follow_node_path": follow_path,
+	}
+
+
+# --- Filesystem and ClassDB ------------------------------------------------
+
+func _read_project_file(params: Dictionary) -> Dictionary:
+	var checked := _validated_path(params.get("path", ""), [])
+	if checked.has("error"): return _error(checked.error)
+	var file := FileAccess.open(checked.path, FileAccess.READ)
+	if file == null: return _error("Unable to open file")
+	var length := file.get_length()
+	var truncated := length > MAX_TEXT_BYTES
+	var read_length := mini(int(length), MAX_TEXT_BYTES)
+	var content := file.get_buffer(read_length).get_string_from_utf8()
+	file.close()
+	return {"path": checked.path, "content": content, "bytes": read_length, "truncated": truncated}
+
+
+func _write_project_file(params: Dictionary) -> Dictionary:
+	var checked := _validated_path(params.get("path", ""), [])
+	if checked.has("error"): return _error(checked.error)
+	var content := str(params.get("content", ""))
+	return _write_text(checked.path, content)
+
+
+func _search_project_files(params: Dictionary) -> Dictionary:
+	var query := str(params.get("query", ""))
+	if query.is_empty(): return _error("A non-empty query is required")
+	var extensions := _string_array(params.get("extensions", []))
+	var limit := clampi(int(params.get("max_results", 100)), 1, 500)
+	var matches: Array[Dictionary] = []
+	for path in _collect_files("res://", extensions):
+		if matches.size() >= limit: break
+		var file := FileAccess.open(path, FileAccess.READ)
+		if file == null or file.get_length() > MAX_TEXT_BYTES:
+			if file != null: file.close()
+			continue
+		var text := file.get_as_text()
+		file.close()
+		var line := 1
+		for text_line in text.split("\n"):
+			var column := text_line.find(query)
+			if column >= 0:
+				matches.append({"path": path, "line": line, "column": column + 1, "text": str(text_line).strip_edges().substr(0, 500)})
+				if matches.size() >= limit: break
+			line += 1
+	return {"query": query, "matches": matches, "count": matches.size(), "truncated": matches.size() >= limit}
+
+
+func _move_project_file(params: Dictionary, rename_only: bool) -> Dictionary:
+	var source_checked := _existing_path(params.get("from_path", ""), [])
+	if source_checked.has("error"): return _error(source_checked.error)
+	var destination_raw := str(params.get("to_path", params.get("new_name", "")))
+	if rename_only and not destination_raw.contains("/"):
+		destination_raw = source_checked.path.get_base_dir().path_join(destination_raw)
+	var destination_checked := _validated_path(destination_raw, [])
+	if destination_checked.has("error"): return _error(destination_checked.error)
+	if destination_checked.path == source_checked.path: return _error("Source and destination are the same file")
+	if FileAccess.file_exists(destination_checked.path): return _error("Destination already exists: %s" % destination_checked.path)
+	var absolute_source := ProjectSettings.globalize_path(source_checked.path)
+	var absolute_destination := ProjectSettings.globalize_path(destination_checked.path)
+	var error := DirAccess.rename_absolute(absolute_source, absolute_destination)
+	if error != OK: return _error("Unable to move file: %s" % error_string(error))
+	EditorInterface.get_resource_filesystem().scan()
+	return {"moved": true, "from": source_checked.path, "to": destination_checked.path}
+
+
+func _reimport_project_file(params: Dictionary) -> Dictionary:
+	var checked := _existing_path(params.get("path", ""), [])
+	if checked.has("error"): return _error(checked.error)
+	var filesystem := EditorInterface.get_resource_filesystem()
+	filesystem.reimport_files(PackedStringArray([checked.path]))
+	return {"reimport_queued": true, "path": checked.path}
+
+
+func _scan_project_files() -> Dictionary:
+	var filesystem := EditorInterface.get_resource_filesystem()
+	filesystem.scan()
+	return {"scan_queued": true, "scanning": filesystem.is_scanning()}
+
+
+func _get_class_info(params: Dictionary) -> Dictionary:
+	var target_class := str(params.get("class_name", ""))
+	if target_class.is_empty(): return _error("class_name is required")
+	if not ClassDB.class_exists(target_class): return {"exists": false, "class_name": target_class}
+	var methods: Array[String] = []
+	for item in ClassDB.class_get_method_list(target_class, true): methods.append(str(item.get("name", "")))
+	methods.sort()
+	var signals_list: Array[String] = []
+	for item in ClassDB.class_get_signal_list(target_class, true): signals_list.append(str(item.get("name", "")))
+	signals_list.sort()
+	var properties: Array[Dictionary] = []
+	for item in ClassDB.class_get_property_list(target_class, true):
+		properties.append({"name": str(item.get("name", "")), "type": int(item.get("type", 0))})
+	return {
+		"exists": true, "class_name": target_class, "parent": ClassDB.get_parent_class(target_class),
+		"methods": methods, "signals": signals_list, "properties": properties,
+	}
+
+
+# --- Editor selection ------------------------------------------------------
+
+func _get_selection() -> Dictionary:
+	var selected: Array[String] = []
+	for node in EditorInterface.get_selection().get_selected_nodes():
+		if node is Node: selected.append(str((node as Node).get_path()))
+	return {"nodes": selected, "count": selected.size()}
+
+
+func _set_selection(params: Dictionary) -> Dictionary:
+	if not params.has("node_paths"): return _error("node_paths is required (use [] to clear)")
+	var nodes: Array[Node] = []
+	for raw in params.get("node_paths", []):
+		var node := _scene_node(str(raw))
+		if node == null: return _error("Selection node not found: %s" % str(raw))
+		nodes.append(node)
+	var selection := EditorInterface.get_selection()
+	selection.clear()
+	for node in nodes: selection.add_node(node)
+	var selected: Array[String] = []
+	for node in selection.get_selected_nodes():
+		if node is Node: selected.append(str((node as Node).get_path()))
+	return {"nodes": selected, "count": selected.size()}
+
+
+# --- Animation presets -----------------------------------------------------
+
+func _apply_animation_preset(params: Dictionary) -> Dictionary:
+	var animation := _animation(params)
+	if animation == null: return _error("Animation not found")
+	var track := int(params.get("track", -1))
+	if track < 0 or track >= animation.get_track_count(): return _error("A valid animation track is required")
+	var preset := str(params.get("preset", "linear"))
+	var easings := {"linear": Animation.INTERPOLATION_LINEAR, "ease_in": Animation.INTERPOLATION_CUBIC, "ease_out": Animation.INTERPOLATION_CUBIC, "ease_in_out": Animation.INTERPOLATION_CUBIC}
+	if not easings.has(preset): return _error("Unsupported animation preset: %s" % preset)
+	var steps := clampi(int(params.get("steps", 5)), 2, 64)
+	var start_value := float(params.get("start_value", 0.0))
+	var end_value := float(params.get("end_value", 1.0))
+	var length := animation.length
+	animation.track_set_interpolation_type(track, easings[preset])
+	var inserted: Array[Dictionary] = []
+	for step in range(steps):
+		var fraction := float(step) / float(steps - 1)
+		var eased := fraction
+		if preset == "ease_in": eased = fraction * fraction
+		elif preset == "ease_out": eased = 1.0 - (1.0 - fraction) * (1.0 - fraction)
+		elif preset == "ease_in_out": eased = fraction * fraction * (3.0 - 2.0 * fraction)
+		var value := start_value + (end_value - start_value) * eased
+		var time := length * fraction
+		var key_index := animation.track_insert_key(track, time, value)
+		inserted.append({"time": time, "value": value, "key": key_index})
+	return {"applied": true, "preset": preset, "track": track, "keys": inserted, "count": inserted.size()}
+
+
+func _transition_animation_state(params: Dictionary) -> Dictionary:
+	var node := _scene_node(str(params.get("node_path", "."))) as AnimationTree
+	if node == null: return _error("node_path must identify an AnimationTree")
+	var tree_root := node.tree_root
+	if tree_root == null or not tree_root is AnimationNodeStateMachine:
+		return _error("AnimationTree has no state machine root")
+	var machine := tree_root as AnimationNodeStateMachine
+	var from := str(params.get("from", ""))
+	var to := str(params.get("to", ""))
+	if not machine.has_node(from) or not machine.has_node(to): return _error("Both transition states must exist")
+	if bool(params.get("remove", false)):
+		if not machine.has_transition(from, to): return _error("Transition does not exist")
+		machine.remove_transition(from, to)
+		return {"removed": true, "from": from, "to": to}
+	if machine.has_transition(from, to): return _error("Transition already exists")
+	machine.add_transition(from, to, AnimationNodeStateMachineTransition.new())
+	return {"added": true, "from": from, "to": to}
+
+
+# --- VisualShader graph ----------------------------------------------------
+
+func _visual_shader(params: Dictionary) -> VisualShader:
+	var checked := _existing_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return null
+	return ResourceLoader.load(checked.path, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP) as VisualShader
+
+
+# VisualShader needs two distinct enums: `Shader.Mode` selects the rendering
+# domain (spatial/canvas_item/particles), while `VisualShader.Type` selects the
+# graph (vertex/fragment/light). Passing one where the other is expected is a
+# hard GDScript type error, so they are mapped separately here.
+func _visual_shader_graph_type(_shader: VisualShader) -> VisualShader.Type:
+	# The fragment graph is the authoring surface these tools expose; the
+	# rendering domain is chosen separately at creation through `shader_type`.
+	return VisualShader.Type.TYPE_FRAGMENT
+
+
+func _visual_shader_create(params: Dictionary) -> Dictionary:
+	var checked := _validated_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return _error(checked.error)
+	var shader := VisualShader.new()
+	var shader_type := str(params.get("shader_type", "spatial"))
+	var modes := {"spatial": Shader.MODE_SPATIAL, "canvas_item": Shader.MODE_CANVAS_ITEM, "particles": Shader.MODE_PARTICLES}
+	if not modes.has(shader_type): return _error("Unsupported shader_type: %s" % shader_type)
+	shader.set_mode(modes[shader_type])
+	var error := ResourceSaver.save(shader, checked.path)
+	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
+	return {"created": true, "path": checked.path, "shader_type": shader_type}
+
+
+func _visual_shader_add_node(params: Dictionary) -> Dictionary:
+	var shader := _visual_shader(params)
+	if shader == null: return _error("path must identify a VisualShader resource")
+	var node_type := str(params.get("node_type", ""))
+	if not ClassDB.class_exists(node_type): return _error("Unknown VisualShaderNode class: %s" % node_type)
+	var instance = ClassDB.instantiate(node_type)
+	if not instance is VisualShaderNode:
+		if instance != null: instance.free()
+		return _error("node_type is not a VisualShaderNode: %s" % node_type)
+	var graph_type := _visual_shader_graph_type(shader)
+	var id := shader.get_valid_node_id(graph_type)
+	shader.add_node(graph_type, instance, _vector2(params.get("position", [0, 0])), id)
+	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
+	return {"added": true, "path": str(params.get("path", "")), "node_id": id, "node_type": node_type, "graph_type": graph_type}
+
+
+func _visual_shader_connect(params: Dictionary) -> Dictionary:
+	var shader := _visual_shader(params)
+	if shader == null: return _error("path must identify a VisualShader resource")
+	var graph_type := _visual_shader_graph_type(shader)
+	var from_node := int(params.get("from_node", -1))
+	var to_node := int(params.get("to_node", -1))
+	var from_port := int(params.get("from_port", 0))
+	var to_port := int(params.get("to_port", 0))
+	if not shader.connect_nodes(graph_type, from_node, from_port, to_node, to_port):
+		return _error("Unable to connect VisualShader nodes; check ids, ports and types")
+	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
+	return {"connected": true, "from_node": from_node, "from_port": from_port, "to_node": to_node, "to_port": to_port}
+
+
+func _visual_shader_get_graph(params: Dictionary) -> Dictionary:
+	var shader := _visual_shader(params)
+	if shader == null: return _error("path must identify a VisualShader resource")
+	var graph_type := _visual_shader_graph_type(shader)
+	var nodes: Array[Dictionary] = []
+	for node_id in shader.get_node_list(graph_type):
+		var node := shader.get_node(graph_type, node_id)
+		nodes.append({"id": node_id, "type": node.get_class() if node else "", "position": _json_value(shader.get_node_position(graph_type, node_id))})
+	var connections: Array[Dictionary] = []
+	for connection in shader.get_node_connections(graph_type):
+		connections.append({"from_node": connection.from_node, "from_port": connection.from_port, "to_node": connection.to_node, "to_port": connection.to_port})
+	return {"path": str(params.get("path", "")), "mode": shader.get_mode(), "nodes": nodes, "connections": connections}
 
 
 func _vector2i(value) -> Vector2i:

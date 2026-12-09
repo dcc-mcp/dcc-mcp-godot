@@ -277,6 +277,47 @@ CATEGORIES = {
         ("set_theme_stylebox", "Create and set a StyleBoxFlat item."),
         ("get_theme_info", "Return Theme item lists for a type."),
     ],
+    "csg": [
+        ("csg_create", "Create a primitive CSG shape node below a scene parent."),
+        ("csg_set_operation", "Set a CSG shape boolean operation."),
+        ("csg_bake", "Bake CSG geometry into a static MeshInstance3D."),
+        ("csg_get_info", "Inspect CSG operation, shape properties and bake state."),
+    ],
+    "gridmap": [
+        ("gridmap_set_item", "Set one GridMap cell item and orientation."),
+        ("gridmap_fill", "Fill bounded GridMap cells with one item."),
+        ("gridmap_clear", "Clear all cells from a GridMap."),
+        ("gridmap_get_cell", "Read one GridMap cell item and orientation."),
+        ("gridmap_get_used_cells", "Return used GridMap cells, optionally filtered by item."),
+        ("gridmap_library_items", "Return mesh-library item ids and names."),
+    ],
+    "camera-2d": [
+        ("camera_2d_configure", "Configure Camera2D limits, damping, follow and offsets."),
+    ],
+    "filesystem": [
+        ("read_project_file", "Read a bounded UTF-8 text file under res://."),
+        ("write_project_file", "Write a bounded UTF-8 text file under res://."),
+        ("search_project_files", "Search project text files for a literal query."),
+        ("move_project_file", "Move a project file under res://."),
+        ("rename_project_file", "Rename a project file under res://."),
+        ("reimport_project_file", "Reimport an existing project asset."),
+        ("scan_project_files", "Scan the project filesystem for external changes."),
+        ("get_class_info", "Introspect a ClassDB class and its properties, methods and signals."),
+    ],
+    "selection": [
+        ("get_selection", "Return the editor's currently selected nodes."),
+        ("set_selection", "Replace the editor's node selection."),
+    ],
+    "animation-presets": [
+        ("apply_animation_preset", "Apply a deterministic animation curve preset."),
+        ("transition_animation_state", "Add or remove an AnimationTree state-machine transition."),
+    ],
+    "visual-shader": [
+        ("visual_shader_create", "Create a VisualShader resource under res://."),
+        ("visual_shader_add_node", "Add a node to a VisualShader graph."),
+        ("visual_shader_connect", "Connect two VisualShader graph nodes."),
+        ("visual_shader_get_graph", "Inspect a VisualShader graph."),
+    ],
     "vfx": [
         (
             "install_combat_vfx_library",
@@ -425,6 +466,25 @@ DESTRUCTIVE = {
     "export_project",
     "start_export_job",
     "cancel_export_job",
+    # New authoring surface: moves/renames/reimports and destructive fills/clears.
+    "write_project_file",
+    "move_project_file",
+    "rename_project_file",
+    "reimport_project_file",
+    "gridmap_clear",
+    "gridmap_fill",
+    "csg_bake",
+    "apply_animation_preset",
+}
+
+# Actions whose names use a domain prefix before `get_` still describe a
+# read-only operation. Publish them as read-only in the manifest too.
+READ_ONLY_EXACT = {
+    "csg_get_info",
+    "gridmap_get_cell",
+    "gridmap_get_used_cells",
+    "gridmap_library_items",
+    "visual_shader_get_graph",
 }
 
 STRING = {"type": "string", "maxLength": 500}
@@ -927,6 +987,79 @@ CATEGORY_PROPERTIES = {
         "path": {"type": "string", "maxLength": 500},
         "debug": {"type": "boolean"},
     },
+    "csg": {
+        "node_path": NODE_PATH,
+        "parent_path": NODE_PATH,
+        "name": STRING,
+        "primitive": STRING,
+        "operation": STRING,
+        "properties": PROPERTIES,
+    },
+    "gridmap": {
+        "node_path": NODE_PATH,
+        "parent_path": NODE_PATH,
+        "name": STRING,
+        "cell": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+        "position": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+        "size": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+        "item": {"type": "integer", "minimum": -1},
+        "orientation": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+    },
+    "camera-2d": {
+        "node_path": NODE_PATH,
+        "parent_path": NODE_PATH,
+        "name": STRING,
+        "limit_left": {"type": "integer"},
+        "limit_top": {"type": "integer"},
+        "limit_right": {"type": "integer"},
+        "limit_bottom": {"type": "integer"},
+        "limits_enabled": {"type": "boolean"},
+        "drag_enabled": {"type": "boolean"},
+        "smoothing_enabled": {"type": "boolean"},
+        "smoothing_speed": {"type": "number", "minimum": 0},
+        "offset": VECTOR,
+        "zoom": VECTOR,
+        "current": {"type": "boolean"},
+        "follow_node_path": NODE_PATH,
+        "properties": PROPERTIES,
+    },
+    "filesystem": {
+        "path": PATH,
+        "from_path": PATH,
+        "to_path": PATH,
+        "new_name": STRING,
+        "content": {"type": "string", "maxLength": 1000000},
+        "query": STRING,
+        "directory": PATH,
+        "extensions": {"type": "array", "items": STRING},
+        "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
+        "class_name": STRING,
+    },
+    "selection": {
+        "node_paths": {"type": "array", "items": NODE_PATH, "maxItems": 200},
+    },
+    "animation-presets": {
+        "node_path": NODE_PATH,
+        "animation": STRING,
+        "track": {"type": "integer", "minimum": 0},
+        "preset": {"type": "string", "enum": ["linear", "ease_in", "ease_out", "ease_in_out"]},
+        "start_value": {"type": "number"},
+        "end_value": {"type": "number"},
+        "steps": {"type": "integer", "minimum": 2, "maximum": 64},
+        "from": STRING,
+        "to": STRING,
+    },
+    "visual-shader": {
+        "path": PATH,
+        "shader_type": {"type": "string", "enum": ["spatial", "canvas_item", "particles"]},
+        "node_type": STRING,
+        "position": VECTOR,
+        "from_node": {"type": "integer", "minimum": 0},
+        "from_port": {"type": "integer", "minimum": 0},
+        "to_node": {"type": "integer", "minimum": 0},
+        "to_port": {"type": "integer", "minimum": 0},
+    },
 }
 
 UI_TEXTURE_CONTEXT_SCHEMA = {
@@ -1108,7 +1241,11 @@ REMOTE_BRIDGE_ANY_AFFINITY = {
 
 
 def _tool_yaml(category: str, name: str, description: str) -> str:
-    read_only = name.startswith(READ_ONLY_PREFIXES) or name == "run_project_tests"
+    read_only = (
+        name.startswith(READ_ONLY_PREFIXES)
+        or name in READ_ONLY_EXACT
+        or name == "run_project_tests"
+    )
     destructive = name in DESTRUCTIVE
     affinity = "any" if (category, name) in REMOTE_BRIDGE_ANY_AFFINITY else "main"
     if name == "test_run":
@@ -1560,6 +1697,48 @@ def generate() -> None:
         if category in {"shader", "vfx"}:
             reference_metadata = '\n    skill-reference-docs:\n      - "references/*.md"'
             version = "0.2.0"
+        if category == "filesystem":
+            runtime_guidance = (
+                "\n\nAll paths must resolve below `res://` without `..`; symlinks that escape "
+                "the project are refused. `read_project_file` accepts text files up to "
+                "1,000,000 bytes and reports `truncated` when a file is larger; use bounded "
+                "reads instead of widening the limit. `write_project_file` creates missing "
+                "parent directories and rescans the editor filesystem; it overwrites the "
+                "target, so read it first. `move_project_file` and `rename_project_file` "
+                "refuse to overwrite an existing destination. `reimport_project_file` "
+                "queues a native reimport of an existing asset; it does not create files. "
+                "`get_class_info` is read-only ClassDB introspection and reports whether "
+                "the class exists."
+            )
+        if category == "csg":
+            runtime_guidance = (
+                "\n\nCSG tools operate on the edited scene. `csg_create` adds a primitive "
+                "shape with undo; `csg_set_operation` accepts union, intersection, "
+                "and subtraction. `csg_bake` bakes a root CSG shape into a static "
+                "MeshInstance3D sibling using Godot's native bake and is destructive in the "
+                "scene. Baking replaces the shape's visible geometry with a baked mesh; save "
+                "and reopen the scene to verify persistence."
+            )
+        if category == "camera-2d":
+            runtime_guidance = (
+                "\n\n`camera_2d_configure` creates a Camera2D under `parent_path` when "
+                "`node_path` is omitted, or configures the named Camera2D. "
+                "A non-Camera2D target is rejected, never replaced. "
+                "Limits are inclusive edges; set "
+                "`limits_enabled` before relying on them. Damping uses Godot's native "
+                "position/rotation smoothing; follow is expressed as `follow_node_path` "
+                "relative to the edited scene root. This tool only authors editor properties; "
+                "verify actual follow behaviour in a running game."
+            )
+        if category == "gridmap":
+            runtime_guidance = (
+                "\n\nGridMap cells use integer 3D coordinates. `gridmap_set_item` and "
+                "`gridmap_fill` require a MeshLibrary assigned to the GridMap; use "
+                "`gridmap_library_items` to discover valid item ids. Item -1 clears a cell. "
+                "`gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid "
+                "unbounded scene mutation, and `gridmap_clear` removes all cells. Save and "
+                "reopen the scene to verify persistence."
+            )
         introduction = (
             "Use these editor-integrated tools after opening the target Godot project. "
             "Paths must remain under `res://`."

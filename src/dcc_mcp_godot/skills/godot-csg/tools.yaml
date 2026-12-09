@@ -1,0 +1,49 @@
+tools:
+  - name: csg_create
+    description: "Create a primitive CSG shape node below a scene parent. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"primitive":{"type":"string","maxLength":500},"operation":{"type":"string","maxLength":500},"properties":{"type":"object"}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: false
+    destructive: false
+    idempotent: false
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: csg_set_operation
+    description: "Set a CSG shape boolean operation. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"primitive":{"type":"string","maxLength":500},"operation":{"type":"string","maxLength":500},"properties":{"type":"object"}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: false
+    destructive: false
+    idempotent: false
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: csg_bake
+    description: "Bake CSG geometry into a static MeshInstance3D. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"primitive":{"type":"string","maxLength":500},"operation":{"type":"string","maxLength":500},"properties":{"type":"object"}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: false
+    destructive: true
+    idempotent: false
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: csg_get_info
+    description: "Inspect CSG operation, shape properties and bake state. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"primitive":{"type":"string","maxLength":500},"operation":{"type":"string","maxLength":500},"properties":{"type":"object"}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: true
+    destructive: false
+    idempotent: true
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py

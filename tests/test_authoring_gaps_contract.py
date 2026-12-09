@@ -1,0 +1,223 @@
+"""Contract gates for the authoring-gap capability surface.
+
+These guard the wiring between three layers that are easy to let drift apart:
+the generator catalog that publishes tools, the host GDScript that implements
+them, and the shared adapter dispatcher that forwards them to the editor. Every
+new action must be present in all three, must keep its declared safety flags,
+and the path-taking actions must stay confined to `res://`.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).parents[1]
+CAPABILITIES = ROOT / "src/dcc_mcp_godot/godot_addon/addons/dcc_mcp_godot/capabilities.gd"
+SKILLS_ROOT = ROOT / "src/dcc_mcp_godot/skills"
+GENERATOR_PATH = ROOT / "tools" / "generate_capability_skills.py"
+GENERATOR_SPEC = importlib.util.spec_from_file_location(
+    "dcc_mcp_godot_generator_authoring_contract", GENERATOR_PATH
+)
+assert GENERATOR_SPEC is not None and GENERATOR_SPEC.loader is not None
+GENERATOR = importlib.util.module_from_spec(GENERATOR_SPEC)
+GENERATOR_SPEC.loader.exec_module(GENERATOR)
+
+# category -> action -> expected (read_only, destructive)
+NEW_TOOLS = {
+    "csg": {
+        "csg_create": (False, False),
+        "csg_set_operation": (False, False),
+        "csg_bake": (False, True),
+        "csg_get_info": (True, False),
+    },
+    "gridmap": {
+        "gridmap_set_item": (False, False),
+        "gridmap_fill": (False, True),
+        "gridmap_clear": (False, True),
+        "gridmap_get_cell": (True, False),
+        "gridmap_get_used_cells": (True, False),
+        "gridmap_library_items": (True, False),
+    },
+    "camera-2d": {"camera_2d_configure": (False, False)},
+    "filesystem": {
+        "read_project_file": (True, False),
+        "write_project_file": (False, True),
+        "search_project_files": (True, False),
+        "move_project_file": (False, True),
+        "rename_project_file": (False, True),
+        "reimport_project_file": (False, True),
+        "scan_project_files": (False, False),
+        "get_class_info": (True, False),
+    },
+    "selection": {"get_selection": (True, False), "set_selection": (False, False)},
+    "animation-presets": {
+        "apply_animation_preset": (False, True),
+        "transition_animation_state": (False, False),
+    },
+    "visual-shader": {
+        "visual_shader_create": (False, False),
+        "visual_shader_add_node": (False, False),
+        "visual_shader_connect": (False, False),
+        "visual_shader_get_graph": (True, False),
+    },
+}
+
+# A few actions are intentionally classified as read-only or non-destructive
+# despite their name; pin those decisions so a future generator edit cannot
+# silently widen the published safety metadata.
+SAFETY_OVERRIDES = {
+    "gridmap_fill": (False, True),
+    "gridmap_clear": (False, True),
+    "csg_bake": (False, True),
+    "apply_animation_preset": (False, True),
+    "get_class_info": (True, False),
+}
+
+
+def _host_source() -> str:
+    return CAPABILITIES.read_text(encoding="utf-8")
+
+
+def _skill_tools(category: str) -> list[dict]:
+    path = SKILLS_ROOT / f"godot-{category}" / "tools.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["tools"]
+
+
+def test_generator_catalog_publishes_every_new_tool() -> None:
+    for category, actions in NEW_TOOLS.items():
+        catalog = dict(GENERATOR.CATEGORIES[category])
+        assert set(catalog) == set(actions), f"generator catalog drift in {category}"
+
+
+def test_generated_skills_match_the_catalog() -> None:
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as temporary:
+        generated = Path(temporary)
+        with patch.object(GENERATOR, "ROOT", generated):
+            GENERATOR.generate()
+        for category in NEW_TOOLS:
+            for name in ("SKILL.md", "tools.yaml", "scripts/dispatch.py"):
+                relative = Path(f"godot-{category}") / name
+                assert (generated / relative).read_bytes() == (
+                    SKILLS_ROOT / relative
+                ).read_bytes(), f"stale generated artifact: {relative}"
+
+
+def test_manifests_declare_expected_safety_and_wiring() -> None:
+    for category, actions in NEW_TOOLS.items():
+        tools = {tool["name"]: tool for tool in _skill_tools(category)}
+        assert set(tools) == set(actions), f"manifest drift in {category}"
+        for name, (read_only, destructive) in actions.items():
+            tool = tools[name]
+            assert tool["read_only"] is read_only, f"{name}: read_only drift"
+            assert tool["destructive"] is destructive, f"{name}: destructive drift"
+            assert tool["source_file"] == "scripts/dispatch.py"
+            assert tool["execution"] == "sync"
+            assert tool["affinity"] == "main"
+            assert tool["enforce_thread_affinity"] is True
+
+
+def test_host_dispatch_table_wires_every_new_tool() -> None:
+    source = _host_source()
+    for actions in NEW_TOOLS.values():
+        for name in actions:
+            assert f'"{name}": return ' in source, f"{name} missing from host dispatch"
+
+
+def test_host_defines_a_handler_for_every_new_tool() -> None:
+    source = _host_source()
+    handlers = {
+        "csg_create": "_csg_create",
+        "csg_set_operation": "_csg_set_operation",
+        "csg_bake": "_csg_bake",
+        "csg_get_info": "_csg_get_info",
+        "gridmap_set_item": "_gridmap_set_item",
+        "gridmap_fill": "_gridmap_fill",
+        "gridmap_clear": "_gridmap_clear",
+        "gridmap_get_cell": "_gridmap_get_cell",
+        "gridmap_get_used_cells": "_gridmap_get_used_cells",
+        "gridmap_library_items": "_gridmap_library_items",
+        "camera_2d_configure": "_camera_2d_configure",
+        "read_project_file": "_read_project_file",
+        "write_project_file": "_write_project_file",
+        "search_project_files": "_search_project_files",
+        "move_project_file": "_move_project_file",
+        "rename_project_file": "_move_project_file",
+        "reimport_project_file": "_reimport_project_file",
+        "scan_project_files": "_scan_project_files",
+        "get_class_info": "_get_class_info",
+        "get_selection": "_get_selection",
+        "set_selection": "_set_selection",
+        "apply_animation_preset": "_apply_animation_preset",
+        "transition_animation_state": "_transition_animation_state",
+        "visual_shader_create": "_visual_shader_create",
+        "visual_shader_add_node": "_visual_shader_add_node",
+        "visual_shader_connect": "_visual_shader_connect",
+        "visual_shader_get_graph": "_visual_shader_get_graph",
+    }
+    for name, handler in handlers.items():
+        assert f"func {handler}(" in source, f"{name} handler {handler} missing"
+
+
+def test_filesystem_paths_stay_confined() -> None:
+    source = _host_source()
+    # Every filesystem handler that takes a path must start from a validated
+    # path; the validator rejects '..', trailing slashes and non-res:// inputs.
+    for handler in (
+        "_read_project_file",
+        "_write_project_file",
+        "_move_project_file",
+        "_reimport_project_file",
+    ):
+        start = source.index(f"func {handler}(")
+        body = source[start : source.index("\nfunc ", start + 1)]
+        assert "_validated_path(" in body or "_existing_path(" in body, (
+            f"{handler} bypasses path validation"
+        )
+    validator = source[source.index("func _validated_path(") : source.index("func _existing_path(")]
+    assert 'path.begins_with("res://")' in validator
+    assert '".." in path' in validator
+
+
+def test_destructive_scene_tools_report_their_effects() -> None:
+    source = _host_source()
+    assert '"baked": true' in source
+    assert '"cleared": true' in source
+    assert '"filled": true' in source
+    assert '"written": true' in source
+    assert '"moved": true' in source
+
+
+def test_camera_2d_follow_uses_native_parent_transform() -> None:
+    source = _host_source()
+    start = source.index("func _camera_2d_configure(")
+    body = source[start : source.index("\nfunc ", start + 1)]
+    assert '"reparent", follow_node' in body
+    assert '"reparent", previous_parent' in body
+    assert "is_ancestor_of(follow_node)" in body
+
+
+def test_class_info_is_read_only_introspection() -> None:
+    source = _host_source()
+    start = source.index("func _get_class_info(")
+    body = source[start : source.index("\nfunc ", start + 1)]
+    assert "ClassDB.class_exists(" in body
+    assert "ClassDB.class_get_method_list(" in body
+    assert "ClassDB.class_get_signal_list(" in body
+    assert "ClassDB.class_get_property_list(" in body
+    assert "ResourceSaver" not in body
+    assert "FileAccess" not in body
+
+
+def test_visual_shader_maps_two_enums_separately() -> None:
+    source = _host_source()
+    start = source.index("func _visual_shader_graph_type(")
+    body = source[start : source.index("func _vector2i", start)]
+    assert "Shader.MODE_SPATIAL" in body
+    assert "VisualShader.Type.TYPE_FRAGMENT" in body
+    assert "connect_nodes(graph_type" in body

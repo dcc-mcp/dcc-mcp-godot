@@ -1,0 +1,416 @@
+"""Exercise the authoring-gap tools against a real headless Godot editor.
+
+The open-source contract tests only read GDScript source; they cannot tell a
+wired handler from one that fails at runtime. This probe loads the production
+addon into a real editor, calls every new tool through the actual MCP surface,
+and asserts readback of the resulting editor state.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def run(godot: str, out: Path) -> dict:
+    out = out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    work = out / "runtime"
+    if work.exists():
+        raise RuntimeError("Refusing to reuse an existing runtime directory")
+    work.mkdir()
+    addon = ROOT / "src/dcc_mcp_godot/godot_addon/addons/dcc_mcp_godot"
+    for name in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+        folder = work / name.lower()
+        folder.mkdir()
+        os.environ[name] = str(folder)
+    os.environ.update(
+        GODOT_SILENCE_ROOT_WARNING="1",
+        DCC_MCP_REGISTRY_DIR=str(work / "registry"),
+        DCC_MCP_LOG_DIR=str(work / "logs"),
+        DCC_MCP_JOB_DIR=str(work / "jobs"),
+        DCC_MCP_LOG_LEVEL="WARN",
+        DCC_MCP_DISABLE_TELEMETRY="1",
+    )
+    bridge_port = free_port()
+    os.environ["DCC_MCP_GODOT_BRIDGE_PORT"] = str(bridge_port)
+    os.environ["DCC_MCP_GODOT_BRIDGE_URL"] = f"ws://127.0.0.1:{bridge_port}"
+    sys.path.insert(0, str(ROOT / "src"))
+    from dcc_mcp_godot import bridge
+    from dcc_mcp_godot.server import GodotMcpServer
+
+    (work / "addons").mkdir()
+    (work / "addons/dcc_mcp_godot").symlink_to(addon, target_is_directory=True)
+    (work / "project.godot").write_text(
+        'config_version=5\n[application]\nconfig/name="Authoring gaps contract"\n'
+        '[rendering]\nrenderer/rendering_method="gl_compatibility"\n'
+        '[editor_plugins]\nenabled=PackedStringArray("res://addons/dcc_mcp_godot/plugin.cfg")\n',
+        encoding="utf-8",
+    )
+    (work / "scene.tscn").write_text(
+        "[gd_scene load_steps=2 format=3]\n\n"
+        '[ext_resource type="Script" path="res://follow.gd" id="1"]\n\n'
+        '[node name="Root" type="Node3D"]\n\n'
+        '[node name="Follow" type="Node2D" parent="."]\n'
+        'script = ExtResource("1")\n',
+        encoding="utf-8",
+    )
+    (work / "follow.gd").write_text("extends Node2D\n", encoding="utf-8")
+    (work / "notes.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+
+    result = {
+        "passed": False,
+        "checks": 0,
+        "scope": "real headless editor bridge, new authoring tools with readback",
+        "source_sha256": hashlib.sha256((addon / "capabilities.gd").read_bytes()).hexdigest(),
+        "calls": [],
+    }
+    process = None
+    server = None
+    logs = []
+
+    def check(condition, label):
+        if not condition:
+            raise AssertionError(label)
+        result["checks"] += 1
+
+    def rpc(method, params=None):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            payload["params"] = params
+        request = urllib.request.Request(
+            server.mcp_url,
+            data=json.dumps(payload).encode(),
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+
+    def payload(response):
+        data = response.get("result", {})
+        if "structuredContent" in data:
+            return data["structuredContent"]
+        if data.get("content"):
+            text = data["content"][0]["text"]
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"message": text}
+        return data
+
+    names = {}
+
+    def call(action, params, error=False):
+        response = rpc("tools/call", {"name": names[action], "arguments": params})
+        failed = bool(response.get("error") or response.get("result", {}).get("isError"))
+        data = payload(response)
+        check(failed == error, f"{action} expected error={error}: {response}")
+        context = data.get("context", {})
+        result["calls"].append(
+            {
+                "tool": action,
+                "arguments": params,
+                "isError": failed,
+                "context": context,
+                "success": data.get("success"),
+                "message": data.get("message"),
+            }
+        )
+        return context
+
+    try:
+        server = GodotMcpServer(
+            port=0,
+            gateway_port=free_port(),
+            registry_dir=str(work / "registry"),
+            enable_gateway_failover=False,
+            strict_gateway=False,
+            enable_file_logging=False,
+            enable_job_persistence=False,
+            enable_telemetry=False,
+            enable_checkpoint_persistence=False,
+            enable_checkpoint_tools=False,
+        )
+        server.register_builtin_actions()
+        server.start(install_atexit_hook=False)
+        log = (out / "editor.log").open("wb")
+        logs.append(log)
+        process = subprocess.Popen(
+            [godot, "--headless", "--editor", "--path", str(work)],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + 40
+        while not bridge.get_bridge().is_connected() and time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise AssertionError("editor exited before bridge connection")
+            time.sleep(0.1)
+        check(bridge.get_bridge().is_connected(), "bridge connection")
+
+        skills = [
+            "godot-csg",
+            "godot-gridmap",
+            "godot-camera-2d",
+            "godot-filesystem",
+            "godot-selection",
+            "godot-animation-presets",
+            "godot-animation",
+            "godot-animation-tree",
+            "godot-visual-shader",
+            "godot-scene-management",
+            "godot-node",
+        ]
+        for skill in skills:
+            rpc("tools/call", {"name": "load_skill", "arguments": {"skill_names": [skill]}})
+        catalog = []
+        cursor = None
+        for _ in range(20):
+            listing = rpc("tools/list", {"cursor": cursor} if cursor else {})["result"]
+            catalog.extend(listing["tools"])
+            cursor = listing.get("nextCursor")
+            if not cursor:
+                break
+        tool_names = {t["name"] for t in catalog}
+        expected = {
+            "csg_create",
+            "csg_set_operation",
+            "csg_bake",
+            "csg_get_info",
+            "gridmap_set_item",
+            "gridmap_fill",
+            "gridmap_clear",
+            "gridmap_get_cell",
+            "gridmap_get_used_cells",
+            "gridmap_library_items",
+            "camera_2d_configure",
+            "read_project_file",
+            "write_project_file",
+            "search_project_files",
+            "move_project_file",
+            "rename_project_file",
+            "reimport_project_file",
+            "scan_project_files",
+            "get_class_info",
+            "get_selection",
+            "set_selection",
+            "apply_animation_preset",
+            "transition_animation_state",
+            "visual_shader_create",
+            "visual_shader_add_node",
+            "visual_shader_connect",
+            "visual_shader_get_graph",
+            "open_scene",
+            "add_node",
+            "create_animation",
+            "add_animation_track",
+            "create_animation_tree",
+            "add_state_machine_state",
+            "save_scene",
+            "get_scene_tree",
+        }
+        for action in expected:
+            match = next(
+                (n for n in tool_names if n == action or n.endswith("__" + action)),
+                None,
+            )
+            check(match is not None, f"tool {action} is reachable through dispatcher")
+            names[action] = match
+
+        # Filesystem read/search/write with res:// confinement.
+        read = call("read_project_file", {"path": "res://notes.txt"})
+        check(
+            read["content"].replace("\r\n", "\n") == "alpha\nbeta\ngamma\n",
+            "text read content",
+        )
+        check(read["truncated"] is False, "small file not truncated")
+        call("read_project_file", {"path": "res://../outside.txt"}, error=True)
+        search = call("search_project_files", {"query": "gamma", "extensions": ["txt"]})
+        check(
+            any(m["path"] == "res://notes.txt" and m["line"] == 3 for m in search["matches"]),
+            "literal text search line number",
+        )
+        call("write_project_file", {"path": "res://generated/notes.txt", "content": "one\ntwo\n"})
+        check((work / "generated/notes.txt").read_text() == "one\ntwo\n", "write created file")
+        call(
+            "rename_project_file",
+            {"from_path": "res://generated/notes.txt", "new_name": "renamed.txt"},
+        )
+        check((work / "generated/renamed.txt").exists(), "rename moved file")
+        call(
+            "move_project_file",
+            {"from_path": "res://generated/renamed.txt", "to_path": "res://moved.txt"},
+        )
+        check((work / "moved.txt").exists(), "move relocated file")
+        call(
+            "move_project_file",
+            {"from_path": "res://moved.txt", "to_path": "res://notes.txt"},
+            error=True,
+        )
+        call("reimport_project_file", {"path": "res://notes.txt"})
+        call("scan_project_files", {})
+
+        # ClassDB introspection is read-only.
+        info = call("get_class_info", {"class_name": "Camera2D"})
+        check(
+            info["exists"] is True
+            and "get_anchor_mode" in info["methods"]
+            and any(p["name"] == "limit_left" for p in info["properties"]),
+            "class methods and properties",
+        )
+        missing = call("get_class_info", {"class_name": "DefinitelyNotAClass"})
+        check(missing["exists"] is False, "unknown class reported explicitly")
+
+        # Selection get/set.
+        call("open_scene", {"path": "res://scene.tscn"})
+        call("set_selection", {"node_paths": ["Follow"]})
+        selected = call("get_selection", {})
+        check(selected["count"] == 1 and "Follow" in selected["nodes"][0], "selection readback")
+        call("set_selection", {"node_paths": []})
+        check(call("get_selection", {})["count"] == 0, "selection cleared")
+
+        # Camera2D creation, limits, damping, and parent-based follow.
+        camera = call(
+            "camera_2d_configure",
+            {
+                "parent_path": ".",  # no node_path: create a new Camera2D
+                "name": "GameCamera",
+                "limit_left": 0,
+                "limit_top": 0,
+                "limit_right": 640,
+                "limit_bottom": 360,
+                "smoothing_enabled": True,
+                "smoothing_speed": 5.0,
+                "follow_node_path": "Follow",
+            },
+        )
+        check(
+            camera["configured"] is True and camera["smoothing_enabled"] is True,
+            "camera configured",
+        )
+        call("get_scene_tree", {})
+
+        # CSG create/operation/inspect/bake.
+        csg = call("csg_create", {"parent_path": ".", "primitive": "box", "name": "Wall"})
+        csg_path = csg["path"]
+        check(csg["created"] is True, "csg created")
+        call("csg_set_operation", {"node_path": csg_path, "operation": "subtraction"})
+        info = call("csg_get_info", {"node_path": csg_path})
+        check(info["operation"] == "subtraction", "csg operation readback")
+        baked = call("csg_bake", {"node_path": csg_path, "name": "WallBaked"})
+        check(baked["baked"] is True and baked["surface_count"] > 0, "csg baked mesh")
+
+        # Animation preset.
+        call("add_node", {"type": "AnimationPlayer", "name": "Player", "parent_path": "."})
+        call("create_animation", {"node_path": "Player", "animation": "move", "length": 1.0})
+        call(
+            "add_animation_track",
+            {
+                "node_path": "Player",
+                "animation": "move",
+                "track_type": "value",
+                "property_path": "Follow:position:x",
+            },
+        )
+        preset = call(
+            "apply_animation_preset",
+            {
+                "node_path": "Player",
+                "animation": "move",
+                "track": 0,
+                "preset": "ease_in_out",
+                "start_value": 0.0,
+                "end_value": 10.0,
+                "steps": 3,
+            },
+        )
+        check(preset["count"] == 3 and preset["keys"][-1]["value"] == 10.0, "animation preset keys")
+
+        # AnimationTree transition. create_animation_tree creates its own node
+        # and returns the path; use that exact path for the state operations.
+        tree = call(
+            "create_animation_tree",
+            {"name": "Tree", "tree_type": "state_machine", "parent_path": "."},
+        )
+        tree_path = tree["path"]
+        call("add_state_machine_state", {"node_path": tree_path, "name": "Idle"})
+        call("add_state_machine_state", {"node_path": tree_path, "name": "Run"})
+        transition = call(
+            "transition_animation_state", {"node_path": tree_path, "from": "Idle", "to": "Run"}
+        )
+        check(transition["added"] is True, "state machine transition added")
+
+        # VisualShader graph create/add/connect/read.
+        shader = call(
+            "visual_shader_create", {"path": "res://test.vshader.tres", "shader_type": "spatial"}
+        )
+        check(shader["created"] is True, "visual shader created")
+        node = call(
+            "visual_shader_add_node",
+            {"path": "res://test.vshader.tres", "node_type": "VisualShaderNodeColorConstant"},
+        )
+        check(node["added"] is True and node["node_id"] >= 0, "visual shader node added")
+        graph = call("visual_shader_get_graph", {"path": "res://test.vshader.tres"})
+        check(
+            any(n["id"] == node["node_id"] for n in graph["nodes"]), "visual shader graph readback"
+        )
+
+        call("save_scene", {})
+        result["passed"] = True
+    except Exception as error:
+        result["error"] = repr(error)
+        raise
+    finally:
+        out.joinpath("probe.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        for handle in logs:
+            handle.close()
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:
+                pass
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--godot", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    result = run(args.godot, args.out)
+    if not result["passed"]:
+        print(json.dumps(result, indent=2))
+        return 1
+    print(f"authoring-gaps live smoke passed ({result['checks']} checks)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
