@@ -76,6 +76,29 @@ def test_context_monitor_waits_for_connection_then_refreshes_and_stops():
     assert refresh_count == stopped_count
 
 
+def test_context_publisher_tags_snapshot_with_connection_generation():
+    """The generation is captured before the read and passed with the snapshot."""
+    observed = []
+
+    def call_host(_method):
+        return {
+            "version": "4.7.2",
+            "display_name": "Live",
+            "scene": "res://live.tscn",
+            "documents": [],
+        }
+
+    publisher = GodotContextPublisher(
+        call_host=call_host,
+        publish=lambda **_context: True,
+        on_snapshot=lambda snapshot, generation=None: observed.append((snapshot, generation)),
+        generation_provider=lambda: 7,
+    )
+    assert publisher.refresh() is True
+    assert observed[0][1] == 7
+    assert observed[0][0]["display_name"] == "Live"
+
+
 def test_context_monitor_reports_transient_host_failure_and_can_retry(caplog):
     attempts = 0
 

@@ -913,6 +913,18 @@ def run_smoke(godot: Path, *, capacity_only: bool = False, windowed: bool = Fals
                 }
                 if "ImportedGltfScene" not in child_names:
                     raise RuntimeError(f"Imported GLTF scene was not instanced: {editor_tree!r}")
+
+                # Editor selection get/set must write through to the live editor.
+                # The readback is part of the contract: a no-op write that keeps
+                # the previous (empty) selection would pass a receipt-only check.
+                set_selection_tool = _resolve_tool_name(mcp_url, "set_editor_selection")
+                get_selection_tool = _resolve_tool_name(mcp_url, "get_editor_selection")
+                _call_tool(mcp_url, set_selection_tool, {"node_paths": ["CapabilityLabel"]})
+                selection_after = _tool_context(_call_tool(mcp_url, get_selection_tool))
+                selected_paths = {item.get("path") for item in selection_after.get("selected", [])}
+                if "CapabilityLabel" not in selected_paths:
+                    raise RuntimeError(f"Editor selection write did not apply: {selection_after!r}")
+
                 _call_tool(mcp_url, save_scene_tool)
 
                 # get_scene_tree(scene_path=...) reads a scene from disk without

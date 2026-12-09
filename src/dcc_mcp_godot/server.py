@@ -17,8 +17,14 @@ from .bridge import call_host, get_bridge, start_bridge, stop_bridge
 from .client_config import register_client_config_tool
 from .context import GodotContextMonitor, GodotContextPublisher
 from .dispatcher import GodotBridgeDispatcher
+from .domain_policy import (
+    cleanup_filtered_skills,
+    resolve_excluded_domains,
+    staged_filtered_skills,
+)
 from .export_jobs import configure_export_jobs, shutdown_export_jobs
 from .readiness import BridgeReadinessMonitor
+from .resources import register_godot_resources
 
 DEFAULT_PORT = 0
 _server: Optional["GodotMcpServer"] = None
@@ -49,7 +55,17 @@ class GodotMcpServer(DccServerBase):
         adapter. Log and job paths use Core's documented process environment;
         see ``docs/server-configuration.md``. Construction does not start the
         bridge, host driver or MCP listener; call ``start`` explicitly.
+
+        Domain exclusion and progressive-stub visibility are resolved from
+        environment configuration; see ``domain_policy.py`` and the CLI.
         """
+        self._excluded_domains = resolve_excluded_domains()
+        # Core's built-in search_skills/list_skills tools read the native skill
+        # catalog directly and ignore adapter-level allowlists. Stage a filtered
+        # copy of the bundled skills so excluded domains never enter discovery.
+        source_skills = Path(__file__).resolve().parent / "skills"
+        self._filtered_skills = staged_filtered_skills(source_skills, self._excluded_domains)
+        skills_dir = self._filtered_skills or source_skills
         self._export_jobs_directory = (
             Path(
                 registry_dir
@@ -73,7 +89,7 @@ class GodotMcpServer(DccServerBase):
         )
         options = DccServerOptions.from_env(
             "godot",
-            Path(__file__).resolve().parent / "skills",
+            skills_dir,
             port=port,
             server_name="dcc-mcp-godot",
             server_version=__version__,
@@ -91,6 +107,11 @@ class GodotMcpServer(DccServerBase):
             checkpoint_path=checkpoint_path,
         )
         self._godot_options = options
+        # Stub visibility follows Core's documented resolution (global / per-DCC
+        # env, then config). Keep Core's original default of advertising the full
+        # progressive surface: hiding stubs is an explicit opt-in via --hide-stubs
+        # or DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST=1, because no verified
+        # client cap requires the reduced default (VS Code's cap is 128 > 78).
         super().__init__(options=options)
         # Register the loopback-only client-config tool next to Core's built-ins,
         # before start(). It is a Python-handler registry entry with no external
@@ -100,13 +121,23 @@ class GodotMcpServer(DccServerBase):
             self,
             dcc_ready_probe=self._bridge_connected,
         )
+        self._godot_resources = register_godot_resources(
+            self,
+            call_host=call_host,
+            is_connected=self._bridge_connected,
+        )
         self._readiness_monitor = BridgeReadinessMonitor(
             self._readiness_binder,
             self._bridge_connected,
+            on_disconnect=self._godot_resources.invalidate_context,
         )
+        # The snapshot read may span a disconnect. Capture the cache generation
+        # before the read so a late snapshot cannot revive invalidated state.
         self._context_publisher = GodotContextPublisher(
             call_host=call_host,
             publish=self.update_gateway_metadata,
+            on_snapshot=self._godot_resources.update_context,
+            generation_provider=lambda: self._godot_resources.connection_generation,
         )
         self._context_monitor = GodotContextMonitor(
             self._context_publisher,
@@ -117,6 +148,37 @@ class GodotMcpServer(DccServerBase):
     def options(self) -> DccServerOptions:
         """Resolved, immutable construction options for launch controllers."""
         return self._godot_options
+
+    @property
+    def excluded_domains(self) -> frozenset[str]:
+        """Bundled domains excluded from this server's advertised tool surface."""
+        return self._excluded_domains
+
+    def surface_report(self) -> dict[str, Any]:
+        """Return a serializable summary of the resolved tool surface."""
+        from .domain_policy import surface_summary
+
+        return surface_summary(len(self.list_skills()), self._excluded_domains)
+
+    def register_builtin_actions(self, *args: Any, **kwargs: Any) -> None:
+        """Discover skills, blocking any domain excluded by policy."""
+        from .domain_policy import skill_name_for_domain
+
+        excluded_skills = {
+            skill_name_for_domain(domain)
+            for domain in self._excluded_domains
+            if skill_name_for_domain(domain)
+        }
+        if excluded_skills:
+
+            def _block_excluded(skill: Any) -> Any:
+                name = skill["name"] if isinstance(skill, dict) else getattr(skill, "name", "")
+                if name in excluded_skills:
+                    raise ValueError(f"Godot domain excluded by policy: {name}")
+                return skill
+
+            self.set_skill_load_transform(_block_excluded)
+        super().register_builtin_actions(*args, **kwargs)
 
     def start(self, **kwargs: Any) -> Any:
         export_configured = False
@@ -150,6 +212,7 @@ class GodotMcpServer(DccServerBase):
                                 self._host_driver.stop()
                             finally:
                                 stop_bridge()
+            self._cleanup_filtered_skills()
             raise
 
     def stop(self) -> None:
@@ -165,6 +228,14 @@ class GodotMcpServer(DccServerBase):
                     self._host_driver.stop()
                 finally:
                     stop_bridge()
+        self._cleanup_filtered_skills()
+
+    def _cleanup_filtered_skills(self) -> None:
+        """Remove the staged filtered skills directory, if one was created."""
+        staged = getattr(self, "_filtered_skills", None)
+        if staged is not None:
+            cleanup_filtered_skills(staged, Path(__file__).resolve().parent / "skills")
+            self._filtered_skills = None
 
     def _version_string(self) -> str:
         return os.environ.get("DCC_MCP_GODOT_VERSION", "unknown")

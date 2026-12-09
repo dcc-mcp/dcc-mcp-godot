@@ -153,6 +153,8 @@ CATEGORIES = {
         ("reload_plugin", "Reload the DCC-MCP editor plugin."),
         ("reload_project", "Rescan project files and reload changed scripts."),
         ("get_output_log", "Return recent DCC-MCP editor and runtime messages."),
+        ("get_editor_selection", "Return the current editor scene-tree selection."),
+        ("set_editor_selection", "Set the editor selection by node paths."),
     ],
     "input": [
         ("simulate_key", "Send a keyboard event to the running game."),
@@ -705,6 +707,7 @@ CATEGORY_PROPERTIES = {
     "editor": {
         "path": PATH,
         "node_path": NODE_PATH,
+        "node_paths": {"type": "array", "items": NODE_PATH, "maxItems": 100},
         "mode": {"type": "string", "enum": ["2d", "3d"]},
         "viewport": {"type": "integer", "minimum": 0, "maximum": 3},
         "method": STRING,
@@ -1141,6 +1144,21 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
         output_schema = "{type: object}"
     elif name == "cancel_capture_frames":
         schema = {"type": "object", "additionalProperties": False}
+        output_schema = "{type: object}"
+    elif name == "set_editor_selection":
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["node_paths"],
+            "properties": {
+                "node_paths": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 500},
+                    "minItems": 1,
+                    "maxItems": 100,
+                }
+            },
+        }
         output_schema = "{type: object}"
     elif name == "start_export_job":
         schema = {
