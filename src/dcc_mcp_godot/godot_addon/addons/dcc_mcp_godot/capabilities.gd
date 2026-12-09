@@ -1175,10 +1175,14 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	# All validation and error paths are above. Once the canvas is reframed the
 	# request parks in _pending_target_capture, whose finish/cancel paths always
 	# restore the original transform (the try/finally boundary).
+	# Publish the pre-reframe canvas matrix as a JSON array so callers can prove
+	# the view was restored without depending on a separate introspection tool.
+	var center_viewport := _canvas_transform_array(original)
 	viewport.set_canvas_transform(reframe)
 	_pending_target_capture = {
 		"viewport": viewport,
 		"original": original,
+		"center_viewport": center_viewport,
 		"output": checked.path,
 		"target_path": target_path,
 		"target_type": target.get_class(),
@@ -1205,11 +1209,29 @@ func _target_bounds(target: Node) -> Dictionary:
 		var texture := sprite.texture
 		if texture == null: return {}
 		var rect2 := sprite.get_rect()
-		var scale := sprite.global_scale
-		var size := Vector2(absf(scale.x) * rect2.size.x, absf(scale.y) * rect2.size.y)
+		# Sprite2D.get_rect() is expressed in the sprite's local texture space;
+		# a non-zero `offset` and hflip/vflip shift that rectangle within it.
+		# Map all four corners through the full global transform so drawing
+		# offset, rotation, scale and centering all contribute to the bounds.
+		var global := sprite.global_transform
+		var corner_tl := global * rect2.position
+		var corner_tr := global * Vector2(rect2.position.x + rect2.size.x, rect2.position.y)
+		var corner_bl := global * Vector2(rect2.position.x, rect2.position.y + rect2.size.y)
+		var corner_br := global * rect2.end
+		var min_corner := Vector2(minf(minf(corner_tl.x, corner_tr.x), minf(corner_bl.x, corner_br.x)), minf(minf(corner_tl.y, corner_tr.y), minf(corner_bl.y, corner_br.y)))
+		var max_corner := Vector2(maxf(maxf(corner_tl.x, corner_tr.x), maxf(corner_bl.x, corner_br.x)), maxf(maxf(corner_tl.y, corner_tr.y), maxf(corner_bl.y, corner_br.y)))
+		var size := max_corner - min_corner
 		if size.x <= 0.0 or size.y <= 0.0: return {}
-		return {"center": sprite.global_position, "size": size, "kind": "sprite2d"}
+		return {"center": (min_corner + max_corner) * 0.5, "size": size, "kind": "sprite2d"}
 	return {}
+
+
+func _canvas_transform_array(transform: Transform2D) -> Array:
+	"""Serialise a canvas matrix for caller-side restoration checks."""
+	var x := transform.x
+	var y := transform.y
+	var origin := transform.origin
+	return [x.x, x.y, y.x, y.y, origin.x, origin.y]
 
 
 func _target_reframe_transform(bounds: Dictionary, viewport_size: Vector2, fill: float) -> Transform2D:
@@ -1305,6 +1327,15 @@ func _finish_target_capture() -> Dictionary:
 					"elapsed_ms": elapsed_ms,
 					"budget_exceeded": elapsed_ms >= budget_ms,
 					"viewport_restored": true,
+					"capture": {
+						"width": image.get_width(),
+						"height": image.get_height(),
+					},
+					# Canvas matrix captured before reframing, as
+					# [x_axis.x, x_axis.y, y_axis.x, y_axis.y, origin.x, origin.y].
+					# Callers compare it with the live viewport transform after
+					# the call to prove pan/zoom were restored.
+					"center_viewport": _pending_target_capture.get("center_viewport", []),
 					"__raw_snapshot__": {
 						"path": ProjectSettings.globalize_path(staging_path),
 						"output_path": ProjectSettings.globalize_path(output_path),

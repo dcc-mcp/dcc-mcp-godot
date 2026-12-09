@@ -176,6 +176,41 @@ def test_host_resolves_only_control_or_textured_sprite2d() -> None:
     assert "get_node_or_null(NodePath(target_path))" in setup
 
 
+def test_sprite_bounds_use_the_full_global_transform() -> None:
+    # A textured Sprite2D with a draw offset must be framed by the actual drawn
+    # rectangle, not by global_position. Mapping every corner through the full
+    # global transform accounts for offset, centering, scale and rotation.
+    bounds = _func(_capabilities(), "_target_bounds(", "_target_reframe_transform")
+    sprite_branch = bounds.split("if target is Sprite2D:", 1)[1]
+    assert "sprite.get_rect()" in sprite_branch
+    assert "sprite.global_transform" in sprite_branch
+    assert "corner_tl" in sprite_branch and "corner_br" in sprite_branch
+    assert "global *" in sprite_branch
+    # The center is derived from the mapped bounds, never raw global_position.
+    assert '"center": (min_corner + max_corner) * 0.5' in sprite_branch
+    assert "sprite.global_position" not in sprite_branch
+
+
+def test_result_publishes_original_canvas_transform() -> None:
+    # Callers compare this matrix with the live viewport transform after the
+    # call to prove pan/zoom were restored, on both success and failure paths.
+    source = _capabilities()
+    setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
+    assert "var center_viewport := _canvas_transform_array(original)" in setup
+    assert setup.index("var original := ") < setup.index("var center_viewport :=")
+    assert setup.index("var center_viewport :=") < setup.index(
+        "viewport.set_canvas_transform(reframe)"
+    )
+    assert '"center_viewport": center_viewport' in setup
+    finish = _func(source, "_finish_target_capture(", "_execute_editor_script")
+    assert '"center_viewport": _pending_target_capture.get("center_viewport", [])' in finish
+    # The captured frame size lets the smoke test branch its pixel assertion on
+    # whether this host actually renders a scene viewport image.
+    assert '"capture": {' in finish
+    helper = _func(source, "_canvas_transform_array(", "_target_reframe_transform")
+    assert "return [x.x, x.y, y.x, y.y, origin.x, origin.y]" in helper
+
+
 def test_target_capture_rejects_non_2d_mode_and_keeps_path_confinement() -> None:
     setup = _func(_capabilities(), "_capture_target_screenshot(", "_target_bounds")
     assert 'mode != "2d"' in setup
@@ -226,3 +261,53 @@ def test_generator_emits_the_target_capture_tool() -> None:
     generated = module._tool_yaml("editor", "capture_target_screenshot", "Capture one 2D target.")
     assert '"required":["node_path"]' in generated
     assert "\n    affinity: main\n" in generated
+
+
+# --------------------------------------------------------------------------
+# Live smoke structural guards: the target fixture is isolated from the shared
+# scene, and windowed CI verifies real pixels and canvas restoration.
+# --------------------------------------------------------------------------
+def test_smoke_isolates_target_scene_and_restores_shared_scene() -> None:
+    smoke = (ROOT / "tests/live_godot_smoke.py").read_text(encoding="utf-8")
+    block = smoke.split("# Targeted 2D capture:", 1)[1].split("deadline = time.monotonic()", 1)[0]
+
+    # The offscreen target lives in its own scene, never in capability_smoke.
+    assert '"path": "res://target_capture_smoke.tscn"' in block
+    assert "create_scene_tool" in block
+    assert block.index("target_capture_smoke.tscn") < block.index('"OffscreenHUD"')
+    # The shared smoke scene is reopened before the exact runtime-tree checks.
+    assert 'open_scene_tool, {"path": "res://capability_smoke.tscn"}' in block
+    assert block.index("open_scene_tool") > block.index("MissingTarget")
+
+
+def test_smoke_checks_target_pixels_in_windowed_mode() -> None:
+    smoke = (ROOT / "tests/live_godot_smoke.py").read_text(encoding="utf-8")
+    block = smoke.split("# Targeted 2D capture:", 1)[1].split("deadline = time.monotonic()", 1)[0]
+    assert "if windowed:" in block
+    # Geometry proof always runs: the target starts offscreen and its reframed
+    # bounds must project inside the captured frame.
+    assert "abs(reported_center[0]) < image_width" in block
+    assert "origin = (" in block
+    assert "projected_center[0] - half_w" in block
+    assert 'target_capture.get("capture")' in block
+    # Pixel proof runs when the host renders a real (>32px) viewport image.
+    assert "from PIL import Image" in block
+    assert "Image.open(target_capture_path)" in block
+    assert "rgb.getpixel((rgb.width // 2, rgb.height // 2))" in block
+    assert "center[0] < 200" in block
+    assert "image_width >= 32 and image_height >= 32" in block
+
+
+def test_smoke_compares_canvas_transform_on_success_and_failure() -> None:
+    smoke = (ROOT / "tests/live_godot_smoke.py").read_text(encoding="utf-8")
+    block = smoke.split("# Targeted 2D capture:", 1)[1].split("deadline = time.monotonic()", 1)[0]
+    # One live read before and after each path, asserted equal.
+    assert "canvas_before = _live_canvas_transform()" in block
+    assert "canvas_after_success = _live_canvas_transform()" in block
+    assert "canvas_after_success != canvas_before" in block
+    assert "canvas_before_failure = _live_canvas_transform()" in block
+    assert "canvas_after_failure = _live_canvas_transform()" in block
+    assert "canvas_after_failure != canvas_before_failure" in block
+    # The reported matrix is cross-checked against the live pre-call value.
+    assert 'reported = target_capture.get("center_viewport")' in block
+    assert "canvas_before" in block and "reported" in block
