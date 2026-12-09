@@ -92,7 +92,15 @@ def test_generator_catalog_publishes_every_new_tool() -> None:
         assert set(catalog) == set(actions), f"generator catalog drift in {category}"
 
 
-def test_generated_skills_match_the_catalog() -> None:
+def _assert_generated_skills_match(checkout_root: Path) -> None:
+    """Compare generated artifacts against a checkout root as text.
+
+    The generator writes LF bytes on every platform. On Windows a plain
+    ``actions/checkout`` expands those LF blobs to CRLF in the working tree, so
+    a raw ``read_bytes`` comparison fails there even though the artifacts are
+    current. ``read_text`` uses universal-newline translation and compares the
+    content the generator actually owns, independent of checkout EOL policy.
+    """
     import tempfile
     from unittest.mock import patch
 
@@ -103,9 +111,29 @@ def test_generated_skills_match_the_catalog() -> None:
         for category in NEW_TOOLS:
             for name in ("SKILL.md", "tools.yaml", "scripts/dispatch.py"):
                 relative = Path(f"godot-{category}") / name
-                assert (generated / relative).read_bytes() == (
-                    SKILLS_ROOT / relative
-                ).read_bytes(), f"stale generated artifact: {relative}"
+                assert (generated / relative).read_text(encoding="utf-8") == (
+                    checkout_root / relative
+                ).read_text(encoding="utf-8"), f"stale generated artifact: {relative}"
+
+
+def test_generated_skills_match_the_catalog() -> None:
+    _assert_generated_skills_match(SKILLS_ROOT)
+
+
+def test_generated_skills_parity_accepts_windows_checkout_line_endings() -> None:
+    """A CRLF checkout (Windows core.autocrlf) must not break generation parity."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temporary:
+        checkout = Path(temporary)
+        for category in NEW_TOOLS:
+            for name in ("SKILL.md", "tools.yaml", "scripts/dispatch.py"):
+                relative = Path(f"godot-{category}") / name
+                source = (SKILLS_ROOT / relative).read_text(encoding="utf-8")
+                target = checkout / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.replace("\n", "\r\n").encode("utf-8"))
+        _assert_generated_skills_match(checkout)
 
 
 def test_manifests_declare_expected_safety_and_wiring() -> None:
