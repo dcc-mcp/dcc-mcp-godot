@@ -1,7 +1,7 @@
 tools:
   - name: run_test_scenario
     description: "Run a sequence of runtime actions and assertions. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120},"suite":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: false
@@ -13,7 +13,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: assert_node_state
     description: "Assert runtime node existence and properties. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120},"suite":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false
@@ -25,7 +25,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: assert_screen_text
     description: "Assert visible runtime text. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120},"suite":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false
@@ -37,7 +37,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: compare_screenshots
     description: "Compare two PNGs using bounded pixel sampling. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120},"suite":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false
@@ -49,7 +49,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: run_stress_test
     description: "Sample runtime performance for a bounded frame count. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120},"suite":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: false
@@ -61,7 +61,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: get_test_report
     description: "Return the latest runtime test report. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"steps":{"type":"array","items":{"type":"object"},"maxItems":100},"equals":{"type":"object"},"text":{"type":"string","maxLength":500},"first":{"type":"string","pattern":"^res://","maxLength":500},"second":{"type":"string","pattern":"^res://","maxLength":500},"threshold":{"type":"number","minimum":0,"maximum":1},"frames":{"type":"integer","minimum":1,"maximum":120},"suite":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false
@@ -78,6 +78,18 @@ tools:
     read_only: true
     destructive: false
     idempotent: true
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: test_run
+    description: "Discover and run res://tests/test_*.gd GDScript suites in the open editor and return structured per-suite and per-test results. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"suite":{"type":"string","minLength":1,"maxLength":500}},"additionalProperties":false}
+    output_schema: {"type":"object","required":["success","suites_run","passed","failed","load_errors","total_passed","total_failed","suites"],"properties":{"success":{"const":true},"suites_run":{"type":"integer","minimum":0},"passed":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"load_errors":{"type":"integer","minimum":0},"total_passed":{"type":"integer","minimum":0},"total_failed":{"type":"integer","minimum":0},"suites":{"type":"array","items":{"type":"object","required":["path","name","status","passed","failed","tests","failures"],"properties":{"path":{"type":"string"},"name":{"type":"string"},"status":{"type":"string","enum":["passed","failed","load_error"]},"passed":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"duration_ms":{"type":"integer","minimum":0},"tests":{"type":"array","items":{"type":"object"}},"failures":{"type":"array","items":{"type":"object"}},"error":{"type":"string"}},"additionalProperties":true}}},"additionalProperties":true}
+    read_only: false
+    destructive: false
+    idempotent: false
     execution: sync
     affinity: main
     enforce_thread_affinity: true

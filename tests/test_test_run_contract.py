@@ -1,0 +1,214 @@
+"""Contract tests for the in-editor GDScript test-suite API (``test_run``).
+
+These guard the advertised surface: the generator publishes the tool, the Godot
+host discovers ``res://tests/test_*.gd`` suites, runs ``test_*`` methods on a
+``McpTestSuite`` subclass, and reports discovery/load errors separately from
+assertion failures. The adapter dispatch must forward ``suite`` untouched.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+from dcc_mcp_godot import capability_dispatch
+
+ROOT = Path(__file__).parents[1]
+ADDON = ROOT / "src" / "dcc_mcp_godot" / "godot_addon" / "addons" / "dcc_mcp_godot"
+CAPABILITIES = ADDON / "capabilities.gd"
+SUITE_BASE = ADDON / "mcp_test_suite.gd"
+TOOLS_YAML = ROOT / "src" / "dcc_mcp_godot" / "skills" / "godot-testing-qa" / "tools.yaml"
+SKILL_MD = ROOT / "src" / "dcc_mcp_godot" / "skills" / "godot-testing-qa" / "SKILL.md"
+EXAMPLE = ROOT / "tests" / "godot_project" / "tests" / "test_example_suite.gd"
+
+
+def _body(name: str, following: str, source: str | None = None) -> str:
+    text = source if source is not None else CAPABILITIES.read_text(encoding="utf-8")
+    start = text.index(f"func {name}")
+    end = text.index(f"func {following}", start)
+    assert start < end, f"{following} does not follow {name}"
+    return text[start:end]
+
+
+def _tool(name: str) -> dict:
+    manifest = yaml.safe_load(TOOLS_YAML.read_text(encoding="utf-8"))
+    return next(t for t in manifest["tools"] if t["name"] == name)
+
+
+# --- Tool contract ---------------------------------------------------------
+
+
+def test_test_run_tool_is_published() -> None:
+    tool = _tool("test_run")
+    assert tool["input_schema"]["properties"] == {
+        "suite": {"type": "string", "minLength": 1, "maxLength": 500}
+    }
+    assert tool["input_schema"]["additionalProperties"] is False
+    assert tool["output_schema"]["required"] == [
+        "success",
+        "suites_run",
+        "passed",
+        "failed",
+        "load_errors",
+        "total_passed",
+        "total_failed",
+        "suites",
+    ]
+    suite_schema = tool["output_schema"]["properties"]["suites"]["items"]
+    assert set(suite_schema["required"]) >= {
+        "path",
+        "name",
+        "status",
+        "passed",
+        "failed",
+        "tests",
+        "failures",
+    }
+    assert set(suite_schema["properties"]["status"]["enum"]) == {
+        "passed",
+        "failed",
+        "load_error",
+    }
+
+
+def test_skill_documents_the_test_suite_api() -> None:
+    skill = SKILL_MD.read_text(encoding="utf-8")
+    for term in ("test_run", "McpTestSuite", "test_*.gd", "load_error", "before_each"):
+        assert term in skill
+
+
+# --- Host contract ---------------------------------------------------------
+
+
+def test_capabilities_dispatches_test_run_with_params() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    assert '"test_run": return _test_run(params)' in source
+    assert "func _test_run(params: Dictionary) -> Dictionary:" in source
+    assert "func _discover_test_suites()" in source
+    assert "func _run_test_suite(path: String)" in source
+
+
+def test_test_run_rejects_unsupported_params() -> None:
+    body = _body("_test_run(", "_discover_test_suites(")
+    assert '_unsupported_params(params, ["suite"])' in body
+    assert "only accepts suite" in body
+
+
+def test_discovery_uses_the_documented_convention() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    assert 'const TEST_ROOT := "res://tests"' in source
+    assert 'const TEST_FILE_PREFIX := "test_"' in source
+    discover = _body("_discover_test_suites(", "_filter_test_suites(")
+    assert '_collect_files(TEST_ROOT, ["gd"])' in discover
+    assert "file_name.begins_with(TEST_FILE_PREFIX)" in discover
+    assert "suites.sort()" in discover
+
+
+def test_suite_filter_matches_file_name_or_res_path() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    assert "const TEST_SUITES_MAX := 200" in source
+    assert "const TESTS_PER_SUITE_MAX := 200" in source
+    filter_body = _body("_filter_test_suites(", "_run_test_suite(")
+    assert 'needle := requested.replace("\\\\", "/")' in filter_body
+    assert 'needle.begins_with("res://")' in filter_body
+    assert 'needle.ends_with(".gd")' in filter_body
+    assert "needle.begins_with(TEST_FILE_PREFIX)" in filter_body
+
+
+def test_unknown_suite_is_reported_not_silently_skipped() -> None:
+    body = _body("_test_run(", "_discover_test_suites(")
+    assert "if candidates.is_empty():" in body
+    assert '"unknown_suite": requested' in body
+    assert '"suites": []' in body
+    assert "No test suite matched" in body
+
+
+def test_load_errors_are_separate_from_assertion_failures() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    assert "const TEST_MAX_FAILURES := 1000" in source
+    run = _body("_run_test_suite(", "_script_extends_test_suite(")
+    assert 'report.status = "load_error"' in run
+    assert "Script could not be loaded or instantiated" in run
+    assert "Suite does not extend McpTestSuite" in run
+    assert 'if report.failed > 0: report.status = "failed"' in run
+    assert "if not script is Script or not script.can_instantiate()" in run
+    assert "_script_extends_test_suite(script)" in run
+
+
+def test_suite_hooks_and_assertion_failures_are_recorded() -> None:
+    run = _body("_run_test_suite(", "_script_extends_test_suite(")
+    for hook in ("before_all", "before_each", "after_each", "after_all"):
+        assert f'"{hook}"' in run
+    assert 'instance.call("_set_current_test", test_name)' in run
+    assert 'instance.call("get_failures")' in run
+    assert 'instance.call("clear_failures")' in run
+    assert '"status": "passed" if usable_failures.is_empty() else "failed"' in run
+
+
+def test_counts_cover_suites_and_individual_tests() -> None:
+    body = _body("_test_run(", "_discover_test_suites(")
+    for key in (
+        '"suites_run": suites.size()',
+        '"passed": passed_suites',
+        '"failed": failed_suites',
+        '"load_errors": load_errors',
+        '"total_passed": total_passed',
+        '"total_failed": total_failed',
+    ):
+        assert key in body
+    assert 'str(report.status) == "load_error"' in body
+    assert "total_passed += int(report.passed)" in body
+    assert "total_failed += int(report.failed)" in body
+
+
+# --- Base class contract ---------------------------------------------------
+
+
+def test_base_class_provides_assertions_and_lifecycle_hooks() -> None:
+    source = SUITE_BASE.read_text(encoding="utf-8")
+    assert "class_name McpTestSuite" in source
+    assert "extends RefCounted" in source
+    for name in (
+        "before_all",
+        "before_each",
+        "after_each",
+        "after_all",
+        "assert_true",
+        "assert_false",
+        "assert_equal",
+        "assert_not_equal",
+        "assert_null",
+        "assert_not_null",
+        "assert_between",
+        "get_failures",
+        "clear_failures",
+        "_set_current_test",
+    ):
+        assert f"func {name}(" in source
+    # Assertions record failures instead of aborting the run.
+    assert "_failures.append" in source
+    assert "MAX_FAILURES" in source
+
+
+def test_example_suite_extends_the_base_class() -> None:
+    source = EXAMPLE.read_text(encoding="utf-8")
+    assert 'extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"' in source
+    assert "func test_arithmetic()" in source
+    assert "func test_intentional_failure()" in source
+    assert "assert_equal(1, 2" in source
+
+
+# --- Adapter dispatch ------------------------------------------------------
+
+
+def test_dispatch_forwards_suite_filter_untouched(monkeypatch) -> None:
+    calls: list[tuple[str, dict]] = []
+
+    def call_host(method: str, params: dict, **_: object) -> dict:
+        calls.append((method, params))
+        return {"suites_run": 0}
+
+    monkeypatch.setattr(capability_dispatch, "call_host", call_host)
+    capability_dispatch.dispatch("test_run", {"suite": "test_player"})
+    assert calls == [("capability.test_run", {"suite": "test_player"})]

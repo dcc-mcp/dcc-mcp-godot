@@ -1,7 +1,7 @@
 ---
 name: godot-testing-qa
 description: >-
-  Domain skill — Run a sequence of runtime actions and assertions. Assert runtime node existence and properties. Assert visible runtime text. Compare two PNGs using bounded pixel sampling. Sample runtime performance for a bounded frame count. Return the latest runtime test report. Headlessly run a project's installed GUT or gdUnit4 unit-test suite and return bounded structured results with failed assertions. Gate collision acceptance on saved-scene physics and exploratory playtests.
+  Domain skill — Run a sequence of runtime actions and assertions. Assert runtime node existence and properties. Assert visible runtime text. Compare two PNGs using bounded pixel sampling. Sample runtime performance for a bounded frame count. Return the latest runtime test report. Headlessly run a project's installed GUT or gdUnit4 unit-test suite and return bounded structured results with failed assertions. Discover and run res://tests/test_*.gd GDScript suites in the open editor and return structured per-suite and per-test results. Gate collision acceptance on saved-scene physics and exploratory playtests.
 license: MIT
 compatibility: "Godot 4.4+; dcc-mcp-core 0.19+"
 allowed-tools: "python"
@@ -10,7 +10,7 @@ metadata:
     dcc: godot
     layer: domain
     version: "0.2.0"
-    search-hint: "Godot testing-qa run_test_scenario assert_node_state assert_screen_text compare_screenshots run_stress_test get_test_report run_project_tests collision intent solid trigger query-only none reachability regression gut gdunit4 headless unit test suite junit failure assertion"
+    search-hint: "Godot testing-qa run_test_scenario assert_node_state assert_screen_text compare_screenshots run_stress_test get_test_report run_project_tests test_run collision intent solid trigger query-only none reachability regression gut gdunit4 headless unit test suite junit failure assertion"
     tags: "godot,testing-qa,game-development"
     tools: tools.yaml
 ---
@@ -18,6 +18,10 @@ metadata:
 # Godot Testing Qa
 
 Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+
+## GDScript test-suite API
+
+`test_run` discovers `res://tests/test_*.gd` files, instantiates each suite whose script extends `McpTestSuite`, and runs its public `test_*` methods in the open editor. The base class ships at `res://addons/dcc_mcp_godot/mcp_test_suite.gd` with `class_name McpTestSuite`; extend it by name, or with `extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"`. Suites can override `before_all()`, `before_each()`, `after_each()` and `after_all()` for lifecycle hooks, and call `assert_true`, `assert_false`, `assert_equal`, `assert_not_equal`, `assert_null`, `assert_not_null` and `assert_between` inside tests. Each assertion records a structured failure instead of aborting the run. Pass `suite` to run one suite by its file name or `res://tests/...` path; an unknown name is reported, not silently skipped. Results report `passed`/`failed` suite counts, per-test details, and a separate `load_errors` count: a suite that fails to parse or instantiate is reported as `status: load_error` and never counted as a passing test. Create one suite per file; do not rely on test execution order.
 
 ## Headless unit-test suites
 

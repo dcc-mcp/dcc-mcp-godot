@@ -174,6 +174,11 @@ matrix, see [Scene previews](docs/scene-preview.md).
 4. Load `godot-runtime`, `godot-input`, or `godot-testing-qa` after starting the game when
    live inspection, input simulation, or QA assertions are required.
 
+Load `godot-testing-qa` and call `test_run` to discover and run your project's own
+`res://tests/test_*.gd` GDScript suites in the editor and receive structured pass/fail
+results. See the [GDScript test-suite API](docs/test-suite-api.md) for the base class,
+assertions, lifecycle hooks, result shape, and a worked example.
+
 The original `godot-project`, `godot-scene`, and `godot-roguelike` skills remain available.
 
 ## Capability skills
