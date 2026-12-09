@@ -19,6 +19,14 @@ const PREVIEW_MAX_DIMENSION := 4096
 const PREVIEW_DEFAULT_FRAMES := 3
 const PREVIEW_MAX_FRAMES := 8
 const PREVIEW_BOUNDS_MAX_NODES := 2000
+# Commands that commit exactly one editor UndoRedo action on success. Only these
+# are safe to compose into a rollback transaction: a step that does not commit
+# cannot be undone, and a step that commits more than one would break the
+# one-undo-per-step accounting used by _batch_execute.
+const BATCH_COMMANDS := [
+	"add_node", "delete_node", "duplicate_node", "move_node", "update_property", "rename_node",
+]
+const MAX_BATCH_COMMANDS := 100
 const RUNTIME_ACTIONS := [
 	"get_game_screenshot", "simulate_key", "simulate_mouse_click", "simulate_mouse_move",
 	"simulate_action", "simulate_sequence", "get_runtime_status", "get_game_scene_tree",
@@ -106,6 +114,7 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"find_nodes_by_type": return _find_nodes_by_type(params)
 		"find_signal_connections": return _find_signal_connections()
 		"batch_set_property": return _batch_set_property(params)
+		"batch_execute": return _batch_execute(params)
 		"find_node_references", "find_script_references": return _search_in_files(params)
 		"get_scene_dependencies": return _get_scene_dependencies(params)
 		"cross_scene_set_property": return _cross_scene_set_property(params)
@@ -1496,6 +1505,116 @@ func _batch_set_property(params: Dictionary) -> Dictionary:
 		var result := _update_property({"node_path": path, "property": params.get("property", ""), "value": params.get("value")})
 		if not result.has("__error__"): updated.append(path)
 	return {"updated": updated, "count": updated.size()}
+
+
+# Execute an ordered list of editor commands as one logical transaction.
+# Godot's UndoRedo applies do-operations at commit_action, not at registration,
+# so later steps (for example set_property on a node just added) need earlier
+# steps to be committed before they can resolve their targets. Each command
+# therefore reuses the normal single-action handler, and rollback undoes every
+# committed step. BATCH_COMMANDS is restricted to handlers that commit exactly
+# one undo action on success, so undo count equals the number of applied steps.
+func _batch_execute(params: Dictionary) -> Dictionary:
+	var commands = params.get("commands", [])
+	if not commands is Array or commands.is_empty():
+		return _error("batch_execute requires a non-empty commands array")
+	if commands.size() > MAX_BATCH_COMMANDS:
+		return _error("batch_execute accepts at most %d commands" % MAX_BATCH_COMMANDS)
+	var manager = _plugin.get_undo_redo()
+	var root := EditorInterface.get_edited_scene_root()
+	var history_id: int = manager.get_object_history_id(root) if root != null else manager.GLOBAL_HISTORY
+	var undo: UndoRedo = manager.get_history_undo_redo(history_id)
+	var marker: int = undo.get_version()
+	# Validate every entry before mutating: a malformed command in the list must
+	# reject the whole batch before anything touches the scene.
+	var prepared: Array[Dictionary] = []
+	for index in range(commands.size()):
+		var entry = commands[index]
+		if not entry is Dictionary:
+			return _batch_failure(index, "Command must be an object", [], 0, true, undo, marker)
+		var command := str((entry as Dictionary).get("command", ""))
+		if not command in BATCH_COMMANDS:
+			var reason := "Unknown batch command: %s" % command
+			var suggestions := _batch_suggestions(command)
+			if not suggestions.is_empty():
+				reason += "; did you mean %s?" % ", ".join(suggestions)
+			return _batch_failure(index, reason, [], 0, true, undo, marker)
+		if not (entry as Dictionary).has("params") or not (entry as Dictionary).params is Dictionary:
+			return _batch_failure(index, "Command params must be an object", [], 0, true, undo, marker)
+		prepared.append({"command": command, "params": (entry as Dictionary).params})
+	var results: Array[Dictionary] = []
+	var applied := 0
+	for index in range(prepared.size()):
+		var item := prepared[index]
+		var result := execute(item.command, item.params)
+		if result.has("__error__"):
+			var reason := str(result["__error__"])
+			var rolled_back := _undo_to_marker(undo, marker)
+			return _batch_failure(index, reason, results, applied, rolled_back, undo, marker)
+		applied += 1
+		results.append({
+			"command": item.command,
+			"index": index,
+			"result": result,
+		})
+	return {
+		"applied": true,
+		"rolled_back": false,
+		"executed": results.size(),
+		"results": results,
+		"failed_step": -1,
+		"failure_reason": "",
+		"undone_steps": 0,
+		"undo_version_at_start": marker,
+		"undo_version_at_failure": undo.get_version(),
+	}
+
+
+func _batch_failure(index: int, reason: String, results: Array[Dictionary], applied: int, rolled_back: bool, undo: UndoRedo, marker: int) -> Dictionary:
+	return {
+		"applied": false,
+		"rolled_back": rolled_back,
+		"executed": results.size(),
+		"results": results,
+		"failed_step": index,
+		"failure_reason": reason,
+		"undone_steps": applied,
+		"undo_version_at_start": marker,
+		"undo_version_at_failure": undo.get_version(),
+	}
+
+
+func _undo_to_marker(undo: UndoRedo, marker: int) -> bool:
+	# UndoRedo.undo() is fail-closed while an action is open; stop if the editor
+	# refuses, so a partial rollback is reported instead of claimed as clean.
+	var guard: int = undo.get_version() - marker
+	for _step in range(guard):
+		if not undo.undo():
+			return false
+	return undo.get_version() == marker
+
+
+func _batch_suggestions(command: String) -> Array[String]:
+	var suggestions: Array[String] = []
+	for candidate in BATCH_COMMANDS:
+		if _edit_distance(command, candidate) <= 2:
+			suggestions.append(candidate)
+	return suggestions
+
+
+func _edit_distance(left: String, right: String) -> int:
+	var previous: Array[int] = []
+	var current: Array[int] = []
+	for index in range(right.length() + 1):
+		previous.append(index)
+	for left_index in range(1, left.length() + 1):
+		current.clear()
+		current.append(left_index)
+		for right_index in range(1, right.length() + 1):
+			var substitution := previous[right_index - 1] + (0 if left[left_index - 1] == right[right_index - 1] else 1)
+			current.append(min(current[right_index - 1] + 1, min(previous[right_index] + 1, substitution)))
+		previous = current.duplicate()
+	return previous[right.length()]
 
 
 func _get_scene_dependencies(params: Dictionary) -> Dictionary:

@@ -328,6 +328,15 @@ CATEGORIES = {
         ("find_nodes_by_type", "Find edited-scene nodes by class."),
         ("find_signal_connections", "Return scene signal connections."),
         ("batch_set_property", "Set a property on matching edited-scene nodes."),
+        (
+            "batch_execute",
+            "Run an ordered list of scene commands atomically and roll back every "
+            "applied step when one fails. Supported commands are add_node, "
+            "delete_node, duplicate_node, move_node, update_property and rename_node. "
+            "Returns per-step results and the index and reason of the first failure. "
+            "Only undo-backed editor commands are allowed; script, asset, project and "
+            "runtime commands are not part of a batch.",
+        ),
         ("find_node_references", "Search project text for a node path or name."),
         ("get_scene_dependencies", "Return dependencies for a scene resource."),
         ("cross_scene_set_property", "Update matching nodes across project scenes."),
@@ -557,6 +566,26 @@ TYPED_ACTION_INPUT_SCHEMA = {
         "action": {"oneOf": [INPUT_ACTION_REQUEST, PROPERTY_REQUEST]},
     },
 }
+BATCH_COMMAND_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["command", "params"],
+    "properties": {
+        "command": {
+            "type": "string",
+            "enum": [
+                "add_node",
+                "delete_node",
+                "duplicate_node",
+                "move_node",
+                "update_property",
+                "rename_node",
+            ],
+        },
+        "params": {"type": "object"},
+    },
+}
+
 COMPATIBILITY_METHOD_INPUT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -1258,6 +1287,21 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
             "required": ["animation", "track", "value"],
             "properties": properties,
             "additionalProperties": True,
+        }
+        output_schema = "{type: object}"
+    elif name == "batch_execute":
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["commands"],
+            "properties": {
+                "commands": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": BATCH_COMMAND_SCHEMA,
+                }
+            },
         }
         output_schema = "{type: object}"
     elif name == "execute_typed_action":
