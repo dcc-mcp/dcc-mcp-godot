@@ -188,6 +188,19 @@ def test_editor_panel_rejects_non_loopback_endpoints():
     assert 'host.begins_with("127.")' not in source
 
 
+def test_editor_panel_invalidates_stale_snippet_on_input_change():
+    source = PANEL_PATH.read_text(encoding="utf-8")
+    assert "_on_client_selected" in source
+    assert "item_selected.connect(_on_client_selected)" in source
+    assert "text_changed.connect(_on_endpoint_changed)" in source
+    # Both callbacks must clear the output so the copy button cannot copy a
+    # snippet generated for a different client or endpoint.
+    selected = re.search(r"func _on_client_selected\(.*?\n(.*?)\nfunc ", source, re.S)
+    assert selected and "_invalidate_output()" in selected.group(1)
+    assert "func _invalidate_output()" in source
+    assert '_output.text = ""' in source
+
+
 # Endpoints the panel must accept (the two entries the reviewer flagged are the
 # host:port localhost and the IPv6 loopback address) and reject (the 127. prefix
 # must not accept non-loopback lookalikes).
@@ -251,14 +264,26 @@ def test_editor_panel_loopback_behaviour_on_real_godot():
     outcomes: dict[str, bool] = {}
     for line in completed.stdout.splitlines():
         if line.startswith("CASE "):
-            _, value, endpoint = line.split(" ", 2)
-            outcomes[endpoint] = value == "true"
+            _, name, value = line.split(" ", 2)
+            outcomes[name] = value == "true"
     for endpoint, expected in PANEL_LOOPBACK_CASES.items():
-        assert endpoint in outcomes, (
+        case = f"loopback:{endpoint}"
+        assert case in outcomes, (
             f"GDScript probe produced no result for {endpoint!r}; "
             f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
         )
-        assert outcomes[endpoint] is expected, f"wrong loopback decision for {endpoint!r}"
+        assert outcomes[case] is expected, f"wrong loopback decision for {endpoint!r}"
+    # The two stale-interaction cases must pass: switching clients or editing
+    # the endpoint invalidates a previously generated snippet.
+    for case in (
+        "generate_produces_snippet",
+        "client_switch_clears_snippet",
+        "endpoint_edit_clears_snippet",
+    ):
+        assert outcomes.get(case) is True, (
+            f"GDScript probe did not confirm {case}; "
+            f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
+        )
 
 
 def test_preview_fixture_copies_every_preloaded_addon_script():
@@ -345,6 +370,13 @@ def test_documentation_covers_supported_clients_and_loopback_guarantee():
     assert "Configure MCP client" in docs
     assert "loopback" in docs.lower()
     assert "Manual equivalent" in docs
+    # Every documented call example must scope the tool to the Godot host;
+    # an unscoped call can route to another online host and fail with
+    # ACTION_NOT_FOUND in a multi-host environment.
+    call_lines = [line for line in docs.splitlines() if "dccmcp call client_config" in line]
+    assert call_lines, "docs must include client_config call examples"
+    for line in call_lines:
+        assert "--dcc-type godot" in line, f"call example not scoped to Godot: {line}"
 
 
 def test_editor_panel_script_is_shipped_in_the_addon():

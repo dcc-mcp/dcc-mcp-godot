@@ -12,10 +12,16 @@ the endpoint. There are two equivalent ways to get a ready-to-copy config:
   plus the conventional `target` file.
 
 ```bash
-dccmcp call client_config --json '{"client":"claude-code"}'
-dccmcp call client_config --json '{"client":"codex"}'
-dccmcp call client_config --json '{"client":"cursor"}'
+dccmcp call client_config --dcc-type godot --json '{"client":"claude-code"}'
+dccmcp call client_config --dcc-type godot --json '{"client":"codex"}'
+dccmcp call client_config --dcc-type godot --json '{"client":"cursor"}'
 ```
+
+Always pass `--dcc-type godot`. The `client_config` tool is provided by the Godot
+host; when several hosts are online, a bare tool name can be routed to another
+host and return `ACTION_NOT_FOUND`. Scoping the call to `godot` selects a live
+Godot instance. Where the CLI requires an explicit instance, add
+`--instance-id <id>` from `dccmcp list` (or use the gateway's dotted slug form).
 
 ## Supported clients
 

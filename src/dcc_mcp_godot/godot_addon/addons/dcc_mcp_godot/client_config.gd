@@ -71,6 +71,10 @@ func _ready() -> void:
 	_endpoint_input.custom_minimum_size = Vector2(220, 0)
 	_endpoint_input.placeholder_text = _default_endpoint()
 	_endpoint_input.tooltip_text = "Loopback only (http://127.0.0.1 or localhost). Leave blank for the gateway."
+	# A previously generated snippet is only valid for the exact client and
+	# endpoint it was rendered from. Any input change must invalidate it so the
+	# copy button can never copy another client's config.
+	_endpoint_input.text_changed.connect(_on_endpoint_changed)
 	form.add_child(_endpoint_input)
 
 	var generate_button := Button.new()
@@ -101,7 +105,21 @@ func _ready() -> void:
 
 func _on_client_selected(index: int) -> void:
 	_selected_index = index
+	_invalidate_output()
 	_refresh_placeholder()
+
+
+func _on_endpoint_changed(_text: String) -> void:
+	_invalidate_output()
+
+
+func _invalidate_output() -> void:
+	# The copy button reads _output.text, so clearing it keeps a snippet from a
+	# previous client or endpoint from being copied after the inputs change.
+	if _output == null or _output.text.is_empty():
+		return
+	_output.text = ""
+	_status.text = "Inputs changed. Press Generate Config again."
 
 
 func _refresh_placeholder() -> void:
