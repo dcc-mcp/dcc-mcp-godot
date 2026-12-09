@@ -155,3 +155,77 @@ def test_invalidate_context_forces_fresh_read_after_disconnect() -> None:
     assert result["source"] == "live-read"
     assert result["display_name"] == "Live"
     assert host.calls == [("context.snapshot", {})]
+
+
+def test_late_snapshot_after_disconnect_does_not_revive_cache() -> None:
+    """A snapshot captured before a disconnect must not be cached afterwards.
+
+    This reproduces the review finding: a slow ``context.snapshot`` read that
+    completes after the disconnect handler cleared the cache would otherwise
+    write the stale scene back, and ``godot://editor/state`` would keep serving
+    it as current.
+    """
+    host = _FakeHost({})
+    connected = {"value": True}
+    provider = GodotResourceProvider(host, is_connected=lambda: connected["value"])
+
+    # A snapshot is in flight; the publisher captured its generation first.
+    generation = provider.connection_generation
+    stale = {
+        "version": "4.7.2",
+        "display_name": "Stale",
+        "scene": "res://old.tscn",
+        "documents": [],
+        "selection": [],
+    }
+
+    # The editor disconnects while the read is in flight.
+    connected["value"] = False
+    provider.invalidate_context()
+    assert provider.connection_generation == generation + 1
+
+    # The late read lands and tries to cache the stale snapshot.
+    provider.update_context(stale, generation=generation)
+    result = _payload(provider(EDITOR_STATE_URI))
+    # Cache stays empty; the read falls back to a live read that fails cleanly
+    # instead of returning the old scene.
+    assert result["error"] == "editor-unavailable"
+    assert result["ok"] is False
+
+
+def test_live_read_spanning_disconnect_does_not_cache_stale_snapshot() -> None:
+    """A resource live read that outlives the connection does not self-cache."""
+    stale = {
+        "version": "4.7.2",
+        "display_name": "Stale",
+        "scene": "res://old.tscn",
+        "documents": [],
+        "selection": [],
+    }
+    connected = {"value": True}
+    provider = GodotResourceProvider(
+        lambda _method, _params: {},
+        is_connected=lambda: connected["value"],
+    )
+
+    class _LateHost:
+        def __call__(self, _method, _params):
+            connected["value"] = False
+            provider.invalidate_context()
+            return stale
+
+    provider._call_host = _LateHost()
+
+    result = _payload(provider(EDITOR_STATE_URI))
+    # The current call still returns what it read, but must not cache it.
+    assert result["display_name"] == "Stale"
+    assert provider.connection_generation == 1
+
+    # Reconnect, then give the host a different value. If the stale snapshot had
+    # been cached, the next read would return "Stale" without calling the host.
+    connected["value"] = True
+    fresh = dict(stale, display_name="Fresh", scene="res://fresh.tscn")
+    provider._call_host = lambda _method, _params: fresh
+    second = _payload(provider(EDITOR_STATE_URI))
+    assert second["source"] == "live-read"
+    assert second["display_name"] == "Fresh"

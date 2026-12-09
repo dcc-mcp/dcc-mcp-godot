@@ -47,10 +47,24 @@ def test_serve_flag_without_value_keeps_env_unchanged(monkeypatch) -> None:
     assert os.environ[ENV_EXCLUDE_DOMAINS] == "audio"
 
 
-def test_show_stubs_flag_disables_env_policy(monkeypatch) -> None:
+def test_hide_stubs_flag_enables_env_policy(monkeypatch) -> None:
     monkeypatch.setattr(cli.server, "main", lambda: None)
-    cli.main(["serve", "--show-stubs"])
-    assert os.environ["DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST"] == "0"
+    cli.main(["serve", "--hide-stubs"])
+    assert os.environ["DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST"] == "1"
+
+
+def test_serve_without_flag_leaves_stub_env_unchanged(monkeypatch) -> None:
+    monkeypatch.setattr(cli.server, "main", lambda: None)
+    monkeypatch.delenv(STUBS_ENV, raising=False)
+    cli.main(["serve"])
+    assert STUBS_ENV not in os.environ
+
+
+def test_hide_stubs_does_not_clobber_explicit_recovery_env(monkeypatch) -> None:
+    monkeypatch.setattr(cli.server, "main", lambda: None)
+    monkeypatch.setenv(STUBS_ENV, "0")
+    cli.main(["serve", "--hide-stubs"])
+    assert os.environ[STUBS_ENV] == "0"
 
 
 def test_serve_rejects_unknown_domain(monkeypatch) -> None:

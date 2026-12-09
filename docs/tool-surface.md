@@ -14,29 +14,32 @@ breach. The measured client budget is higher than the original adapter surface:
 | --- | --- | --- |
 | VS Code agent tools, documented per-request cap | 128 | [VS Code tools documentation](https://code.visualstudio.com/docs/agents/run/tools#_troubleshoot-local-tools) |
 | Adapter always-loaded tools before this change | 78 | `tools/list` with progressive stubs enabled, live MCP enumeration |
-| Adapter always-loaded tools after this change | 40 | `tools/list` with the default stub policy, live MCP enumeration |
+| Adapter tools with stubs hidden (opt-in) | 40 | `tools/list` with `DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST=1` |
 | Godot operations preserved | 190+ | All reachable via `list_skills` / `load_skill` |
 
 VS Code's published cap of 128 is **above** the original 78-tool surface, so
-the reduction is not required to stay under that specific limit. The change is
-justified instead by: (1) headroom for lower-cap clients and future operations,
-(2) smaller tool manifests and lower token cost on every request, and (3) a
-cheaper read-only resource path for frequent state queries. No operation is
-removed by the reduction — only how tools are advertised changes.
+hiding stubs is not required to stay under that specific limit. The adapter
+therefore keeps Core's original default of advertising the full surface; hiding
+stubs is an explicit opt-in for clients with a verified lower tool cap. The
+read-only resource path below still gives all clients a cheap way to query
+frequent state without consuming the tool budget. No operation is removed by
+the optional reduction — only how tools are advertised changes.
 
 ## Always-loaded surface
 
 All Godot operations are still present — nothing is removed. What changes is
-how they are advertised:
+how they are advertised when stub hiding is enabled:
 
-- Progressive `__skill__*` and `__group__*` stubs are hidden from `tools/list`
-  by default. Clients discover domains with `list_skills` / `search_skills`
+- Progressive `__skill__*` and `__group__*` stubs can be hidden from
+  `tools/list`. Clients discover domains with `list_skills` / `search_skills`
   and activate them with `load_skill`, then call the domain's named tools.
 - The core diagnostics, introspection, recipes, job, and skill-management
   tools remain advertised, so discovery and loading always work.
-- To restore the historical verbose surface for debugging, start with
-  `dcc-mcp-godot serve --show-stubs` (or set
-  `DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST=0`).
+- By default the full surface is advertised, matching Core's behavior. To hide
+  stubs for a tool-capped client, start with `dcc-mcp-godot serve --hide-stubs`
+  (or set `DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST=1`). An explicit
+  `DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST=0` is always respected and is
+  never overwritten by the CLI.
 
 ## Domain exclusion
 

@@ -73,24 +73,59 @@ class GodotResourceProvider:
     on a worker thread, and the bridge enforces its own timeouts.
     """
 
-    def __init__(self, call_host: Callable[[str, dict[str, Any] | None], Any]) -> None:
+    def __init__(
+        self,
+        call_host: Callable[[str, dict[str, Any] | None], Any],
+        *,
+        is_connected: Callable[[], bool] | None = None,
+    ) -> None:
         self._call_host = call_host
+        self._is_connected = is_connected
         self._last_context: dict[str, Any] = {}
+        self._generation = 0
 
-    def update_context(self, snapshot: Mapping[str, Any]) -> None:
-        """Cache the latest editor context snapshot for ``godot://editor/state``."""
-        if isinstance(snapshot, Mapping):
-            self._last_context = dict(snapshot)
+    @property
+    def connection_generation(self) -> int:
+        """Monotonic epoch, advanced on every disconnect.
+
+        A snapshot captured before an advance must never revive the cache
+        afterwards, even if its host read completes late.
+        """
+        return self._generation
+
+    def update_context(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        generation: int | None = None,
+    ) -> None:
+        """Cache a snapshot for ``godot://editor/state`` when it is still current.
+
+        ``generation`` is the epoch observed *before* the host read began. If a
+        disconnect invalidated the connection in the meantime, the late snapshot
+        is discarded instead of overwriting the cleared cache. The connection
+        probe is a second guard at this single write point.
+        """
+        if not isinstance(snapshot, Mapping):
+            return
+        if generation is not None and generation != self._generation:
+            return
+        if self._is_connected is not None and not self._is_connected():
+            return
+        self._last_context = dict(snapshot)
 
     def invalidate_context(self) -> None:
         """Drop the cached snapshot when the editor bridge disconnects.
 
         A cached snapshot is only valid while the editor that produced it is
         live; serving it after a disconnect would report stale state as current.
-        The next read falls back to a bounded live read, which fails explicitly
-        with ``editor-unavailable`` while the editor is gone.
+        Advancing the generation also rejects any in-flight snapshot captured
+        before this point. The next read falls back to a bounded live read,
+        which fails explicitly with ``editor-unavailable`` while the editor is
+        gone.
         """
         self._last_context = {}
+        self._generation += 1
 
     def list_resources(self) -> list[dict[str, str]]:
         """Return stable ``resources/list`` metadata for the Godot resources."""
@@ -110,6 +145,7 @@ class GodotResourceProvider:
             state = _state_from_snapshot(snapshot)
             state["source"] = "context-snapshot"
             return _json_text(state)
+        generation = self._generation
         try:
             snapshot = self._call_host("context.snapshot", {}) or {}
         except Exception as exc:
@@ -119,7 +155,7 @@ class GodotResourceProvider:
             return _error_text(uri, "no-editor-context")
         state = _state_from_snapshot(snapshot)
         state["source"] = "live-read"
-        self.update_context(snapshot)
+        self.update_context(snapshot, generation=generation)
         return _json_text(state)
 
     def _selection(self, uri: str) -> dict[str, str]:
@@ -184,9 +220,10 @@ def register_godot_resources(
     server: Any,
     *,
     call_host: Callable[[str, dict[str, Any] | None], Any],
+    is_connected: Callable[[], bool] | None = None,
 ) -> GodotResourceProvider:
     """Register the read-only Godot resources on *server*."""
-    provider = GodotResourceProvider(call_host)
+    provider = GodotResourceProvider(call_host, is_connected=is_connected)
     server.resources().register_producer(GODOT_RESOURCE_PREFIX, provider)
     return provider
 

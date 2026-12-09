@@ -15,9 +15,8 @@ def _name(item):
     return item["name"] if isinstance(item, dict) else getattr(item, "name", "")
 
 
-def test_server_hides_progressive_stubs_by_default(monkeypatch) -> None:
-    monkeypatch.delenv(STUB_ENV, raising=False)
-    server = server_module.GodotMcpServer(
+def _build_server():
+    return server_module.GodotMcpServer(
         port=0,
         gateway_port=0,
         enable_gateway_failover=False,
@@ -27,27 +26,36 @@ def test_server_hides_progressive_stubs_by_default(monkeypatch) -> None:
         enable_checkpoint_persistence=False,
         enable_checkpoint_tools=False,
     )
+
+
+def test_server_advertises_full_surface_by_default(monkeypatch) -> None:
+    monkeypatch.delenv(STUB_ENV, raising=False)
+    server = _build_server()
     try:
-        assert server._config.exclude_skill_stubs_from_tools_list is True
-        # Environment is restored after construction.
+        # Core's original default is preserved: no verified client cap requires
+        # hiding the progressive stubs (VS Code's cap is 128 > 78 tools).
+        assert server._config.exclude_skill_stubs_from_tools_list is False
         assert STUB_ENV not in os.environ
     finally:
         server.stop()
 
 
 def test_explicit_stub_env_is_respected(monkeypatch) -> None:
-    monkeypatch.setenv(STUB_ENV, "0")
-    server = server_module.GodotMcpServer(
-        port=0,
-        gateway_port=0,
-        enable_gateway_failover=False,
-        enable_file_logging=False,
-        enable_job_persistence=False,
-        enable_telemetry=False,
-        enable_checkpoint_persistence=False,
-        enable_checkpoint_tools=False,
-    )
+    monkeypatch.setenv(STUB_ENV, "1")
+    server = _build_server()
     try:
+        # Explicit opt-in hides stubs; the adapter must not overwrite it.
+        assert server._config.exclude_skill_stubs_from_tools_list is True
+        assert os.environ[STUB_ENV] == "1"
+    finally:
+        server.stop()
+
+
+def test_explicit_recovery_env_is_respected(monkeypatch) -> None:
+    monkeypatch.setenv(STUB_ENV, "0")
+    server = _build_server()
+    try:
+        # The documented recovery setting keeps the full surface visible.
         assert server._config.exclude_skill_stubs_from_tools_list is False
         assert os.environ[STUB_ENV] == "0"
     finally:

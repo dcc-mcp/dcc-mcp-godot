@@ -18,17 +18,26 @@ class GodotContextPublisher:
         *,
         call_host: Callable[[str], Mapping[str, Any]],
         publish: Callable[..., bool],
-        on_snapshot: Callable[[Mapping[str, Any]], None] | None = None,
+        on_snapshot: Callable[..., None] | None = None,
+        generation_provider: Callable[[], int] | None = None,
     ) -> None:
         self._call_host = call_host
         self._publish = publish
         self._on_snapshot = on_snapshot
+        self._generation_provider = generation_provider
 
     def refresh(self) -> bool:
         """Publish the latest Godot project and edited-scene context."""
+        # Capture the connection epoch before the host read: if the editor
+        # disconnects mid-read, the disconnect handler clears and advances the
+        # cache, and the late snapshot must not repopulate it as current state.
+        generation = self._generation_provider() if self._generation_provider else None
         snapshot = self._call_host("context.snapshot")
         if self._on_snapshot is not None:
-            self._on_snapshot(snapshot)
+            if generation is None:
+                self._on_snapshot(snapshot)
+            else:
+                self._on_snapshot(snapshot, generation=generation)
         version = snapshot.get("version")
         display_name = snapshot.get("display_name")
         scene = snapshot.get("scene")

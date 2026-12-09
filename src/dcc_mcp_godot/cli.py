@@ -30,9 +30,13 @@ def _serve_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--show-stubs",
+        "--hide-stubs",
         action="store_true",
-        help="Keep progressive __skill__/* stubs in tools/list (debug only).",
+        help=(
+            "Hide progressive __skill__/* and __group__* stubs from tools/list "
+            "for tool-capped clients. Off by default, matching Core's advertised "
+            "surface; all operations stay reachable through skill loading."
+        ),
     )
     return parser
 
@@ -44,7 +48,11 @@ def _run_serve(arguments: Sequence[str]) -> int:
     # programmatic controllers can keep their own environment untouched.
     if options.exclude_domains:
         os.environ[ENV_EXCLUDE_DOMAINS] = ",".join(parse_domains(options.exclude_domains))
-    os.environ[_STUB_POLICY_ENV] = "0" if options.show_stubs else "1"
+    # Never overwrite an explicit controller value. Documented recovery
+    # settings such as DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST=0 must stay
+    # in force; hiding stubs is an explicit opt-in, not the default.
+    if options.hide_stubs and _STUB_POLICY_ENV not in os.environ:
+        os.environ[_STUB_POLICY_ENV] = "1"
     server.main()
     return 0
 

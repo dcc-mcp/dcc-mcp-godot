@@ -28,9 +28,6 @@ from .resources import register_godot_resources
 DEFAULT_PORT = 0
 _server: Optional["GodotMcpServer"] = None
 
-_STUB_POLICY_ENV = "DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST"
-_stub_policy_lock = threading.Lock()
-
 
 class GodotMcpServer(DccServerBase):
     """DCC-MCP server backed by the bundled Godot EditorPlugin."""
@@ -109,36 +106,33 @@ class GodotMcpServer(DccServerBase):
             checkpoint_path=checkpoint_path,
         )
         self._godot_options = options
-        # Reduced tool surface is the default for tool-capped clients. Core
-        # resolves stub visibility from a per-DCC env var while building its
-        # config in DccServerBase.__init__, so set a default for that window
-        # only when the controller has not chosen a value explicitly, then
-        # restore the caller's environment before returning.
-        with _stub_policy_lock:
-            previous_stub_policy = os.environ.get(_STUB_POLICY_ENV)
-            if previous_stub_policy is None:
-                os.environ[_STUB_POLICY_ENV] = "1"
-            try:
-                super().__init__(options=options)
-            finally:
-                if previous_stub_policy is None:
-                    os.environ.pop(_STUB_POLICY_ENV, None)
-                else:
-                    os.environ[_STUB_POLICY_ENV] = previous_stub_policy
+        # Stub visibility follows Core's documented resolution (global / per-DCC
+        # env, then config). Keep Core's original default of advertising the full
+        # progressive surface: hiding stubs is an explicit opt-in via --hide-stubs
+        # or DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST=1, because no verified
+        # client cap requires the reduced default (VS Code's cap is 128 > 78).
+        super().__init__(options=options)
         self._readiness_binder = AdapterReadinessBinder(
             self,
             dcc_ready_probe=self._bridge_connected,
         )
-        self._godot_resources = register_godot_resources(self, call_host=call_host)
+        self._godot_resources = register_godot_resources(
+            self,
+            call_host=call_host,
+            is_connected=self._bridge_connected,
+        )
         self._readiness_monitor = BridgeReadinessMonitor(
             self._readiness_binder,
             self._bridge_connected,
             on_disconnect=self._godot_resources.invalidate_context,
         )
+        # The snapshot read may span a disconnect. Capture the cache generation
+        # before the read so a late snapshot cannot revive invalidated state.
         self._context_publisher = GodotContextPublisher(
             call_host=call_host,
             publish=self.update_gateway_metadata,
             on_snapshot=self._godot_resources.update_context,
+            generation_provider=lambda: self._godot_resources.connection_generation,
         )
         self._context_monitor = GodotContextMonitor(
             self._context_publisher,
