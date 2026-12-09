@@ -9,9 +9,7 @@ from dcc_mcp_godot import cli
 
 def test_rotate_token_prints_public_safe_status(capsys, monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(cli, "default_token_file", lambda: tmp_path / "token")
-    monkeypatch.setattr(
-        cli.bridge, "rotate_bridge_token", lambda _path=None: "rotated-token-value"
-    )
+    monkeypatch.setattr(cli.bridge, "rotate_bridge_token", lambda _path=None: "rotated-token-value")
     code = cli.main(["rotate-token"])
     output = capsys.readouterr().out
     payload = json.loads(output)

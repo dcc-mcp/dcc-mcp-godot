@@ -42,6 +42,9 @@ godot = "dcc_mcp_godot:GodotMcpServer"
 packages = ["src/dcc_mcp_godot"]
 artifacts = ["src/dcc_mcp_godot/skills/**", "src/dcc_mcp_godot/godot_addon/**"]
 
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]

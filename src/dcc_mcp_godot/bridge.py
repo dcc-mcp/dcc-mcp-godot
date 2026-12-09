@@ -18,10 +18,12 @@ from dcc_mcp_core.bridge import BridgeConnectionError, BridgeRpcError, BridgeTim
 
 from .bridge_auth import (
     TOKEN_ENV,
+    TOKEN_FILE_ENV,
     TOKEN_HELLO_FIELD,
     default_token_file,
     generate_token,
     load_or_create_token,
+    read_token_file,
     revoke_token_file,
     token_matches,
     write_token_file,
@@ -192,25 +194,99 @@ class GodotDccBridge(DccBridge):
         # requires that exact token in the hello message.
         self._auth_token: str | None | object = self._AUTH_DISABLED
         self._authenticated_peers: set[Any] = set()
+        # Set when authentication is backed by a token file, so a rotation or
+        # revocation performed by the CLI in a *different* process can be picked
+        # up and applied to this live bridge.
+        self._token_file: Path | None = None
 
     _AUTH_DISABLED = object()
     _AUTH_REVOKED = object()
 
     def set_auth_token(self, token: str | object | None) -> None:
-        """Install the active token, revoking established sessions.
+        """Install the active token, dropping established sessions.
 
         Rotation replaces the token and drops authenticated peers so an already
-        connected editor must re-authenticate with the new credential. Passing
-        ``None`` revokes authentication entirely: the bridge then refuses every
-        connection until a new token is installed. Passing the internal
-        ``_AUTH_DISABLED`` sentinel disables authentication (operator opt-out).
+        connected editor loses its live session and must re-authenticate with
+        the new credential. Passing ``None`` revokes authentication entirely:
+        the bridge then refuses every connection until a new token is installed.
+        Passing the internal ``_AUTH_DISABLED`` sentinel disables authentication
+        (operator opt-out).
         """
         with self._auth_lock:
             if token is self._AUTH_DISABLED or token is self._AUTH_REVOKED:
                 self._auth_token = token
             else:
                 self._auth_token = token or self._AUTH_REVOKED
-            self._authenticated_peers.clear()
+            stale_peers = self._authenticated_peers
+            self._authenticated_peers = set()
+        # Drop the live sockets too. Cleaning the peer set alone would leave the
+        # editor's WebSocket open and its bridge session connected, so rotation
+        # and revocation would not actually take effect until a reconnect.
+        self._drop_peers(stale_peers)
+
+    def _drop_peers(self, peers: set[Any]) -> None:
+        """Close live sessions belonging to ``peers`` and fail their requests."""
+        if not peers:
+            return
+        with self._sessions_lock:
+            for session in self._sessions.values():
+                if getattr(session, "websocket", None) in peers:
+                    session.connected = False
+                    session.ready = False
+                    session.websocket = None
+        with self._pending_lock:
+            by_ws = getattr(self, "_pending_websockets", None)
+            stale_ids = {
+                request_id
+                for request_id, ws in (by_ws.items() if by_ws else self._pending.items())
+                if ws in peers
+            }
+            for request_id in stale_ids:
+                future = self._pending.pop(request_id, None)
+                if by_ws is not None:
+                    by_ws.pop(request_id, None)
+                if future is not None and not future.done():
+                    future.set_exception(BridgeConnectionError("Bridge credentials changed"))
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+
+        async def _close() -> None:
+            for ws in peers:
+                try:
+                    await ws.close(code=1008, reason="credentials changed")
+                except Exception:  # pragma: no cover - peer already gone
+                    pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_close(), loop)
+        except RuntimeError:  # pragma: no cover - loop stopped
+            pass
+
+    def sync_token_file(self) -> bool:
+        """Re-read the token file and apply external rotation/revocation.
+
+        The ``rotate-token`` / ``revoke-token`` CLI verbs run in a separate
+        process from the MCP server that owns a live bridge. Polling the shared
+        owner-only file is what makes those commands invalidate an already
+        connected editor. Returns ``True`` when the active credential changed.
+        """
+        path = self._token_file
+        if path is None:
+            return False
+        observed = read_token_file(path)
+        with self._auth_lock:
+            current = self._auth_token
+            if observed is None:
+                if current is self._AUTH_REVOKED or current is self._AUTH_DISABLED:
+                    return False
+                changed = True
+            else:
+                changed = current is not observed and observed != current
+        if not changed:
+            return False
+        self.set_auth_token(observed)
+        return True
 
     def requires_auth(self) -> bool:
         with self._auth_lock:
@@ -445,6 +521,10 @@ class GodotDccBridge(DccBridge):
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     async def _dispatch(self, raw: str, ws: Any) -> None:
+        # Pick up CLI-driven rotation/revocation from another process before any
+        # peer is dispatched, so a connected editor cannot keep using a revoked
+        # credential until it happens to reconnect.
+        self.sync_token_file()
         try:
             message = json.loads(raw)
         except (TypeError, ValueError):
@@ -641,7 +721,12 @@ def get_bridge() -> DccBridge:
             )
             configured = os.environ.get(TOKEN_ENV)
             if configured is None:
-                token = load_or_create_token(default_token_file())
+                token_file = default_token_file()
+                instance._token_file = token_file
+                token = load_or_create_token(token_file)
+                # Publish the exact path so an editor launched as a child process
+                # reads the same file without re-deriving a platform temp dir.
+                os.environ[TOKEN_FILE_ENV] = str(token_file)
             elif configured:
                 token = configured
             else:
@@ -678,15 +763,18 @@ def rotate_bridge_token(path: Path | None = None) -> str:
     write_token_file(target, token)
     running = _bridge
     if isinstance(running, GodotDccBridge):
+        running._token_file = target
         running.set_auth_token(token)
     return token
 
 
 def revoke_bridge_token(path: Path | None = None) -> bool:
     """Delete the token file and refuse all bridge connections until rotated."""
-    removed = revoke_token_file(path or default_token_file())
+    target = path or default_token_file()
+    removed = revoke_token_file(target)
     running = _bridge
     if isinstance(running, GodotDccBridge):
+        running._token_file = target
         running.set_auth_token(None)
     return removed
 

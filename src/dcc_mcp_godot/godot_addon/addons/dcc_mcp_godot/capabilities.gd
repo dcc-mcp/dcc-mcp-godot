@@ -1795,6 +1795,9 @@ func _get_scene_dependencies(params: Dictionary) -> Dictionary:
 func _cross_scene_set_property(params: Dictionary) -> Dictionary:
 	var changed: Array[String] = []
 	for path in _collect_files("res://", ["tscn"]):
+		# Batch writes must enforce the same central denylist as single writes:
+		# a discovered scene path is still a caller-influenced write target.
+		if not _write_is_confined(path): return _error(_write_confinement_error(path))
 		var packed = load(path)
 		if not packed is PackedScene: continue
 		var root = packed.instantiate()
@@ -4177,12 +4180,29 @@ func _write_is_confined(path: String) -> bool:
 
 
 func _write_confinement_error(path: String) -> String:
-	var components := path.to_lower().split("/")
+	# Resolve res://-relative targets before deciding: a caller may spell a
+	# protected file via an absolute global path or a symlinked directory, and
+	# the denylist must apply to the path that will actually be written.
+	var resolved := path.replace("\\", "/")
+	if resolved.begins_with("res://"):
+		resolved = ProjectSettings.globalize_path(resolved).replace("\\", "/")
+	var components := resolved.to_lower().split("/")
 	for component in components:
 		if component in PROTECTED_WRITE_COMPONENTS:
 			if component == ".godot": return "Write to Godot's private .godot/ directory is forbidden"
 			return "Write to project configuration is forbidden"
+	# A res:// target that resolves outside the project is never writable, even
+	# when the spelling contains no protected component.
+	if resolved.is_absolute_path() and not _path_is_within_project(resolved):
+		return "Write path must resolve inside the project"
 	return ""
+
+
+func _path_is_within_project(global_path: String) -> bool:
+	var project_root := ProjectSettings.globalize_path("res://").replace("\\", "/").rstrip("/")
+	var target := global_path.replace("\\", "/")
+	if target == project_root: return false
+	return target.begins_with(project_root + "/")
 
 
 func _existing_path(raw_path, extensions: Array) -> Dictionary:

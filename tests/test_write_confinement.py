@@ -79,7 +79,24 @@ def test_validation_boundary_enforces_write_confinement() -> None:
     body = source[source.index(marker) : source.index("func _existing_path(")]
     assert "for_write" in body
     assert "_write_is_confined(path)" in body
-    assert "return {\"error\": _write_confinement_error(path)}" in body
+    assert 'return {"error": _write_confinement_error(path)}' in body
+
+
+def test_write_confinement_resolves_target_before_denylisting() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    start = source.index("func _write_confinement_error(")
+    body = source[start : source.index("func _path_is_within_project(", start)]
+    assert "ProjectSettings.globalize_path(resolved)" in body
+    assert "_path_is_within_project(resolved)" in body
+
+
+def test_batch_scene_write_enforces_confinement() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    start = source.index("func _cross_scene_set_property(")
+    body = source[start : source.index("func _detect_circular_dependencies(", start)]
+    assert "_write_is_confined(path)" in body
+    assert "_error(_write_confinement_error(path))" in body
+    assert body.index("_write_is_confined(path)") < body.index("ResourceSaver.save(")
 
 
 def test_host_denylist_matches_python_policy() -> None:

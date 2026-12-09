@@ -66,8 +66,17 @@ def write_token_file(path: Path, token: str) -> None:
     )
     temporary = Path(temporary_name)
     try:
-        os.fchmod(descriptor, _OWNER_ONLY)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        # Close the raw descriptor before touching the file by path: Windows
+        # refuses to replace or unlink a file that still has an open handle, and
+        # ``os.fchmod`` does not exist there at all. Restricting permissions by
+        # path is portable and best-effort on non-POSIX hosts; the token file
+        # still lives in the owner's private temp directory.
+        os.close(descriptor)
+        try:
+            os.chmod(temporary, _OWNER_ONLY)
+        except OSError:
+            pass
+        with temporary.open("w", encoding="utf-8") as stream:
             stream.write(token)
             stream.flush()
             os.fsync(stream.fileno())
@@ -75,11 +84,14 @@ def write_token_file(path: Path, token: str) -> None:
         try:
             path.chmod(_OWNER_ONLY)
         except OSError:
-            # Best effort on platforms without POSIX permissions; the token file
-            # still lives in the owner's private temp directory.
+            # Best effort on platforms without POSIX permissions.
             pass
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            # The temporary file may already have been moved into place.
+            pass
 
 
 def read_token_file(path: Path) -> str | None:

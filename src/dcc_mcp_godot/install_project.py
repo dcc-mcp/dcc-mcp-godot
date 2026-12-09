@@ -423,14 +423,29 @@ def atomic_write(
 
 
 def _write_installed_manifest(destination: Path) -> None:
-    """Generate the addon checksum manifest for the bytes actually installed.
+    """Install the addon integrity manifest, verifying a shipped one fail-closed.
 
-    Generating at install/upgrade time keeps the manifest authoritative for the
-    installed tree and avoids a stale manifest checked into source. Signature
-    material comes from the operator environment, never from project files.
+    Release wheels carry a manifest generated at build time from the exact bytes
+    shipped. Copying that manifest (it is already present from ``copytree``) and
+    verifying it here keeps it authoritative for the installed tree: a tampered
+    or truncated release is refused. Editable/dev source trees have no shipped
+    manifest, so one is generated for local installs; such a manifest is never
+    treated as a release signature.
     """
-    from .addon_manifest import SIGNING_KEY_ENV, write_manifest
+    from .addon_manifest import (
+        SIGNING_KEY_ENV,
+        load_manifest,
+        verify_manifest,
+        write_manifest,
+    )
 
+    shipped = load_manifest(destination)
+    if shipped is not None:
+        report = verify_manifest(destination, shipped)
+        if not report["ok"]:
+            raise ReceiptError("installed_addon_integrity_failed")
+        return
+    # Dev/editable checkout: no release manifest ships, so mint one locally.
     key = os.environ.get(SIGNING_KEY_ENV)
     write_manifest(destination, signing_key=key.encode("utf-8") if key else None)
 

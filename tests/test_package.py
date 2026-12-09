@@ -157,3 +157,29 @@ def test_hatchling_132_is_an_executable_isolated_build_contract():
     assert 'python -m pip install "hatchling==1.32.0" build twine' in workflow
     assert "python -m build --no-isolation" in workflow
     assert "python -m twine check dist/*" in workflow
+
+
+def test_release_wheel_stamps_a_verifiable_addon_manifest():
+    """The build hook must ship a manifest generated from the exact addon bytes."""
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "[tool.hatch.build.hooks.custom]" in project
+    assert 'path = "hatch_build.py"' in project
+
+    import importlib.util
+    import tempfile
+
+    module_path = ROOT / "src" / "dcc_mcp_godot" / "addon_manifest.py"
+    spec = importlib.util.spec_from_file_location("_manifest_under_test", module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    addon = ROOT / "src" / "dcc_mcp_godot" / "godot_addon" / "addons" / "dcc_mcp_godot"
+    staging = Path(tempfile.mkdtemp(prefix="dcc-mcp-manifest-test-"))
+    document = module.build_manifest(addon)
+    (staging / module.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    report = module.verify_manifest(addon, module.load_manifest(staging))
+    assert report["ok"] is True
+    assert report["verified_files"] > 0
