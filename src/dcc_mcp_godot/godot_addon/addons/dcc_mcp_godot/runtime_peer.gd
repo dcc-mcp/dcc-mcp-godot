@@ -1417,6 +1417,7 @@ func _typed_error(code: String) -> Dictionary:
 func _screenshot(params: Dictionary) -> Dictionary:
 	var path := str(params.get("path", "res://.dcc-mcp/game.png"))
 	if not _safe_png_path(path): return _error("Screenshot path must be a .png below res://")
+	if not _screenshot_path_is_confined(path): return _error("Screenshot path is under a protected project component")
 	# A lexical res:// check is not enough: a symlinked parent directory would
 	# make the staging write and the published PNG land outside the project.
 	if _path_has_symlink_runtime(path): return _error("Screenshot path must not traverse a symlink")
@@ -1870,6 +1871,16 @@ func _vector3(value) -> Vector3:
 
 func _safe_png_path(path: String) -> bool:
 	return path.begins_with("res://") and path.ends_with(".png") and ".." not in path
+
+
+# The runtime stages screenshot bytes before the adapter's central denylist
+# sees the published path. Apply the same protected-component check here so
+# nothing is written under project.godot, override.cfg or .godot/ even briefly.
+func _screenshot_path_is_confined(path: String) -> bool:
+	var parts := path.trim_prefix("res://").to_lower().split("/")
+	for part in parts:
+		if part in ["project.godot", "override.cfg", ".godot"]: return false
+	return true
 
 
 # Walk a res:// path component by component and refuse any symlink/reparse

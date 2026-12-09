@@ -472,12 +472,20 @@ def _verify_shipped_manifest(destination: Path) -> bool:
     own, and those must not invalidate the release-owned files being verified.
     The strict full-tree check remains in force for every other caller.
     """
-    from .addon_manifest import load_manifest, verify_manifest
+    from .addon_manifest import SIGNING_KEY_ENV, load_manifest, verify_manifest
 
     shipped = load_manifest(destination)
     if shipped is None:
         return False
-    return bool(verify_manifest(destination, shipped, allow_extra=True)["ok"])
+    # A configured signing key means updates must carry a valid HMAC, not just
+    # matching checksums; otherwise a matching unsigned replacement manifest
+    # would pass installation while `verify-addon` rejects the same tree.
+    require_signature = bool(os.environ.get(SIGNING_KEY_ENV))
+    return bool(
+        verify_manifest(
+            destination, shipped, allow_extra=True, require_signature=require_signature
+        )["ok"]
+    )
 
 
 def _write_installed_manifest(destination: Path) -> None:

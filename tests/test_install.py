@@ -696,3 +696,29 @@ def test_dev_source_tree_still_mints_a_local_manifest(tmp_path: Path, monkeypatc
     document = addon_manifest.load_manifest(destination)
     assert document is not None
     assert document["signed"] is False
+
+
+def test_release_install_enforces_signature_policy(tmp_path: Path, monkeypatch) -> None:
+    """A configured signing key must make release installs require a valid HMAC.
+
+    Matching checksums in an unsigned replacement manifest are not enough when
+    the operator has configured signing enforcement; the same tree is rejected
+    by `verify-addon` under that policy.
+    """
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+
+    # Build an unsigned manifest: valid checksums, no signature.
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+    document = addon_manifest.build_manifest(destination)
+    (destination / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    assert install_project._verify_shipped_manifest(destination) is True
+
+    # With a key configured, the same unsigned manifest must be rejected.
+    monkeypatch.setenv(addon_manifest.SIGNING_KEY_ENV, "test-signing-key")
+    assert install_project._verify_shipped_manifest(destination) is False

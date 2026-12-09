@@ -412,3 +412,22 @@ def test_idle_session_dropped_by_cross_process_revocation(tmp_path) -> None:
         asyncio.run(probe())
     finally:
         running.disconnect()
+
+
+def test_default_token_file_uses_private_directory(monkeypatch, tmp_path) -> None:
+    """The default credential must live in an owner-only private directory.
+
+    Placing the token directly in a world-writable temp root (POSIX /tmp, mode
+    1777) makes the watchdog reject it on every poll and self-revoke auth.
+    """
+    from dcc_mcp_godot import bridge_auth
+
+    monkeypatch.setenv(bridge_auth.TOKEN_FILE_ENV, "")
+    monkeypatch.setattr(bridge_auth.tempfile, "gettempdir", lambda: str(tmp_path))
+    token_file = bridge_auth.default_token_file()
+    assert token_file.parent.name == bridge_auth._DEFAULT_TOKEN_DIR_NAME
+    assert token_file.name == bridge_auth._DEFAULT_TOKEN_FILE_NAME
+    token = bridge_auth.load_or_create_token(token_file)
+    assert bridge_auth.read_token_file(token_file) == token
+    if os.name != "nt":
+        assert token_file.parent.stat().st_mode & 0o077 == 0

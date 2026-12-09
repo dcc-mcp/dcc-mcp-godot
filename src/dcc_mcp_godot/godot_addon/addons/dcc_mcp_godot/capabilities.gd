@@ -428,6 +428,9 @@ func _open_scene(params: Dictionary) -> Dictionary:
 func _delete_scene(params: Dictionary) -> Dictionary:
 	var checked := _existing_path(params.get("path", ""), ["tscn"])
 	if checked.has("error"): return _error(checked.error)
+	# Deletion is a write: the read-only _existing_path check alone would allow
+	# a linked parent to redirect the removal outside the project.
+	if not _write_is_confined(checked.path): return _error(_write_confinement_error(checked.path))
 	var root := EditorInterface.get_edited_scene_root()
 	if root != null and root.scene_file_path == checked.path:
 		return _error("Close the scene before deleting it")
@@ -1994,7 +1997,7 @@ func _verify_addon_integrity(params: Dictionary) -> Dictionary:
 		if not key_text.is_empty() and expected_signature.length() == 64:
 			var unsigned: Dictionary = manifest.duplicate(true)
 			unsigned.erase("signature")
-			var canonical := _json_canonical(unsigned)
+			var canonical: Dictionary = _json_canonical(unsigned)
 			var context := HMACContext.new()
 			# 2 is HMACContext's SHA-256 method id (verified against Python's
 			# hmac.new(key, canonical_json, sha256) on Godot 4.7).

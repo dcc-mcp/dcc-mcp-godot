@@ -155,8 +155,15 @@ func _bridge_token() -> String:
 		var default_dir := OS.get_environment("TMPDIR")
 		if default_dir.is_empty(): default_dir = OS.get_environment("TEMP")
 		if default_dir.is_empty(): default_dir = OS.get_environment("TMP")
+		# Mirror Python's tempfile candidate order and usability check: skipped
+		# env vars fall through to the platform defaults, then the working dir.
+		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/tmp"): default_dir = "/tmp"
+		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/var/tmp"): default_dir = "/var/tmp"
+		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/usr/tmp"): default_dir = "/usr/tmp"
 		if default_dir.is_empty(): return ""
-		path = default_dir.path_join("dcc-mcp-godot-bridge.token")
+		# Python places the token in an owner-only dcc-mcp-godot/ subdirectory
+		# because a bare /tmp is world-writable and its privacy check rejects it.
+		path = default_dir.path_join("dcc-mcp-godot").path_join("bridge.token")
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null: return ""
 	var token := file.get_as_text().strip_edges()

@@ -33,6 +33,8 @@ def test_verify_addon_reports_integrity(capsys, monkeypatch, tmp_path) -> None:
     addon = tmp_path / "addon"
     addon.mkdir()
     (addon / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    # Keep this unsigned-verification case isolated from a configured key.
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
     addon_manifest.write_manifest(addon)
 
     code = cli.main(["verify-addon", str(addon)])

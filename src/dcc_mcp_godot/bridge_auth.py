@@ -25,10 +25,13 @@ TOKEN_ENV = "DCC_MCP_GODOT_BRIDGE_TOKEN"
 TOKEN_FILE_ENV = "DCC_MCP_GODOT_BRIDGE_TOKEN_FILE"
 TOKEN_HELLO_FIELD = "auth_token"
 TOKEN_MIN_LENGTH = 32
-_DEFAULT_TOKEN_FILE_NAME = "dcc-mcp-godot-bridge.token"
+_DEFAULT_TOKEN_DIR_NAME = "dcc-mcp-godot"
+_DEFAULT_TOKEN_FILE_NAME = "bridge.token"
 # 256-bit tokens make guessing or brute forcing infeasible.
 _TOKEN_BYTES = 32
 _OWNER_ONLY = stat.S_IRUSR | stat.S_IWUSR
+# Owner-only directory bits used for the private token directory on POSIX.
+_OWNER_DIR_ONLY = stat.S_IRWXU
 
 
 class BridgeAuthError(Exception):
@@ -52,13 +55,41 @@ def token_matches(presented: Any, expected: str) -> bool:
     return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
+def default_token_dir() -> Path:
+    """Return a directory whose permissions satisfy ``_token_file_is_private``.
+
+    A bare ``/tmp`` is world-writable (mode 1777), so a credential placed
+    directly in it would be rejected by the privacy check on every watchdog
+    poll and the bridge would revoke its own token. Create an owner-only
+    subdirectory and validate it before use so a pre-created or linked
+    directory is never adopted.
+    """
+    base = Path(tempfile.gettempdir()) / _DEFAULT_TOKEN_DIR_NAME
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        base.chmod(_OWNER_DIR_ONLY)
+    except OSError:  # pragma: no cover - best effort on non-POSIX hosts
+        pass
+    try:
+        info = base.lstat()
+    except OSError as exc:  # pragma: no cover - unreadable temp dir
+        raise RuntimeError("Unable to create a private bridge token directory") from exc
+    if os.name != "nt":
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise RuntimeError("Bridge token directory is not owner-only")
+        owner = getattr(info, "st_uid", None)
+        current_uid = getattr(os, "getuid", lambda: None)()
+        if owner is not None and current_uid is not None and owner != current_uid:
+            raise RuntimeError("Bridge token directory is not owned by this user")
+    return base
+
+
 def default_token_file() -> Path:
     """Return the platform-appropriate owner-only token file location."""
     configured = os.environ.get(TOKEN_FILE_ENV)
     if configured:
         return Path(configured)
-    base = Path(tempfile.gettempdir())
-    return base / _DEFAULT_TOKEN_FILE_NAME
+    return default_token_dir() / _DEFAULT_TOKEN_FILE_NAME
 
 
 def write_token_file(path: Path, token: str) -> None:
