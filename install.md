@@ -60,17 +60,36 @@ When several Godot editors are registered, `verify` probes them independently
 and accepts only the matching project. An operator may narrow the same check
 with `--instance-id <uuid>`; project-path readback is still mandatory.
 
-## Manual host-side path
+## Manual install from AssetLib or a release archive
 
-The CLI-driven, receipt-backed agent path above is the standard path. Manual
-file placement is only a host-side supplement for hosts where that lifecycle
-cannot run; it is not the recommended installation route. If policy requires
-it, copy the packaged `godot_addon/addons/dcc_mcp_godot` directory to
-`<project>/addons/dcc_mcp_godot`, enable
-`res://addons/dcc_mcp_godot/plugin.cfg` in the project's `[editor_plugins]`
-section, start `dcc-mcp-godot serve`, and run `verify`. Manual installs have no
-receipt and therefore cannot use the receipt-owned uninstall command; repair
-with the standard installer first.
+The CLI-driven, receipt-backed agent path above is the standard path. The addon
+is also published to Godot AssetLib and attached to each GitHub Release as
+`dcc-mcp-godot-<version>.zip` with a `.sha256` sidecar, for users who copy files
+in manually or whose host cannot run the lifecycle CLI.
+
+1. Download the archive from AssetLib or the GitHub Release. Verify it against
+   the sidecar, for example `sha256sum -c dcc-mcp-godot-<version>.zip.sha256`.
+2. Extract it into the project so the tree lands at
+   `<project>/addons/dcc_mcp_godot` (the ZIP root already contains `addons/`).
+   Enable **DCC-MCP Godot** under **Project Settings > Plugins**.
+3. Adopt the copied addon into the receipt-owned lifecycle, then start the
+   adapter and verify:
+
+   ```bash
+   dcc-mcp-godot adopt /path/to/project --dry-run --json
+   dcc-mcp-godot adopt /path/to/project --yes --json
+   dcc-mcp-godot serve
+   dcc-mcp-godot verify /path/to/project --json
+   ```
+
+`adopt` never writes addon files. It accepts only a complete, byte-identical
+copy of the addon shipped by this adapter version, then enables the plugin and
+writes the same SHA-256-backed receipt as `install`. A missing file, an extra
+file, a modified file, or an invalid existing receipt fails closed. After
+adoption the install is indistinguishable from a CLI install for `status`,
+`upgrade`, `uninstall` and `verify`; exit 50 is expected until the editor has
+restarted and a live bridge responds. Without adoption, a copied addon has no
+receipt and cannot use the receipt-owned uninstall or upgrade commands.
 
 ## Status and repair
 
@@ -102,7 +121,12 @@ dcc-mcp-godot upgrade /path/to/project --dcc-path /path/to/godot --python /path/
 
 The staged replacement removes previously owned files no longer shipped by the
 new version, preserves files outside the receipt-owned set, and rolls back to
-the previous tree if the transaction fails.
+the previous tree if the transaction fails. For an install adopted from a
+manual copy, the same `upgrade` command replaces the addon and refreshes the
+receipt, so ownership stays valid across versions. The plugin's toolbar menu
+offers a **How to update...** entry that opens this guide; it is a pointer to
+the supported CLI path, not an in-editor updater, and live verification stays
+fail-closed.
 
 ## Uninstall
 
@@ -121,8 +145,9 @@ receipts fail closed before deletion.
 
 ## JSON and exit codes
 
-Every lifecycle verb emits one JSON result (`--json` remains an accepted
-compatibility flag); mutating verbs also accept `--yes` and `--dry-run`.
+Every lifecycle verb (`install`, `status`, `verify`, `uninstall`, `upgrade`,
+`adopt`) emits one JSON result (`--json` remains an accepted compatibility
+flag); mutating verbs also accept `--yes` and `--dry-run`.
 Dry-runs perform bounded host, Python, and receipt ownership preflight while
 remaining zero-write. `--dcc-path` and `--python` override discovery. Results
 follow Install SOP schema version 1 and use these stable exits:
@@ -135,6 +160,15 @@ follow Install SOP schema version 1 and use these stable exits:
 | 30 | Install, repair, receipt, or uninstall failed. |
 | 40 | Target import, live readiness, typed ping, or project binding failed. |
 | 50 | Files are locked or the newly installed plugin requires a host restart/load. |
+
+## Telemetry and privacy
+
+The adapter does not add its own usage telemetry. Observability is provided by
+`dcc-mcp-core`, whose telemetry flag is opt-out: pass `enable_telemetry=False`
+to `GodotMcpServer` or set `DCC_MCP_DISABLE_TELEMETRY=1`. Core's telemetry
+reports anonymous adapter and tool-call counters and collects no project, file,
+or script content; see [server configuration](docs/server-configuration.md).
+No project or file content is sent by any distribution or update path.
 
 ## Troubleshooting
 

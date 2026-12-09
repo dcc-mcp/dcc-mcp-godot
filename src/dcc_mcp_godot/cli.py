@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from . import install, server, unattended
 from .domain_policy import ENV_EXCLUDE_DOMAINS, parse_domains
 
-LIFECYCLE_VERBS = {"install", "status", "verify", "uninstall", "upgrade"}
+LIFECYCLE_VERBS = {"install", "status", "verify", "uninstall", "upgrade", "adopt"}
 _STUB_POLICY_ENV = "DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST"
 
 
