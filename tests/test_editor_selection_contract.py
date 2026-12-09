@@ -34,7 +34,14 @@ def test_set_selection_validates_and_maps_paths() -> None:
     assert "editor root" not in body.lower()  # no hardcoded path
     assert "root.get_node_or_null(NodePath(node_path))" in body
     assert '".." in node_path' in body  # rejects traversal
-    assert "EditorInterface.get_selection().set_selected_nodes(nodes)" in body
+    # EditorSelection has no set_selected_nodes(); clear()+add_node() is the
+    # supported replacement API in Godot 4.x.
+    assert "set_selected_nodes" not in body
+    assert "selection.clear()" in body
+    assert "selection.add_node(node)" in body
+    # The write is confirmed by reading the selection back afterwards.
+    assert '_get_editor_selection().get("selected", [])' in body
+    assert "did not apply" in body
 
 
 def test_context_snapshot_includes_selection() -> None:

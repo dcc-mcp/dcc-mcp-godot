@@ -121,3 +121,46 @@ def test_server_registers_read_only_godot_resources() -> None:
         assert "godot://editor/selection" in uris
     finally:
         server.stop()
+
+
+def test_excluded_domains_are_removed_from_discovery(monkeypatch) -> None:
+    """Excluded skills stay out of the native skill catalog used by search tools."""
+    monkeypatch.setenv(ENV_EXCLUDE_DOMAINS, "vfx")
+    server = server_module.GodotMcpServer(
+        port=0,
+        gateway_port=0,
+        enable_gateway_failover=False,
+        enable_file_logging=False,
+        enable_job_persistence=False,
+        enable_telemetry=False,
+        enable_checkpoint_persistence=False,
+        enable_checkpoint_tools=False,
+    )
+    staged = None
+    try:
+        staged = server._filtered_skills
+        assert staged is not None and staged.is_dir()
+        assert not (staged / "godot-vfx").exists()
+        assert (staged / "godot-editor").is_dir()
+        assert server.options.builtin_skills_dir == staged
+    finally:
+        server.stop()
+    assert staged is not None and not staged.exists()  # cleaned up on stop
+
+
+def test_no_exclusion_uses_original_skills_directory(monkeypatch) -> None:
+    monkeypatch.delenv(ENV_EXCLUDE_DOMAINS, raising=False)
+    server = server_module.GodotMcpServer(
+        port=0,
+        gateway_port=0,
+        enable_gateway_failover=False,
+        enable_file_logging=False,
+        enable_job_persistence=False,
+        enable_telemetry=False,
+        enable_checkpoint_persistence=False,
+        enable_checkpoint_tools=False,
+    )
+    try:
+        assert server._filtered_skills is None
+    finally:
+        server.stop()

@@ -1046,8 +1046,16 @@ func _set_editor_selection(params: Dictionary) -> Dictionary:
 		if node == null:
 			return _error("Node not found in edited scene: %s" % node_path)
 		nodes.append(node)
-	EditorInterface.get_selection().set_selected_nodes(nodes)
-	return {"count": nodes.size(), "selected": _get_editor_selection().get("selected", [])}
+	# clear() + add_node() is the supported way to replace the selection in
+	# every Godot 4.x release (EditorSelection has no bulk setter).
+	var selection := EditorInterface.get_selection()
+	selection.clear()
+	for node in nodes:
+		selection.add_node(node)
+	var applied: Array = _get_editor_selection().get("selected", [])
+	if applied.size() != nodes.size():
+		return _error("Selection write did not apply")
+	return {"count": applied.size(), "selected": applied}
 
 
 func _reload_plugin() -> Dictionary:

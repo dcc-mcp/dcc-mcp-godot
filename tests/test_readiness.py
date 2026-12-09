@@ -55,3 +55,27 @@ def test_bridge_readiness_logs_only_transitions_with_failing_bits(caplog):
         "Godot readiness transition: ready=false "
         "failing_bits=dcc,host_execution_bridge,main_thread_executor",
     ]
+
+
+def test_bridge_readiness_invokes_on_disconnect_only_once_per_transition():
+    connected = [True]
+    invalidations = []
+    monitor = BridgeReadinessMonitor(
+        RecordingBinder(),
+        lambda: connected[0],
+        on_disconnect=lambda: invalidations.append(True),
+    )
+
+    assert monitor.refresh() is True
+    assert invalidations == []
+    connected[0] = False
+    assert monitor.refresh() is False
+    assert invalidations == [True]
+    # Repeated refresh while disconnected must not repeat the invalidation.
+    assert monitor.refresh() is False
+    assert invalidations == [True]
+    connected[0] = True
+    assert monitor.refresh() is True
+    connected[0] = False
+    assert monitor.refresh() is False
+    assert invalidations == [True, True]

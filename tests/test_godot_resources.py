@@ -123,3 +123,35 @@ def test_host_failure_returns_error_without_raising() -> None:
     result = _payload(provider(SCENE_TREE_URI))
     assert result["error"] == "editor-unavailable"
     assert result["ok"] is False
+
+
+def test_invalidate_context_forces_fresh_read_after_disconnect() -> None:
+    host = _FakeHost(
+        {
+            "context.snapshot": {
+                "version": "4.7",
+                "display_name": "Live",
+                "scene": "res://main.tscn",
+                "documents": [],
+                "selection": [],
+            }
+        }
+    )
+    provider = GodotResourceProvider(host)
+    provider.update_context(
+        {
+            "version": "4.4.1",
+            "display_name": "Stale",
+            "scene": "res://old.tscn",
+            "documents": [],
+            "selection": [],
+        }
+    )
+    assert _payload(provider(EDITOR_STATE_URI))["source"] == "context-snapshot"
+    assert host.calls == []
+
+    provider.invalidate_context()
+    result = _payload(provider(EDITOR_STATE_URI))
+    assert result["source"] == "live-read"
+    assert result["display_name"] == "Live"
+    assert host.calls == [("context.snapshot", {})]

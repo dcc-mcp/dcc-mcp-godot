@@ -16,7 +16,11 @@ from .__version__ import __version__
 from .bridge import call_host, get_bridge, start_bridge, stop_bridge
 from .context import GodotContextMonitor, GodotContextPublisher
 from .dispatcher import GodotBridgeDispatcher
-from .domain_policy import resolve_excluded_domains
+from .domain_policy import (
+    cleanup_filtered_skills,
+    resolve_excluded_domains,
+    staged_filtered_skills,
+)
 from .export_jobs import configure_export_jobs, shutdown_export_jobs
 from .readiness import BridgeReadinessMonitor
 from .resources import register_godot_resources
@@ -58,6 +62,12 @@ class GodotMcpServer(DccServerBase):
         environment configuration; see ``domain_policy.py`` and the CLI.
         """
         self._excluded_domains = resolve_excluded_domains()
+        # Core's built-in search_skills/list_skills tools read the native skill
+        # catalog directly and ignore adapter-level allowlists. Stage a filtered
+        # copy of the bundled skills so excluded domains never enter discovery.
+        source_skills = Path(__file__).resolve().parent / "skills"
+        self._filtered_skills = staged_filtered_skills(source_skills, self._excluded_domains)
+        skills_dir = self._filtered_skills or source_skills
         self._export_jobs_directory = (
             Path(
                 registry_dir
@@ -81,7 +91,7 @@ class GodotMcpServer(DccServerBase):
         )
         options = DccServerOptions.from_env(
             "godot",
-            Path(__file__).resolve().parent / "skills",
+            skills_dir,
             port=port,
             server_name="dcc-mcp-godot",
             server_version=__version__,
@@ -119,11 +129,12 @@ class GodotMcpServer(DccServerBase):
             self,
             dcc_ready_probe=self._bridge_connected,
         )
+        self._godot_resources = register_godot_resources(self, call_host=call_host)
         self._readiness_monitor = BridgeReadinessMonitor(
             self._readiness_binder,
             self._bridge_connected,
+            on_disconnect=self._godot_resources.invalidate_context,
         )
-        self._godot_resources = register_godot_resources(self, call_host=call_host)
         self._context_publisher = GodotContextPublisher(
             call_host=call_host,
             publish=self.update_gateway_metadata,
@@ -202,6 +213,7 @@ class GodotMcpServer(DccServerBase):
                                 self._host_driver.stop()
                             finally:
                                 stop_bridge()
+            self._cleanup_filtered_skills()
             raise
 
     def stop(self) -> None:
@@ -217,6 +229,14 @@ class GodotMcpServer(DccServerBase):
                     self._host_driver.stop()
                 finally:
                     stop_bridge()
+        self._cleanup_filtered_skills()
+
+    def _cleanup_filtered_skills(self) -> None:
+        """Remove the staged filtered skills directory, if one was created."""
+        staged = getattr(self, "_filtered_skills", None)
+        if staged is not None:
+            cleanup_filtered_skills(staged, Path(__file__).resolve().parent / "skills")
+            self._filtered_skills = None
 
     def _version_string(self) -> str:
         return os.environ.get("DCC_MCP_GODOT_VERSION", "unknown")

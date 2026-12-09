@@ -10,6 +10,28 @@ from dcc_mcp_godot import cli
 from dcc_mcp_godot.domain_policy import ENV_EXCLUDE_DOMAINS
 from dcc_mcp_godot.server import main as server_main
 
+STUBS_ENV = "DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_env():
+    """CLI writes these env vars directly; restore them after every test.
+
+    ``monkeypatch.delenv`` cannot be used here because an already-absent var
+    records no undo entry, so a direct ``os.environ[...]`` write during the
+    test would leak into later tests.
+    """
+    names = (ENV_EXCLUDE_DOMAINS, STUBS_ENV)
+    original = {name: os.environ.get(name) for name in names}
+    for name in names:
+        os.environ.pop(name, None)
+    yield
+    for name, value in original.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
 
 def test_serve_flag_sets_exclude_domains_env(monkeypatch) -> None:
     monkeypatch.delenv(ENV_EXCLUDE_DOMAINS, raising=False)

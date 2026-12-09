@@ -25,10 +25,12 @@ class BridgeReadinessMonitor:
         is_connected: Callable[[], bool],
         *,
         poll_interval_secs: float = 0.1,
+        on_disconnect: Callable[[], None] | None = None,
     ) -> None:
         self._binder = binder
         self._is_connected = is_connected
         self._poll_interval_secs = poll_interval_secs
+        self._on_disconnect = on_disconnect
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_ready: bool | None = None
@@ -63,6 +65,11 @@ class BridgeReadinessMonitor:
             ready = False
         if ready != self._last_ready:
             self._publish(ready)
+            if not ready and self._on_disconnect is not None:
+                try:
+                    self._on_disconnect()
+                except Exception as exc:
+                    logger.warning("Godot disconnect cache invalidation failed: %s", exc)
         return ready
 
     def _run(self) -> None:

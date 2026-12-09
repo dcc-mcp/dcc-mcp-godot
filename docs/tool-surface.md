@@ -3,7 +3,26 @@
 The adapter exposes hundreds of Godot operations as independently loadable
 skills. Only a small, stable set of tools is advertised at connection time; the
 long tail stays reachable through skill loading and read-only resources. This
-keeps the always-loaded tool count low enough for clients with a hard tool cap.
+keeps the always-loaded tool count low for tool-sensitive clients.
+
+## Tool-cap evidence
+
+The tool reduction is a conservative default, not a fix for a confirmed limit
+breach. The measured client budget is higher than the original adapter surface:
+
+| Measurement | Value | Source |
+| --- | --- | --- |
+| VS Code agent tools, documented per-request cap | 128 | [VS Code tools documentation](https://code.visualstudio.com/docs/agents/run/tools#_troubleshoot-local-tools) |
+| Adapter always-loaded tools before this change | 78 | `tools/list` with progressive stubs enabled, live MCP enumeration |
+| Adapter always-loaded tools after this change | 40 | `tools/list` with the default stub policy, live MCP enumeration |
+| Godot operations preserved | 190+ | All reachable via `list_skills` / `load_skill` |
+
+VS Code's published cap of 128 is **above** the original 78-tool surface, so
+the reduction is not required to stay under that specific limit. The change is
+justified instead by: (1) headroom for lower-cap clients and future operations,
+(2) smaller tool manifests and lower token cost on every request, and (3) a
+cheaper read-only resource path for frequent state queries. No operation is
+removed by the reduction — only how tools are advertised changes.
 
 ## Always-loaded surface
 
@@ -31,8 +50,10 @@ dcc-mcp-godot serve --exclude-domains vfx,animation
   `godot-<domain>` skill name is also accepted.
 - The same setting is available as `DCC_MCP_GODOT_EXCLUDE_DOMAINS` for
   controllers that do not use the CLI. An explicit flag overrides the env var.
-- A domain marked for exclusion cannot be loaded, so none of its tools appear
-  in `tools/list`. Its read-only resources remain available (see below).
+- A domain marked for exclusion is removed from Core's discovery catalog, so
+  it is absent from both `search_skills` / `list_skills` results and cannot be
+  loaded. None of its tools appear in `tools/list`. Its read-only resources
+  remain available (see below).
 - Unknown domain names are rejected at startup rather than silently ignored.
 - Four core read domains — `editor`, `node`, `project-management`, and
   `scene-management` — are always kept. Excluding them is ignored with a
@@ -64,9 +85,12 @@ resources/read { "uri": "godot://editor/state" }
 
 `godot://editor/state` reuses the cached editor context snapshot when one is
 available and otherwise performs one bounded `context.snapshot` host read. The
-other resources call the same read-only host capabilities as their tool
-counterparts; no read duplicates rendering or mutation logic. A disconnected
-editor or unknown URI returns an explicit JSON error instead of empty success.
+cache is invalidated as soon as the editor bridge disconnects, so a stale
+snapshot is never served as current state; the next read then fails explicitly
+with `editor-unavailable` until the editor reconnects. The other resources call
+the same read-only host capabilities as their tool counterparts; no read
+duplicates rendering or mutation logic. A disconnected editor or unknown URI
+returns an explicit JSON error instead of empty success.
 
 ## Editor selection
 
@@ -76,7 +100,9 @@ selection, when the EditorPlugin is connected:
 - `get_editor_selection` — returns the selected nodes with paths, names, and
   types.
 - `set_editor_selection` — replaces the selection with the given `node_paths`
-  under the edited scene; invalid or missing nodes are rejected.
+  under the edited scene; invalid or missing nodes are rejected. The write uses
+  the editor selection API and is confirmed by reading the selection back; a
+  write that does not apply is reported as an error rather than a false success.
 
 The same selection is included in `godot://editor/state` and available through
 `godot://editor/selection`. Without a connected editor, resource reads report

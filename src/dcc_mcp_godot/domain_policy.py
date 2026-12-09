@@ -5,9 +5,10 @@ stubs are advertised until a client loads a skill. Clients with a hard tool
 cap still count those stubs, so this module resolves an opt-in exclusion list
 that keeps named skill domains out of the advertised catalog and ``tools/list``.
 
-Exclusion never changes host behaviour: a domain that is excluded here can
-still be reached through its long-tail verbs once a controller explicitly
-loads it, and read-only ``godot://`` resources remain available.
+Excluded domain skills are kept out of Core's discovery roots entirely, so
+both the native ``search_skills`` / ``list_skills`` tools and ``load_skill``
+honour the policy. No host capability is removed: ``godot://`` read-only
+resources remain available for every domain.
 
 Configuration sources, in precedence order:
 
@@ -20,7 +21,10 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import tempfile
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -139,6 +143,46 @@ def filter_skill_names(
         _DOMAIN_TO_SKILL[domain] for domain in excluded if domain in _DOMAIN_TO_SKILL
     }
     return [name for name in names if name not in excluded_skills]
+
+
+def staged_filtered_skills(
+    source: Path,
+    excluded: Iterable[str],
+    *,
+    prefix: str = "dcc-mcp-godot-skills-",
+) -> Path | None:
+    """Stage a copy of *source* without excluded domain skills.
+
+    Core's built-in ``search_skills`` / ``list_skills`` tools read the native
+    skill catalog directly and ignore adapter-level allowlists, so the only
+    reliable way to hide an excluded domain is to keep its ``SKILL.md`` out of
+    the discovery roots. Copying the 30 bundled domain directories is cheap
+    (a few hundred KB) and leaves the shipped catalog untouched.
+
+    Returns ``None`` when nothing is excluded (the original directory stays the
+    discovery root). Otherwise returns a temporary directory the caller owns
+    and must remove via :func:`cleanup_filtered_skills`.
+    """
+    excluded_set = frozenset(domain for domain in excluded if domain in _DOMAIN_TO_SKILL)
+    if not excluded_set or not source.is_dir():
+        return None
+    staged = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        for name in sorted(p.name for p in source.iterdir() if p.is_dir()):
+            domain = name[len("godot-") :] if name.startswith("godot-") else name
+            if domain in excluded_set:
+                continue
+            shutil.copytree(source / name, staged / name)
+    except Exception:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return staged
+
+
+def cleanup_filtered_skills(staged: Path | None, source: Path) -> None:
+    """Remove a staged filtered skills directory, tolerating an already-gone path."""
+    if staged is not None and staged != source:
+        shutil.rmtree(staged, ignore_errors=True)
 
 
 def surface_summary(

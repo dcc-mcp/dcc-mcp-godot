@@ -82,6 +82,16 @@ class GodotResourceProvider:
         if isinstance(snapshot, Mapping):
             self._last_context = dict(snapshot)
 
+    def invalidate_context(self) -> None:
+        """Drop the cached snapshot when the editor bridge disconnects.
+
+        A cached snapshot is only valid while the editor that produced it is
+        live; serving it after a disconnect would report stale state as current.
+        The next read falls back to a bounded live read, which fails explicitly
+        with ``editor-unavailable`` while the editor is gone.
+        """
+        self._last_context = {}
+
     def list_resources(self) -> list[dict[str, str]]:
         """Return stable ``resources/list`` metadata for the Godot resources."""
         return [

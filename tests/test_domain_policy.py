@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from dcc_mcp_godot.domain_policy import (
     CORE_DOMAINS,
     ENV_EXCLUDE_DOMAINS,
     bundled_domains,
+    cleanup_filtered_skills,
     filter_skill_names,
     parse_domains,
     resolve_excluded_domains,
     skill_name_for_domain,
+    staged_filtered_skills,
     surface_summary,
 )
+
+SRC_SKILLS = Path(__file__).parents[1] / "src" / "dcc_mcp_godot" / "skills"
 
 
 def test_parse_domains_accepts_comma_and_space_separated_names() -> None:
@@ -93,3 +99,22 @@ def test_surface_summary_counts_domains() -> None:
     assert summary["excluded_domain_count"] == 2
     assert summary["available_domains"] == summary["total_domains"] - 2
     assert set(summary["always_loaded_domains"]) == set(CORE_DOMAINS)
+
+
+def test_staged_filtered_skills_drops_excluded_domains() -> None:
+    staged = staged_filtered_skills(SRC_SKILLS, frozenset({"vfx", "animation"}))
+    try:
+        assert staged is not None
+        names = {path.name for path in staged.iterdir() if path.is_dir()}
+        assert "godot-vfx" not in names
+        assert "godot-animation" not in names
+        assert "godot-editor" in names  # core domains remain discoverable
+        # A staged skill is a real copy, not a symlink to the source tree.
+        assert (staged / "godot-editor" / "SKILL.md").is_file()
+    finally:
+        cleanup_filtered_skills(staged, SRC_SKILLS)
+    assert staged is not None and not staged.exists()
+
+
+def test_staged_filtered_skills_noop_without_exclusions() -> None:
+    assert staged_filtered_skills(SRC_SKILLS, frozenset()) is None
