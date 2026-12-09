@@ -71,3 +71,15 @@ tools:
     enforce_thread_affinity: true
     timeout_hint_secs: 60
     source_file: scripts/dispatch.py
+  - name: run_project_tests
+    description: "Headlessly run a project's installed GUT or gdUnit4 unit-test suite and return bounded structured results with failed assertions. Parameters are validated by the adapter headless test-run contract."
+    input_schema: {"type":"object","additionalProperties":false,"properties":{"project_path":{"type":"string","maxLength":500,"default":"res://"},"framework":{"type":"string","enum":["auto","gut","gdunit4"],"default":"auto"},"test_paths":{"type":"array","items":{"type":"string","pattern":"^res://","maxLength":500},"maxItems":20,"default":[]},"timeout_seconds":{"type":"integer","minimum":5,"maximum":300,"default":120}}}
+    output_schema: {type: object}
+    read_only: true
+    destructive: false
+    idempotent: true
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py

@@ -111,6 +111,7 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"export_project": return _export_project(params)
 		"get_export_info": return _get_export_info()
 		"get_export_job_context": return _get_export_job_context()
+		"get_project_test_context": return _get_project_test_context()
 		"create_fire_vfx": return _create_fire_vfx(params)
 		"create_dynamic_fire_vfx": return _create_vfx_node(params, false)
 		"create_spell_projectile": return _create_vfx_node(params, true)
@@ -1263,6 +1264,21 @@ func _get_export_job_context() -> Dictionary:
 		"executable": OS.get_executable_path(), "engine_version": Engine.get_version_info().string,
 		"preset_names": names, "project_sha256": FileAccess.get_sha256("res://project.godot"),
 		"presets_sha256": FileAccess.get_sha256("res://export_presets.cfg")}
+
+
+func _get_project_test_context() -> Dictionary:
+	# Provide only the absolute project root and the running engine executable.
+	# The adapter validates all relative paths and owns the headless child.
+	if EditorInterface.get_resource_filesystem().is_scanning():
+		return _error("Resource scan is active; test context is not ready")
+	var config := FileAccess.open("res://project.godot", FileAccess.READ)
+	if config == null: return _error("Saved project.godot is required for test execution")
+	if config.get_length() > 1048576:
+		config.close()
+		return _error("Project configuration exceeds bounded context limit")
+	config.close()
+	return {"project_path": ProjectSettings.globalize_path("res://"),
+		"executable": OS.get_executable_path(), "engine_version": Engine.get_version_info().string}
 
 
 func _get_export_info() -> Dictionary:

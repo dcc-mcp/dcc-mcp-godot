@@ -345,6 +345,11 @@ CATEGORIES = {
         ("compare_screenshots", "Compare two PNGs using bounded pixel sampling."),
         ("run_stress_test", "Sample runtime performance for a bounded frame count."),
         ("get_test_report", "Return the latest runtime test report."),
+        (
+            "run_project_tests",
+            "Headlessly run a project's installed GUT or gdUnit4 unit-test suite and "
+            "return bounded structured results with failed assertions.",
+        ),
     ],
     "profiling": [
         ("get_performance_monitors", "Return runtime Performance monitor values."),
@@ -1023,7 +1028,7 @@ REMOTE_BRIDGE_ANY_AFFINITY = {
 
 
 def _tool_yaml(category: str, name: str, description: str) -> str:
-    read_only = name.startswith(READ_ONLY_PREFIXES)
+    read_only = name.startswith(READ_ONLY_PREFIXES) or name == "run_project_tests"
     destructive = name in DESTRUCTIVE
     affinity = "any" if (category, name) in REMOTE_BRIDGE_ANY_AFFINITY else "main"
     if name == "assign_ui_texture":
@@ -1109,6 +1114,36 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
             "properties": {"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}},
         }
         output_schema = "{type: object}"
+    elif name == "run_project_tests":
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "project_path": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "default": "res://",
+                },
+                "framework": {
+                    "type": "string",
+                    "enum": ["auto", "gut", "gdunit4"],
+                    "default": "auto",
+                },
+                "test_paths": {
+                    "type": "array",
+                    "items": {"type": "string", "pattern": "^res://", "maxLength": 500},
+                    "maxItems": 20,
+                    "default": [],
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 300,
+                    "default": 120,
+                },
+            },
+        }
+        output_schema = "{type: object}"
     elif name in {"get_input_actions", "set_input_action"}:
         properties = {
             "source": {"type": "string", "enum": ["editor", "project"], "default": "editor"}
@@ -1191,6 +1226,8 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
     validation = "Parameters are validated again by the Godot host."
     if name in {"start_export_job", "get_export_job", "cancel_export_job"}:
         validation = "Parameters are validated by the adapter export-job contract."
+    if name == "run_project_tests":
+        validation = "Parameters are validated by the adapter headless test-run contract."
     full_description = f"{description} {validation}"
     idempotent = read_only or name in {
         "assign_ui_texture",
@@ -1318,6 +1355,22 @@ def generate() -> None:
                 "`rendering_method` is not the one actually active. Platform coverage is per "
                 "launch path and is measured or explicitly not measured, so see "
                 "`docs/scene-preview.md` before promising headless or unattended rendering."
+            )
+        if category == "testing-qa":
+            search_names += " gut gdunit4 headless unit test suite junit failure assertion"
+            runtime_guidance = (
+                "\n\n## Headless unit-test suites\n\n"
+                "`run_project_tests` runs the project's installed GUT or gdUnit4 suite in a "
+                'short-lived headless Godot child. Pass `project_path: "res://"` for the '
+                "connected project (or a project-relative path to a nested project), optionally "
+                "set `framework` to `gut`/`gdunit4` or leave it `auto` for addon detection, and "
+                "optionally narrow with `test_paths` and `timeout_seconds`. The result reports "
+                "total/passed/failed/skipped counts, failed assertion names and messages from "
+                "the framework's JUnit XML report, and a bounded console log. A missing "
+                "framework, invalid path, timeout, or non-zero bootstrap exit is an explicit "
+                "error, never a silent zero-test success. The tool is read-only: it does not "
+                "edit tests or project data; the only file it creates is a temporary report "
+                "outside the project."
             )
         if category == "shader":
             search_names += " VFX stylized fire dissolve noise texture gradient"
