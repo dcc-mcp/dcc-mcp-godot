@@ -126,6 +126,10 @@ jobs:
         run: >-
           python tests/gut_fixture_smoke.py
           --godot "${{ steps.godot.outputs.path }}"
+      - name: Verify headless gdUnit4 test runner with a deliberate failing assertion
+        run: >-
+          python tests/gdunit4_fixture_smoke.py
+          --godot "${{ steps.godot.outputs.path }}"
       - name: Exercise native typed animation keys
         run: >-
           python tests/probe_animation_keyframes.py
