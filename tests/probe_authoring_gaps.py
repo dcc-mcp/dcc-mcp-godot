@@ -29,6 +29,42 @@ def free_port():
         return sock.getsockname()[1]
 
 
+# A loopback bridge connection is not a ready backend: the adapter publishes
+# these execution bits from its own monitor, so a tool call made immediately
+# after connect can be refused with -32002. Mirror the strict gate used by the
+# windowed preview lane instead of relying on an HTTP 200 alone.
+READY_BITS = ("dcc", "host_execution_bridge", "main_thread_executor")
+READY_TIMEOUT_SECS = 30.0
+
+
+def readiness_ready(report: dict) -> bool:
+    """Whether a /v1/readyz report has every host execution bit set."""
+    return isinstance(report, dict) and all(bool(report.get(bit)) for bit in READY_BITS)
+
+
+def readyz_url(mcp_url: str) -> str:
+    """Build the readiness endpoint from the MCP endpoint."""
+    return f"{mcp_url.rsplit('/mcp', 1)[0]}/v1/readyz"
+
+
+def wait_for_ready(mcp_url: str, timeout: float = READY_TIMEOUT_SECS) -> dict:
+    """Block until /v1/readyz reports every host execution bit ready."""
+    url = readyz_url(mcp_url)
+    deadline = time.monotonic() + timeout
+    report = {}
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                report = json.loads(response.read().decode("utf-8"))
+            if readiness_ready(report):
+                return report
+        except (urllib.error.URLError, OSError, ValueError):
+            # A 503 while the editor is still attaching is expected; keep polling.
+            report = {}
+        time.sleep(0.1)
+    raise AssertionError(f"backend not ready at {url}: {report}")
+
+
 def run(godot: str, out: Path) -> dict:
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -205,6 +241,11 @@ func undo(_arguments: Dictionary) -> Dictionary:
                 raise AssertionError("editor exited before bridge connection")
             time.sleep(0.1)
         check(bridge.get_bridge().is_connected(), "bridge connection")
+        # The editor attaching to the bridge is not enough: a tool call made
+        # before the adapter publishes all execution bits is refused with
+        # -32002 ("Backend is not ready yet"), which on CI failed this probe
+        # and cascaded into the skipped windowed-preview receipt.
+        check(readiness_ready(wait_for_ready(server.mcp_url)), "backend readiness synchronized")
 
         skills = [
             "godot-csg",
