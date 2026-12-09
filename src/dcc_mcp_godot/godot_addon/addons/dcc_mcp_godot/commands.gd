@@ -53,11 +53,18 @@ func _context_snapshot() -> Dictionary:
 	var documents: Array[String] = []
 	for path in EditorInterface.get_open_scenes():
 		documents.append(str(path))
+	var selection: Array[Dictionary] = []
+	for node in EditorInterface.get_selection().get_selected_nodes():
+		if not is_instance_valid(node):
+			continue
+		var node_path := str(root.get_path_to(node)) if root != null and root.is_ancestor_of(node) else str(node.get_path())
+		selection.append({"path": node_path, "name": node.name, "type": node.get_class()})
 	return {
 		"version": str(Engine.get_version_info().get("string", "unknown")),
 		"display_name": str(ProjectSettings.get_setting("application/config/name", "Unnamed Project")),
 		"scene": root.scene_file_path if root != null else "",
 		"documents": documents,
+		"selection": selection,
 	}
 
 

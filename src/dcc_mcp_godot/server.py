@@ -16,11 +16,16 @@ from .__version__ import __version__
 from .bridge import call_host, get_bridge, start_bridge, stop_bridge
 from .context import GodotContextMonitor, GodotContextPublisher
 from .dispatcher import GodotBridgeDispatcher
+from .domain_policy import resolve_excluded_domains
 from .export_jobs import configure_export_jobs, shutdown_export_jobs
 from .readiness import BridgeReadinessMonitor
+from .resources import register_godot_resources
 
 DEFAULT_PORT = 0
 _server: Optional["GodotMcpServer"] = None
+
+_STUB_POLICY_ENV = "DCC_MCP_GODOT_EXCLUDE_STUBS_FROM_TOOLS_LIST"
+_stub_policy_lock = threading.Lock()
 
 
 class GodotMcpServer(DccServerBase):
@@ -48,7 +53,11 @@ class GodotMcpServer(DccServerBase):
         adapter. Log and job paths use Core's documented process environment;
         see ``docs/server-configuration.md``. Construction does not start the
         bridge, host driver or MCP listener; call ``start`` explicitly.
+
+        Domain exclusion and progressive-stub visibility are resolved from
+        environment configuration; see ``domain_policy.py`` and the CLI.
         """
+        self._excluded_domains = resolve_excluded_domains()
         self._export_jobs_directory = (
             Path(
                 registry_dir
@@ -90,7 +99,22 @@ class GodotMcpServer(DccServerBase):
             checkpoint_path=checkpoint_path,
         )
         self._godot_options = options
-        super().__init__(options=options)
+        # Reduced tool surface is the default for tool-capped clients. Core
+        # resolves stub visibility from a per-DCC env var while building its
+        # config in DccServerBase.__init__, so set a default for that window
+        # only when the controller has not chosen a value explicitly, then
+        # restore the caller's environment before returning.
+        with _stub_policy_lock:
+            previous_stub_policy = os.environ.get(_STUB_POLICY_ENV)
+            if previous_stub_policy is None:
+                os.environ[_STUB_POLICY_ENV] = "1"
+            try:
+                super().__init__(options=options)
+            finally:
+                if previous_stub_policy is None:
+                    os.environ.pop(_STUB_POLICY_ENV, None)
+                else:
+                    os.environ[_STUB_POLICY_ENV] = previous_stub_policy
         self._readiness_binder = AdapterReadinessBinder(
             self,
             dcc_ready_probe=self._bridge_connected,
@@ -99,9 +123,11 @@ class GodotMcpServer(DccServerBase):
             self._readiness_binder,
             self._bridge_connected,
         )
+        self._godot_resources = register_godot_resources(self, call_host=call_host)
         self._context_publisher = GodotContextPublisher(
             call_host=call_host,
             publish=self.update_gateway_metadata,
+            on_snapshot=self._godot_resources.update_context,
         )
         self._context_monitor = GodotContextMonitor(
             self._context_publisher,
@@ -112,6 +138,37 @@ class GodotMcpServer(DccServerBase):
     def options(self) -> DccServerOptions:
         """Resolved, immutable construction options for launch controllers."""
         return self._godot_options
+
+    @property
+    def excluded_domains(self) -> frozenset[str]:
+        """Bundled domains excluded from this server's advertised tool surface."""
+        return self._excluded_domains
+
+    def surface_report(self) -> dict[str, Any]:
+        """Return a serializable summary of the resolved tool surface."""
+        from .domain_policy import surface_summary
+
+        return surface_summary(len(self.list_skills()), self._excluded_domains)
+
+    def register_builtin_actions(self, *args: Any, **kwargs: Any) -> None:
+        """Discover skills, blocking any domain excluded by policy."""
+        from .domain_policy import skill_name_for_domain
+
+        excluded_skills = {
+            skill_name_for_domain(domain)
+            for domain in self._excluded_domains
+            if skill_name_for_domain(domain)
+        }
+        if excluded_skills:
+
+            def _block_excluded(skill: Any) -> Any:
+                name = skill["name"] if isinstance(skill, dict) else getattr(skill, "name", "")
+                if name in excluded_skills:
+                    raise ValueError(f"Godot domain excluded by policy: {name}")
+                return skill
+
+            self.set_skill_load_transform(_block_excluded)
+        super().register_builtin_actions(*args, **kwargs)
 
     def start(self, **kwargs: Any) -> Any:
         export_configured = False

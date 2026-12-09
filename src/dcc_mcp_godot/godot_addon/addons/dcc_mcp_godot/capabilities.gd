@@ -91,6 +91,8 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"execute_editor_script": return _execute_editor_script(params)
 		"clear_output": _messages.clear(); return {"cleared": true}
 		"get_signals": return _get_signals(params)
+		"get_editor_selection": return _get_editor_selection()
+		"set_editor_selection": return _set_editor_selection(params)
 		"reload_plugin": return _reload_plugin()
 		"reload_project": return _reload_project()
 		"get_input_actions": return _get_input_actions(params)
@@ -1010,6 +1012,42 @@ func _get_signals(params: Dictionary) -> Dictionary:
 			connections.append({"target": str(callable.get_object().get_path()) if callable.get_object() is Node else str(callable.get_object()), "method": callable.get_method(), "flags": item.flags})
 		signals.append({"name": info.name, "arguments": info.args, "connections": connections})
 	return {"node_path": str(node.get_path()), "signals": signals}
+
+
+func _get_editor_selection() -> Dictionary:
+	var root := EditorInterface.get_edited_scene_root()
+	var selected_nodes := EditorInterface.get_selection().get_selected_nodes()
+	var entries: Array[Dictionary] = []
+	for node in selected_nodes:
+		if not is_instance_valid(node):
+			continue
+		var node_path := ""
+		if root != null and root.is_ancestor_of(node):
+			node_path = str(root.get_path_to(node))
+		else:
+			node_path = str(node.get_path())
+		entries.append({"path": node_path, "name": node.name, "type": node.get_class()})
+	return {"count": entries.size(), "selected": entries}
+
+
+func _set_editor_selection(params: Dictionary) -> Dictionary:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return _error("No scene is open")
+	var raw_paths = params.get("node_paths", [])
+	if not raw_paths is Array or raw_paths.is_empty():
+		return _error("node_paths must be a non-empty array of node paths")
+	var nodes: Array[Node] = []
+	for raw in raw_paths:
+		var node_path := str(raw)
+		if node_path.is_empty() or ".." in node_path:
+			return _error("Invalid node path in selection: %s" % node_path)
+		var node := root.get_node_or_null(NodePath(node_path))
+		if node == null:
+			return _error("Node not found in edited scene: %s" % node_path)
+		nodes.append(node)
+	EditorInterface.get_selection().set_selected_nodes(nodes)
+	return {"count": nodes.size(), "selected": _get_editor_selection().get("selected", [])}
 
 
 func _reload_plugin() -> Dictionary:

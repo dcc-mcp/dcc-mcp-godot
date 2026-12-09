@@ -1,0 +1,195 @@
+"""Read-only ``godot://`` MCP resources for cheap editor state queries.
+
+These resources do not consume the MCP tool budget. They reuse the existing
+editor context snapshot and the same host reads the read-only tools use; they
+never duplicate rendering or mutation logic. All hosts calls are read-only.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable, Mapping
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+GODOT_RESOURCE_SCHEME = "godot"
+GODOT_RESOURCE_PREFIX = f"{GODOT_RESOURCE_SCHEME}://"
+JSON_MIME = "application/json"
+
+# Every URI this provider serves. Registered as a bare scheme so clients can
+# discover them through ``resources/list``; an unknown path is answered with an
+# explicit error instead of an empty success.
+EDITOR_STATE_URI = "godot://editor/state"
+SCENE_TREE_URI = "godot://scene/tree"
+NODE_PROPERTIES_URI = "godot://node/properties"
+PROJECT_INFO_URI = "godot://project/info"
+SELECTION_URI = "godot://editor/selection"
+
+RESOURCE_DESCRIPTIONS: dict[str, str] = {
+    EDITOR_STATE_URI: (
+        "Live Godot editor state: engine version, project name, edited scene, "
+        "open documents, and selected nodes."
+    ),
+    SCENE_TREE_URI: "Hierarchy of the edited Godot scene (read-only).",
+    NODE_PROPERTIES_URI: (
+        "Stored and editable properties of the selected (or requested) scene node."
+    ),
+    PROJECT_INFO_URI: (
+        "Godot project metadata: name, path, engine version, main and current "
+        "scene, viewport, and autoloads."
+    ),
+    SELECTION_URI: "Nodes currently selected in the Godot editor scene tree.",
+}
+
+# The editor state resource reuses the exact snapshot published to gateway
+# metadata; this is the same shape GodotContextPublisher already consumes.
+_CONTEXT_FIELDS = ("version", "display_name", "scene", "documents", "selection")
+
+
+def _json_text(payload: Mapping[str, Any]) -> dict[str, str]:
+    return {"mimeType": JSON_MIME, "text": json.dumps(payload, sort_keys=True)}
+
+
+def _error_text(uri: str, reason: str) -> dict[str, str]:
+    return _json_text({"error": reason, "uri": uri, "ok": False})
+
+
+def _state_from_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Project only the documented editor-state fields from a context snapshot."""
+    state: dict[str, Any] = {}
+    for field in _CONTEXT_FIELDS:
+        fallback: Any = [] if field == "documents" else ""
+        state[field] = snapshot.get(field, fallback)
+    return state
+
+
+class GodotResourceProvider:
+    """Callable resource producer installed through ``server.resources()``.
+
+    ``call_host`` is the same adapter-to-editor bridge used by the read-only
+    tools. The provider is intentionally synchronous: core invokes producers
+    on a worker thread, and the bridge enforces its own timeouts.
+    """
+
+    def __init__(self, call_host: Callable[[str, dict[str, Any] | None], Any]) -> None:
+        self._call_host = call_host
+        self._last_context: dict[str, Any] = {}
+
+    def update_context(self, snapshot: Mapping[str, Any]) -> None:
+        """Cache the latest editor context snapshot for ``godot://editor/state``."""
+        if isinstance(snapshot, Mapping):
+            self._last_context = dict(snapshot)
+
+    def list_resources(self) -> list[dict[str, str]]:
+        """Return stable ``resources/list`` metadata for the Godot resources."""
+        return [
+            {
+                "uri": uri,
+                "name": uri.rsplit("/", 1)[-1].replace("-", " ").title(),
+                "description": RESOURCE_DESCRIPTIONS[uri],
+                "mimeType": JSON_MIME,
+            }
+            for uri in sorted(RESOURCE_DESCRIPTIONS)
+        ]
+
+    def _editor_state(self, uri: str) -> dict[str, str]:
+        snapshot = dict(self._last_context)
+        if snapshot:
+            state = _state_from_snapshot(snapshot)
+            state["source"] = "context-snapshot"
+            return _json_text(state)
+        try:
+            snapshot = self._call_host("context.snapshot", {}) or {}
+        except Exception as exc:
+            logger.debug("godot://editor/state host read failed: %s", exc)
+            return _error_text(uri, "editor-unavailable")
+        if not isinstance(snapshot, Mapping) or not str(snapshot.get("version", "")).strip():
+            return _error_text(uri, "no-editor-context")
+        state = _state_from_snapshot(snapshot)
+        state["source"] = "live-read"
+        self.update_context(snapshot)
+        return _json_text(state)
+
+    def _selection(self, uri: str) -> dict[str, str]:
+        try:
+            result = self._call_host("capability.get_editor_selection", {}) or {}
+        except Exception as exc:
+            logger.debug("godot://editor/selection host read failed: %s", exc)
+            return _error_text(uri, "editor-unavailable")
+        return _json_text({"ok": True, "uri": uri, "selection": result})
+
+    def _scene_tree(self, uri: str) -> dict[str, str]:
+        try:
+            result = self._call_host("capability.get_scene_tree", {}) or {}
+        except Exception as exc:
+            logger.debug("godot://scene/tree host read failed: %s", exc)
+            return _error_text(uri, "editor-unavailable")
+        return _json_text({"ok": True, "uri": uri, **result})
+
+    def _project_info(self, uri: str) -> dict[str, str]:
+        try:
+            result = self._call_host("capability.get_project_info", {}) or {}
+        except Exception as exc:
+            logger.debug("godot://project/info host read failed: %s", exc)
+            return _error_text(uri, "editor-unavailable")
+        return _json_text({"ok": True, "uri": uri, **result})
+
+    def _node_properties(self, uri: str) -> dict[str, str]:
+        # Without a node path this resource describes the current selection.
+        # The read-only tool accepts the same node_path field.
+        try:
+            selection = self._call_host("capability.get_editor_selection", {}) or {}
+            nodes = selection.get("selected", []) if isinstance(selection, Mapping) else []
+            first = nodes[0] if nodes and isinstance(nodes[0], Mapping) else {}
+            node_path = str(first.get("path", "."))
+            result = (
+                self._call_host("capability.get_node_properties", {"node_path": node_path}) or {}
+            )
+        except Exception as exc:
+            logger.debug("godot://node/properties host read failed: %s", exc)
+            return _error_text(uri, "editor-unavailable")
+        return _json_text({"ok": True, "uri": uri, "node_path": node_path, **result})
+
+    def _read(self, uri: str) -> dict[str, str]:
+        handlers: dict[str, Callable[[str], dict[str, str]]] = {
+            EDITOR_STATE_URI: self._editor_state,
+            SCENE_TREE_URI: self._scene_tree,
+            NODE_PROPERTIES_URI: self._node_properties,
+            PROJECT_INFO_URI: self._project_info,
+            SELECTION_URI: self._selection,
+        }
+        handler = handlers.get(uri)
+        if handler is None:
+            return _error_text(uri, "unknown-resource")
+        return handler(uri)
+
+    def __call__(self, uri: str) -> dict[str, str]:
+        """Return the resource body for one ``godot://`` URI."""
+        return self._read(str(uri))
+
+
+def register_godot_resources(
+    server: Any,
+    *,
+    call_host: Callable[[str, dict[str, Any] | None], Any],
+) -> GodotResourceProvider:
+    """Register the read-only Godot resources on *server*."""
+    provider = GodotResourceProvider(call_host)
+    server.resources().register_producer(GODOT_RESOURCE_PREFIX, provider)
+    return provider
+
+
+__all__ = [
+    "EDITOR_STATE_URI",
+    "GODOT_RESOURCE_PREFIX",
+    "GODOT_RESOURCE_SCHEME",
+    "NODE_PROPERTIES_URI",
+    "PROJECT_INFO_URI",
+    "RESOURCE_DESCRIPTIONS",
+    "SCENE_TREE_URI",
+    "SELECTION_URI",
+    "GodotResourceProvider",
+    "register_godot_resources",
+]

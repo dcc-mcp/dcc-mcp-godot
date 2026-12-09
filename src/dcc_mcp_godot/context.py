@@ -18,13 +18,17 @@ class GodotContextPublisher:
         *,
         call_host: Callable[[str], Mapping[str, Any]],
         publish: Callable[..., bool],
+        on_snapshot: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         self._call_host = call_host
         self._publish = publish
+        self._on_snapshot = on_snapshot
 
     def refresh(self) -> bool:
         """Publish the latest Godot project and edited-scene context."""
         snapshot = self._call_host("context.snapshot")
+        if self._on_snapshot is not None:
+            self._on_snapshot(snapshot)
         version = snapshot.get("version")
         display_name = snapshot.get("display_name")
         scene = snapshot.get("scene")

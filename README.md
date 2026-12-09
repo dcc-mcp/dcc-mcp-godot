@@ -53,6 +53,8 @@ Re-run the generator after changing the catalog.
 <!-- dcc-mcp-coverage-pointer:end -->
 
 For embedded controllers, see [Server configuration](docs/server-configuration.md).
+For the reduced always-loaded tool surface, domain exclusion, and read-only
+`godot://` resources, see [Tool surface](docs/tool-surface.md).
 For imported PNG assignment to UI nodes, see [UI textures](docs/ui-texture.md).
 For offscreen scene rendering, its inputs and outputs, and the per-platform support
 matrix, see [Scene previews](docs/scene-preview.md).
@@ -161,6 +163,8 @@ to the loopback bridge at `ws://127.0.0.1:3847`; override the bridge port with
 `DCC_MCP_GODOT_BRIDGE_PORT` before starting both processes.
 
 For embedded controllers, see [Server configuration](docs/server-configuration.md).
+For the reduced always-loaded tool surface, domain exclusion, and read-only
+`godot://` resources, see [Tool surface](docs/tool-surface.md).
 For imported PNG assignment to UI nodes, see [UI textures](docs/ui-texture.md).
 For offscreen scene rendering, its inputs and outputs, and the per-platform support
 matrix, see [Scene previews](docs/scene-preview.md).
