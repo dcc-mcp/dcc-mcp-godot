@@ -14,9 +14,11 @@ on a throwaway Xvfb display (or a real Windows desktop) and:
   through a project setting) and asserts the live canvas transform is byte-for-
   byte identical before and after the failed call, proving pan/zoom restore.
 
-Once the host reports ready, a rejected capture call or a missing PNG is a
-real regression: it is recorded as measured+failed so CI goes red, never as a
-skip. Only a host that never becomes ready is recorded as not measured.
+Once the host reports ready, any error — a rejected capture, a missing PNG,
+an unreadable canvas, or a missing response field — is a real regression:
+it is recorded as measured+failed so CI goes red, never as a skip. Only a
+host that never becomes ready is recorded as not measured. Target bounds are
+measured from the decoded PNG pixels, not inferred from the request geometry.
 
 The probe writes a machine-readable receipt and a summary. Exit codes mirror
 the existing windowed preview lane: ``0`` measured and passed, ``1`` measured
@@ -52,6 +54,10 @@ TARGET_POSITION = [5000, 5000]
 TARGET_SIZE = [240, 120]
 TARGET_PARENT_ROTATION = 0.5235987755982988  # 30 degrees, in radians
 FILL = 0.8
+# A themed, zero-offset full-rect Control under a Node2D. It draws its own size
+# with a color inherited from an ancestor theme, so both the inherited-theme
+# chain and the local-size fix must hold for green pixels to reach the PNG.
+THEMED_TARGET_COLOR = (0, 255, 0)
 XVFB_SERVER_ARGS = "-screen 0 1920x1080x24 -ac +extension GLX +render -noreset"
 
 EXIT_MEASURED_PASS = 0
@@ -90,6 +96,50 @@ func run(_arguments: Dictionary) -> Dictionary:
 """  # noqa: E501
 
 
+# A custom-draw Control that paints its own `size` with a color inherited from
+# an ancestor Theme. Without the rebuilt theme chain the color falls back to
+# black; without the size fix a full-rect copy collapses to 0x0. Either bug
+# leaves the target invisible, so the green-pixel check exercises both fixes.
+THEMED_DRAW_SCRIPT = """@tool
+extends Control
+func _draw() -> void:
+\tdraw_rect(Rect2(Vector2.ZERO, size), get_theme_color("target_color", "CaptureTarget"), true)
+"""  # noqa: E501
+
+# Builds a themed, zero-offset full-rect target under the edited scene root.
+# The ancestor Theme is installed on a Control parent; the draw script is
+# loaded from the path written by create_script.
+THEMED_FIXTURE_SCRIPT = """@tool
+extends RefCounted
+func run(_arguments: Dictionary) -> Dictionary:
+\tvar root := EditorInterface.get_edited_scene_root()
+\tif root == null:
+\t\treturn {"ok": false, "error": "no edited scene"}
+\tvar draw_script = load("res://themed_draw.gd")
+\tif not draw_script is Script:
+\t\treturn {"ok": false, "error": "draw script did not load"}
+\tvar themed := Control.new()
+\tthemed.name = "ThemedAncestor"
+\tthemed.set_anchors_preset(Control.PRESET_FULL_RECT)
+\tthemed.set_offsets_preset(Control.PRESET_FULL_RECT)
+\tthemed.size = Vector2(240.0, 120.0)
+\tvar theme := Theme.new()
+\ttheme.set_color("target_color", "CaptureTarget", Color(0.0, 1.0, 0.0, 1.0))
+\tthemed.theme = theme
+\tvar target = draw_script.new()
+\ttarget.name = "ThemedTarget"
+\ttarget.set_anchors_preset(Control.PRESET_FULL_RECT)
+\ttarget.set_offsets_preset(Control.PRESET_FULL_RECT)
+\ttarget.size = Vector2(240.0, 120.0)
+\tthemed.add_child(target)
+\ttarget.owner = root
+\tthemed.owner = root
+\troot.add_child(themed)
+\tvar inherited = target.get_theme_color("target_color", "CaptureTarget")
+\treturn {"ok": true, "path": str(target.get_path()), "size": [target.size.x, target.size.y], "color": [inherited.r, inherited.g, inherited.b]}
+"""  # noqa: E501
+
+
 def _editor_command(godot: Path, project: Path, driver: str, wrap_xvfb: bool) -> list[str]:
     command = [
         str(godot),
@@ -119,6 +169,42 @@ def _load_png_center(path: Path) -> tuple[tuple[int, int, int], int, int]:
     with Image.open(path) as image:
         rgb = image.convert("RGB")
         return rgb.getpixel((rgb.width // 2, rgb.height // 2)), rgb.width, rgb.height
+
+
+def _measure_target_extents(path: Path, color: tuple[int, int, int]) -> dict[str, Any]:
+    """Measure the target's rendered pixel bounds in the decoded PNG.
+
+    The reframe transform published by the host is computed from the probe's
+    own inputs, so it cannot detect a host that renders the target at the wrong
+    scale or clips it. Scanning the actual pixels for the solid target color
+    makes the bounds assertion depend on output, not on inputs.
+    """
+    from PIL import Image
+
+    with Image.open(path) as image:
+        rgb = image.convert("RGB")
+        width, height = rgb.size
+        pixels = rgb.load()
+        left = top = width * height
+        right = bottom = -1
+        count = 0
+        for y in range(height):
+            for x in range(width):
+                if pixels[x, y] == color:
+                    count += 1
+                    left = min(left, x)
+                    top = min(top, y)
+                    right = max(right, x)
+                    bottom = max(bottom, y)
+        if count == 0:
+            return {"found": False, "count": 0, "frame": [width, height]}
+        return {
+            "found": True,
+            "count": count,
+            "bounds": [left, top, right + 1, bottom + 1],
+            "center": [(left + right + 1) / 2.0, (top + bottom + 1) / 2.0],
+            "frame": [width, height],
+        }
 
 
 def _projected_bounds(payload: dict[str, Any]) -> dict[str, Any]:
@@ -177,6 +263,7 @@ def probe(
             "target_position": TARGET_POSITION,
             "target_size": TARGET_SIZE,
             "target_color": list(TARGET_COLOR),
+            "themed_target_color": list(THEMED_TARGET_COLOR),
             "driver": driver,
         },
         "failures": [],
@@ -201,6 +288,7 @@ def probe(
     server.start(install_atexit_hook=False)
     editor: subprocess.Popen[str] | None = None
     log_stream: Any = None
+    ready = False
     try:
         mcp_url = server.mcp_url
         if not mcp_url:
@@ -248,6 +336,10 @@ def probe(
         if not loaded["ok"]:
             raise NotMeasured("skill_not_loaded", loaded["error"])
         receipt["readiness"] = preview_probe._wait_for_ready(mcp_url)
+        # Every step after readiness is a real regression if it fails, not an
+        # unavailable-device skip. Exceptions after this point are recorded as
+        # measured+failed (exit 1); only pre-ready failures are NotMeasured.
+        ready = True
 
         tools = {
             name: resolve(mcp_url, name)
@@ -295,6 +387,29 @@ def probe(
         )
         if not added["ok"]:
             raise NotMeasured("fixture_failed", added["error"])
+        # Build the themed target through a fixture script: a Theme resource and
+        # a custom draw script cannot be expressed in the JSON tool payloads.
+        call(
+            mcp_url,
+            tools["create_script"],
+            {"path": "res://themed_draw.gd", "source": THEMED_DRAW_SCRIPT},
+        )
+        call(
+            mcp_url,
+            tools["create_script"],
+            {"path": "res://themed_fixture.gd", "source": THEMED_FIXTURE_SCRIPT},
+        )
+        themed_result = call(
+            mcp_url,
+            tools["execute_editor_script"],
+            {"path": "res://themed_fixture.gd", "method": "run"},
+        )
+        if not themed_result["ok"]:
+            raise NotMeasured("themed_fixture_failed", themed_result["error"])
+        themed_info = themed_result["payload"]["context"]["result"]
+        if not themed_info.get("ok"):
+            raise NotMeasured("themed_fixture_failed", str(themed_info.get("error")))
+        themed_path = themed_info["path"]
         call(mcp_url, tools["save_scene"])
         call(
             mcp_url,
@@ -343,12 +458,14 @@ def probe(
             receipt["success"] = {"capture_output_missing": str(png)}
             return receipt
         center, width, height = _load_png_center(png)
-        bounds = _projected_bounds(payload)
+        expected = _projected_bounds(payload)
+        measured = _measure_target_extents(png, TARGET_COLOR)
         receipt["success"] = {
             "capture": payload.get("capture"),
             "frame_size": [width, height],
             "center_pixel": list(center),
-            "bounds": bounds,
+            "expected_bounds": expected,
+            "measured_extents": measured,
             "viewport_restored": payload.get("viewport_restored"),
         }
         if center != TARGET_COLOR:
@@ -357,15 +474,86 @@ def probe(
             )
         if (width, height) != (WIDTH, HEIGHT):
             receipt["failures"].append(f"unexpected frame size {(width, height)}")
-        left, top, right, bottom = bounds["bounds"]
-        frame_w, frame_h = bounds["frame"]
-        if left < -1e-3 or top < -1e-3 or right > frame_w + 1e-3 or bottom > frame_h + 1e-3:
-            receipt["failures"].append(f"reframed target bounds outside frame: {bounds}")
-        if (
-            max(abs(a - b) for a, b in zip(bounds["projected_center"], bounds["frame_center"]))
-            > 1e-3
-        ):
-            receipt["failures"].append(f"target not centered: {bounds}")
+        # Assert against pixels actually rendered, not the host's own computed
+        # transform. A target drawn at the wrong scale or clipped would still
+        # pass the old input-only checks; measured extents catch it.
+        if not measured["found"]:
+            receipt["failures"].append(f"no target pixels found in PNG: {TARGET_COLOR}")
+        else:
+            tolerance = 4  # antialiasing on the rotated rectangle's edges
+            got = measured["bounds"]
+            exp = expected["bounds"]
+            if max(abs(a - b) for a, b in zip(got, exp)) > tolerance:
+                receipt["failures"].append(
+                    f"rendered target bounds {got} differ from expected {exp} beyond {tolerance}px"
+                )
+            frame_center = [width / 2.0, height / 2.0]
+            if max(abs(a - b) for a, b in zip(measured["center"], frame_center)) > tolerance:
+                receipt["failures"].append(
+                    f"target not centered: measured center {measured['center']} "
+                    f"vs frame center {frame_center}"
+                )
+            left, top, right, bottom = got
+            if (
+                left < -tolerance
+                or top < -tolerance
+                or right > width + tolerance
+                or bottom > height + tolerance
+            ):
+                receipt["failures"].append(
+                    f"rendered target bounds outside frame (clipped): {got} in {[width, height]}"
+                )
+
+        # Theme + size fidelity: a full-rect zero-offset control whose draw
+        # color comes from an ancestor Theme. If the copy loses the inherited
+        # theme (renders black) or collapses to 0x0, no green pixel appears.
+        themed_capture = call(
+            mcp_url,
+            tools["capture_target_screenshot"],
+            {
+                "node_path": themed_path,
+                "path": "res://captures/target/themed.png",
+                "mode": "2d",
+                "width": WIDTH,
+                "height": HEIGHT,
+            },
+        )
+        themed_png = project / "captures" / "target" / "themed.png"
+        themed_verdict: dict[str, Any] = {"capture_ok": themed_capture["ok"]}
+        if not themed_capture["ok"]:
+            receipt["failures"].append(
+                f"themed capture rejected after host ready: {themed_capture['error']}"
+            )
+        elif not themed_png.is_file():
+            receipt["failures"].append("themed capture produced no PNG after host ready")
+        else:
+            themed_center, _, _ = _load_png_center(themed_png)
+            themed_extents = _measure_target_extents(themed_png, THEMED_TARGET_COLOR)
+            themed_verdict.update({"center_pixel": list(themed_center), "extents": themed_extents})
+            if themed_center != THEMED_TARGET_COLOR:
+                receipt["failures"].append(
+                    f"themed target lost inherited theme or size: center "
+                    f"{themed_center}, expected {THEMED_TARGET_COLOR}"
+                )
+            if not themed_extents["found"]:
+                receipt["failures"].append(
+                    "no themed target pixels in PNG (theme/size not preserved)"
+                )
+            else:
+                themed_expected = _projected_bounds(themed_capture["payload"]["context"])
+                themed_verdict["expected_bounds"] = themed_expected
+                if (
+                    max(
+                        abs(a - b)
+                        for a, b in zip(themed_extents["bounds"], themed_expected["bounds"])
+                    )
+                    > 4
+                ):
+                    receipt["failures"].append(
+                        f"themed target bounds {themed_extents['bounds']} differ from "
+                        f"expected {themed_expected['bounds']}"
+                    )
+        receipt["themed"] = themed_verdict
 
         # Failure path: trigger AFTER the editor canvas was reframed and prove
         # the live viewport transform was restored.
@@ -397,6 +585,27 @@ def probe(
 
         receipt["verdict"]["passed"] = not receipt["failures"]
         return receipt
+    except NotMeasured as error:
+        # A rejected canvas read or an unavailable device AFTER readyz reported
+        # the host ready is a regression, not a skip. Keep the receipt (with any
+        # pixel failures already recorded), mark it measured, and fail CI. Only
+        # pre-ready errors are genuine not-measured skips.
+        if ready:
+            receipt["measured"] = True
+            receipt["failures"].append(f"host error after ready ({error.reason}): {error.detail}")
+            receipt["verdict"]["passed"] = False
+            return receipt
+        raise
+    except Exception:
+        # Missing payload fields and other harness faults after readiness are
+        # also real regressions. Preserve the receipt and fail closed instead
+        # of letting main() classify them as a not-measured skip (exit 2).
+        if ready:
+            receipt["measured"] = True
+            receipt["failures"].append(f"probe error after ready: {traceback.format_exc(limit=12)}")
+            receipt["verdict"]["passed"] = False
+            return receipt
+        raise
     finally:
         if editor is not None:
             editor.terminate()
@@ -419,6 +628,7 @@ def _summary(receipt: dict[str, Any]) -> str:
     verdict = "PASS" if receipt["verdict"]["passed"] else "FAIL"
     success = receipt.get("success", {})
     failure = receipt.get("failure", {})
+    themed = receipt.get("themed", {})
     lines = [
         "# Windowed target capture",
         "",
@@ -428,7 +638,9 @@ def _summary(receipt: dict[str, Any]) -> str:
         "| --- | --- |",
         f"| Center pixel | `{success.get('center_pixel', 'n/a')}` |",
         f"| Frame size | `{success.get('frame_size', 'n/a')}` |",
-        f"| Target bounds | `{success.get('bounds', {}).get('bounds', 'n/a')}` |",
+        f"| Expected bounds | `{success.get('expected_bounds', {}).get('bounds', 'n/a')}` |",
+        f"| Measured pixel bounds | `{success.get('measured_extents', {}).get('bounds', 'n/a')}` |",
+        f"| Themed target center pixel | `{themed.get('center_pixel', 'n/a')}` |",
         f"| Canvas restored after failure | `{failure.get('restored', 'n/a')}` |",
     ]
     if receipt["failures"]:

@@ -1209,6 +1209,12 @@ def run_smoke(godot: Path, *, capacity_only: bool = False, windowed: bool = Fals
                     )
                 except RuntimeError as error:
                     message = str(error).lower()
+                    # The viewport allowance is for --headless only. A windowed
+                    # host is expected to produce a real capture, so swallowing
+                    # a viewport error there would let the smoke pass without
+                    # any targeted capture evidence.
+                    if windowed:
+                        raise
                     if "viewport" not in message and "windowed godot host" not in message:
                         raise
                     # Under --headless the host refuses this capability by design:

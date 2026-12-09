@@ -1212,9 +1212,42 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 		var holder := Node2D.new()
 		viewport.add_child(holder)
 		holder.set_global_transform((target as Control).get_global_transform())
-		holder.add_child(copy)
+		# A Control under a Node2D loses the ancestor chain that carried its
+		# inherited theme items. Rebuild that chain: every ancestor Control's
+		# Theme is installed on a lightweight stand-in, from outermost to
+		# innermost, and the copy is parented at the end. Godot resolves theme
+		# items nearest-first, so the target's own Theme and theme overrides
+		# stay the highest-precedence source exactly as in the edited scene.
+		var source_control := target as Control
+		var local_size := source_control.size
+		var theme_parent: Node = holder
+		var ancestors: Array[Node] = []
+		var ancestor := source_control.get_parent()
+		# Godot propagates a Control's theme only through an unbroken chain of
+		# Control parents; a non-Control (e.g. a rotated Node2D) stops it. Walk
+		# only that contiguous chain so the copy inherits exactly what the source
+		# did, no more (a theme below a Node2D never reached the source).
+		while ancestor is Control:
+			if (ancestor as Control).theme != null:
+				ancestors.push_front(ancestor)
+			ancestor = ancestor.get_parent()
+		for ancestor_control in ancestors:
+			var theme_standin := Control.new()
+			theme_standin.theme = (ancestor_control as Control).theme
+			theme_parent.add_child(theme_standin)
+			theme_parent = theme_standin
+		theme_parent.add_child(copy)
 		var copy_control := copy as Control
+		# Reparenting to a zero-sized anchorable rect (the Node2D branch) makes
+		# Godot recompute a full-rect control's anchored size to 0x0. Normalize
+		# anchors to zero and restore the source's local size explicitly so the
+		# copy keeps its dimensions while the holder keeps the full transform.
+		copy_control.anchor_left = 0.0
+		copy_control.anchor_top = 0.0
+		copy_control.anchor_right = 0.0
+		copy_control.anchor_bottom = 0.0
 		copy_control.position = Vector2.ZERO
+		copy_control.size = local_size
 		copy_control.rotation = 0.0
 		copy_control.scale = Vector2.ONE
 		copy_control.pivot_offset = Vector2.ZERO

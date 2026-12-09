@@ -1,0 +1,68 @@
+"""Functional tests for measured pixel bounds in the windowed target probe.
+
+The probe used to assert target framing from transform values it computed from
+its own inputs, which could never fail. These tests drive the pixel-measurement
+helper with rendered images so a wrong-scale or clipped target is detected.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+from PIL import Image
+
+ROOT = Path(__file__).parents[1]
+
+
+def _probe_module():
+    spec = importlib.util.spec_from_file_location(
+        "dcc_mcp_godot_target_probe_extents",
+        ROOT / "tests" / "probe_windowed_target_capture.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _png(path: Path, rect: tuple[int, int, int, int], size=(64, 48)) -> None:
+    image = Image.new("RGB", size, (0, 0, 0))
+    pixels = image.load()
+    for y in range(rect[1], rect[3]):
+        for x in range(rect[0], rect[2]):
+            pixels[x, y] = (255, 0, 0)
+    image.save(path)
+
+
+def test_measured_extents_match_the_rendered_target(tmp_path: Path) -> None:
+    module = _probe_module()
+    png = tmp_path / "target.png"
+    _png(png, (12, 8, 30, 20))
+    measured = module._measure_target_extents(png, (255, 0, 0))
+    assert measured["found"] is True
+    assert measured["bounds"] == [12, 8, 30, 20]
+    assert measured["center"] == [21.0, 14.0]
+    assert measured["frame"] == [64, 48]
+
+
+def test_measured_extents_detect_wrong_scale_and_clipping(tmp_path: Path) -> None:
+    module = _probe_module()
+    # A target drawn at twice the intended size around the same center has the
+    # same center pixel but different extents, so an input-only check misses it.
+    png = tmp_path / "too_big.png"
+    _png(png, (6, 4, 36, 24))
+    measured = module._measure_target_extents(png, (255, 0, 0))
+    assert measured["bounds"] == [6, 4, 36, 24]
+    expected_bounds = [12, 8, 30, 20]
+    tolerance = 4
+    assert max(abs(a - b) for a, b in zip(measured["bounds"], expected_bounds)) > tolerance
+
+
+def test_measured_extents_report_missing_target(tmp_path: Path) -> None:
+    module = _probe_module()
+    png = tmp_path / "empty.png"
+    _png(png, (0, 0, 0, 0))  # no red pixels
+    measured = module._measure_target_extents(png, (255, 0, 0))
+    assert measured["found"] is False
+    assert measured["count"] == 0

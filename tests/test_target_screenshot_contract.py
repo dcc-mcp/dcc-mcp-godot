@@ -250,6 +250,34 @@ def test_offscreen_copy_preserves_the_full_transform() -> None:
     assert "copy_control.pivot_offset = Vector2.ZERO" in setup
 
 
+def test_offscreen_copy_preserves_inherited_theme_and_local_size() -> None:
+    # Regression: reparenting a Control under the Node2D holder drops its
+    # ancestor theme chain (theme items fall back to the default theme) and
+    # recomputes a full-rect control's anchored size to 0x0. The copy must
+    # rebuild the ancestor theme chain and restore the source's local size.
+    setup = _func(_capabilities(), "_capture_target_screenshot(", "_target_bounds")
+    # Ancestor themes are replayed onto lightweight stand-ins, outermost first.
+    # Only the contiguous Control chain is replayed: Godot's theme inheritance
+    # stops at a non-Control (e.g. a rotated Node2D), so crossing that boundary
+    # would invent inheritance the source never had.
+    assert "var ancestors: Array[Node] = []" in setup
+    assert "while ancestor is Control:" in setup
+    assert "ancestors.push_front(ancestor)" in setup
+    assert "theme_standin.theme = (ancestor_control as Control).theme" in setup
+    assert "theme_parent.add_child(theme_standin)" in setup
+    assert "theme_parent.add_child(copy)" in setup
+    # The target's own Theme and overrides stay on the duplicate (default
+    # duplicate behaviour) at higher precedence than the rebuilt chain.
+    assert "var local_size := source_control.size" in setup
+    # Anchors are normalized before restoring the original local size.
+    assert "copy_control.anchor_left = 0.0" in setup
+    assert "copy_control.anchor_right = 0.0" in setup
+    assert "copy_control.size = local_size" in setup
+    assert setup.index("copy_control.anchor_right = 0.0") < setup.index(
+        "copy_control.size = local_size"
+    )
+
+
 def test_windowed_probe_uses_a_rotated_non_square_target() -> None:
     probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
     assert "TARGET_PARENT_ROTATION" in probe
@@ -276,6 +304,25 @@ def test_post_ready_capture_errors_fail_ci_instead_of_skipping() -> None:
     # main() maps to EXIT_MEASURED_FAIL (1) and the gate turns into a red job.
     assert body.count('receipt["failures"].append(') >= 2
     assert 'receipt["verdict"]["passed"] = False' in body
+
+
+def test_post_ready_exceptions_fail_ci_instead_of_skipping() -> None:
+    # A canvas read error or a missing payload field reaches the generic
+    # exception handlers. After readiness these must be recorded as
+    # measured+failed (exit 1), preserving any pixel failures already in the
+    # receipt, rather than propagating to main() as a not-measured skip (exit 2).
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    assert "ready = False" in probe
+    assert "ready = True" in probe
+    handlers = probe.split("except NotMeasured as error:", 1)[1]
+    assert "if ready:" in handlers
+    assert 'receipt["measured"] = True' in handlers
+    assert 'receipt["failures"].append(' in handlers
+    assert 'receipt["verdict"]["passed"] = False' in handlers
+    # Both the NotMeasured and generic handlers guard on ready, then re-raise
+    # only when the host was never ready.
+    assert handlers.count("if ready:") >= 2
+    assert "raise\n" in handlers
 
 
 def test_result_publishes_original_canvas_transform() -> None:
@@ -376,13 +423,34 @@ def test_windowed_probe_verifies_target_pixels_and_bounds() -> None:
     assert "TARGET_COLOR = (255, 0, 0)" in probe
     assert "_load_png_center(png)" in probe
     assert "center != TARGET_COLOR" in probe
-    # The target's projected bounds must fit inside the captured frame.
-    assert "def _projected_bounds(" in probe
-    assert 'bounds["frame"]' in probe
-    assert "right > frame_w + 1e-3" in probe
-    assert "target not centered" in probe
+    # Bounds are measured from actual target pixels in the decoded PNG, not
+    # inferred from the host's own computed transform (which cannot fail).
+    assert "def _measure_target_extents(" in probe
+    assert "pixels[x, y] == color" in probe
+    assert "measured = _measure_target_extents(png, TARGET_COLOR)" in probe
+    assert "expected = _projected_bounds(payload)" in probe
+    assert 'measured["bounds"]' in probe
+    assert 'if not measured["found"]:' in probe
+    assert "rendered target bounds" in probe
     # The lane renders into a real offscreen viewport at an explicit size.
     assert '"width": WIDTH' in probe and '"height": HEIGHT' in probe
+
+
+def test_windowed_probe_checks_inherited_theme_and_size() -> None:
+    # A full-rect zero-offset Control under a Node2D loses its ancestor theme
+    # and collapses to 0x0 without the offscreen-copy fixes. The windowed lane
+    # must render a themed custom-draw target and verify its pixels.
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    assert "THEMED_TARGET_COLOR = (0, 255, 0)" in probe
+    assert "THEMED_DRAW_SCRIPT" in probe
+    assert 'get_theme_color("target_color", "CaptureTarget")' in probe
+    assert "set_anchors_preset(Control.PRESET_FULL_RECT)" in probe
+    assert "set_offsets_preset(Control.PRESET_FULL_RECT)" in probe
+    assert "var theme := Theme.new()" in probe
+    assert 'theme.set_color("target_color", "CaptureTarget"' in probe
+    assert "themed_capture = call(" in probe
+    assert "_measure_target_extents(themed_png, THEMED_TARGET_COLOR)" in probe
+    assert "themed target lost inherited theme or size" in probe
 
 
 def test_windowed_probe_measures_post_reframe_restore() -> None:
@@ -441,3 +509,16 @@ def test_smoke_compares_canvas_transform_on_success_and_failure() -> None:
     # The reported matrix is cross-checked against the live pre-call value.
     assert 'reported = target_capture.get("center_viewport")' in block
     assert "canvas_before" in block and "reported" in block
+
+
+def test_smoke_reraises_viewport_errors_in_windowed_mode() -> None:
+    # The viewport-unavailable allowance is only for --headless. A windowed
+    # host that reports a viewport error must fail the smoke instead of being
+    # recorded as headless_viewport_unavailable and silently skipping evidence.
+    smoke = (ROOT / "tests/live_godot_smoke.py").read_text(encoding="utf-8")
+    block = smoke.split("# Targeted 2D capture:", 1)[1].split("deadline = time.monotonic()", 1)[0]
+    handler = block.split("except RuntimeError as error:", 1)[1].split("canvas_after_success", 1)[0]
+    assert "if windowed:" in handler
+    # The re-raise precedes the headless allowance so windowed never swallows it.
+    assert handler.index("if windowed:") < handler.index("headless_viewport_unavailable")
+    assert 'target_capture = {"headless_viewport_unavailable": True}' in handler
