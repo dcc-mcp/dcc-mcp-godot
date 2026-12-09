@@ -5,12 +5,18 @@ The headless live smoke cannot read pixels back from the Godot editor viewport
 offscreen target actually enters the frame. This lane starts a windowed editor
 on a throwaway Xvfb display (or a real Windows desktop) and:
 
-* builds a solid-colour ``ColorRect`` far outside the view in its own scene,
+* builds a solid-colour, non-square ``ColorRect`` under a rotated parent, far
+  outside the view in its own scene, so the full parent transform must survive
+  into the offscreen copy and into the framing bounds,
 * captures it by node path into an offscreen render target, and asserts the
   target colour appears at the frame centre and its projected bounds fit,
 * triggers a failure AFTER the editor canvas was reframed (fault injection
   through a project setting) and asserts the live canvas transform is byte-for-
   byte identical before and after the failed call, proving pan/zoom restore.
+
+Once the host reports ready, a rejected capture call or a missing PNG is a
+real regression: it is recorded as measured+failed so CI goes red, never as a
+skip. Only a host that never becomes ready is recorded as not measured.
 
 The probe writes a machine-readable receipt and a summary. Exit codes mirror
 the existing windowed preview lane: ``0`` measured and passed, ``1`` measured
@@ -44,6 +50,7 @@ HEIGHT = 480
 TARGET_COLOR = (255, 0, 0)
 TARGET_POSITION = [5000, 5000]
 TARGET_SIZE = [240, 120]
+TARGET_PARENT_ROTATION = 0.5235987755982988  # 30 degrees, in radians
 FILL = 0.8
 XVFB_SERVER_ARGS = "-screen 0 1920x1080x24 -ac +extension GLX +render -noreset"
 
@@ -260,24 +267,34 @@ def probe(
             tools["create_scene"],
             {"path": "res://target_capture.tscn", "root_type": "Node2D"},
         )
+        # The target is a non-square control under a rotated parent. Its
+        # axis-aligned get_global_rect() therefore does NOT describe the drawn
+        # shape: preserving only position+size (or framing from that rect)
+        # would both skew the offscreen copy and center the wrong point.
+        added = call(
+            mcp_url,
+            tools["add_node"],
+            {
+                "type": "Node2D",
+                "name": "RotatedParent",
+                "parent_path": ".",
+                "properties": {"rotation": TARGET_PARENT_ROTATION, "position": TARGET_POSITION},
+            },
+        )
+        if not added["ok"]:
+            raise NotMeasured("fixture_failed", added["error"])
         added = call(
             mcp_url,
             tools["add_node"],
             {
                 "type": "ColorRect",
                 "name": "OffscreenHUD",
-                "parent_path": ".",
-                "properties": {"color": "#ff0000ff"},
+                "parent_path": "RotatedParent",
+                "properties": {"color": "#ff0000ff", "size": TARGET_SIZE},
             },
         )
         if not added["ok"]:
             raise NotMeasured("fixture_failed", added["error"])
-        for prop, value in (("position", TARGET_POSITION), ("size", TARGET_SIZE)):
-            call(
-                mcp_url,
-                tools["update_property"],
-                {"node_path": "OffscreenHUD", "property": prop, "value": value},
-            )
         call(mcp_url, tools["save_scene"])
         call(
             mcp_url,
@@ -295,25 +312,36 @@ def probe(
                 raise NotMeasured("canvas_read_failed", result["error"])
             return [float(v) for v in result["payload"]["context"]["result"]["transform"]]
 
-        # Success path: real pixels and bounds.
+        # Success path: real pixels and bounds. The host is measurably ready by
+        # this point (readyz reported every execution bit), so a rejected call
+        # or a missing PNG is a real regression, not an unavailable-device skip.
+        # Record it as measured+failed so the gate turns CI red.
         capture = call(
             mcp_url,
             tools["capture_target_screenshot"],
             {
-                "node_path": "OffscreenHUD",
+                "node_path": "RotatedParent/OffscreenHUD",
                 "path": "res://captures/target/hud.png",
                 "mode": "2d",
                 "width": WIDTH,
                 "height": HEIGHT,
             },
         )
-        if not capture["ok"]:
-            raise NotMeasured("capture_failed", capture["error"])
-        payload = capture["payload"]["context"]
         png = project / "captures" / "target" / "hud.png"
-        if not png.is_file():
-            raise NotMeasured("capture_output_missing", str(png))
         receipt["measured"] = True
+        if not capture["ok"]:
+            receipt["failures"].append(
+                f"capture call rejected after host ready: {capture['error']}"
+            )
+            receipt["verdict"]["passed"] = False
+            receipt["success"] = {"capture_rejected": capture["error"]}
+            return receipt
+        payload = capture["payload"]["context"]
+        if not png.is_file():
+            receipt["failures"].append(f"capture produced no PNG after host ready: {png}")
+            receipt["verdict"]["passed"] = False
+            receipt["success"] = {"capture_output_missing": str(png)}
+            return receipt
         center, width, height = _load_png_center(png)
         bounds = _projected_bounds(payload)
         receipt["success"] = {
@@ -352,7 +380,7 @@ def probe(
         failure = call(
             mcp_url,
             tools["capture_target_screenshot"],
-            {"node_path": "OffscreenHUD", "path": "res://captures/target/fail.png"},
+            {"node_path": "RotatedParent/OffscreenHUD", "path": "res://captures/target/fail.png"},
         )
         after = canvas()
         receipt["failure"] = {
@@ -389,6 +417,8 @@ def _summary(receipt: dict[str, Any]) -> str:
             f"{receipt.get('not_measured', {}).get('reason', 'unknown')}\n"
         )
     verdict = "PASS" if receipt["verdict"]["passed"] else "FAIL"
+    success = receipt.get("success", {})
+    failure = receipt.get("failure", {})
     lines = [
         "# Windowed target capture",
         "",
@@ -396,10 +426,10 @@ def _summary(receipt: dict[str, Any]) -> str:
         "",
         "| Check | Result |",
         "| --- | --- |",
-        f"| Center pixel | `{receipt['success']['center_pixel']}` |",
-        f"| Frame size | `{receipt['success']['frame_size']}` |",
-        f"| Target bounds | `{receipt['success']['bounds']['bounds']}` |",
-        f"| Canvas restored after failure | `{receipt['failure']['restored']}` |",
+        f"| Center pixel | `{success.get('center_pixel', 'n/a')}` |",
+        f"| Frame size | `{success.get('frame_size', 'n/a')}` |",
+        f"| Target bounds | `{success.get('bounds', {}).get('bounds', 'n/a')}` |",
+        f"| Canvas restored after failure | `{failure.get('restored', 'n/a')}` |",
     ]
     if receipt["failures"]:
         lines += ["", "## Failures", *[f"- {item}" for item in receipt["failures"]]]

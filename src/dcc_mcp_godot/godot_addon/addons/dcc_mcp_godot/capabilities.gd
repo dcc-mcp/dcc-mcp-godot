@@ -1201,15 +1201,23 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	if copy == null:
 		_free_preview_viewport(viewport)
 		return _error("Unable to duplicate the target for offscreen capture: %s" % target_path)
-	viewport.add_child(copy)
-	# Preserve the original world placement so the reframe transform computed
-	# from the original bounds also centers the copy in the offscreen render.
+	# Preserve the original FULL global transform so the copy is framed exactly
+	# like the source, including any parent rotation or scale. A Node2D can set
+	# its global matrix directly; Control has no global setter, so its copy is
+	# parented under a holder carrying the full matrix at identity local.
 	if target is Node2D:
+		viewport.add_child(copy)
 		(copy as Node2D).set_global_transform((target as Node2D).global_transform)
 	elif target is Control:
-		var source_rect := (target as Control).get_global_rect()
-		(copy as Control).position = source_rect.position
-		(copy as Control).size = source_rect.size
+		var holder := Node2D.new()
+		viewport.add_child(holder)
+		holder.set_global_transform((target as Control).get_global_transform())
+		holder.add_child(copy)
+		var copy_control := copy as Control
+		copy_control.position = Vector2.ZERO
+		copy_control.rotation = 0.0
+		copy_control.scale = Vector2.ONE
+		copy_control.pivot_offset = Vector2.ZERO
 	# All validation and error paths are above. Once the canvas is reframed the
 	# request parks in _pending_target_capture, whose finish/cancel paths always
 	# restore the original transform and free the viewport (try/finally).
@@ -1247,9 +1255,23 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 func _target_bounds(target: Node) -> Dictionary:
 	"""Return world-space {center, size, kind} for a supported 2D target."""
 	if target is Control:
-		var rect := (target as Control).get_global_rect()
-		if rect.size.x <= 0.0 or rect.size.y <= 0.0: return {}
-		return {"center": rect.position + rect.size * 0.5, "size": rect.size, "kind": "control"}
+		var control := target as Control
+		if control.size.x <= 0.0 or control.size.y <= 0.0: return {}
+		# Control.get_global_rect() is axis-aligned and ignores rotation/scale of
+		# ancestor CanvasItems, so framing from it would center the wrong point
+		# for a control under a rotated parent. Map all four local corners through
+		# the full global transform, exactly like the Sprite2D branch, so the AABB
+		# of the drawn control (with parent rotation and scale) is framed.
+		var global := control.get_global_transform()
+		var corner_tl := global * Vector2.ZERO
+		var corner_tr := global * Vector2(control.size.x, 0.0)
+		var corner_bl := global * Vector2(0.0, control.size.y)
+		var corner_br := global * control.size
+		var min_corner := Vector2(minf(minf(corner_tl.x, corner_tr.x), minf(corner_bl.x, corner_br.x)), minf(minf(corner_tl.y, corner_tr.y), minf(corner_bl.y, corner_br.y)))
+		var max_corner := Vector2(maxf(maxf(corner_tl.x, corner_tr.x), maxf(corner_bl.x, corner_br.x)), maxf(maxf(corner_tl.y, corner_tr.y), maxf(corner_bl.y, corner_br.y)))
+		var size := max_corner - min_corner
+		if size.x <= 0.0 or size.y <= 0.0: return {}
+		return {"center": (min_corner + max_corner) * 0.5, "size": size, "kind": "control"}
 	if target is Sprite2D:
 		var sprite := target as Sprite2D
 		var texture := sprite.texture

@@ -212,6 +212,72 @@ def test_sprite_bounds_use_the_full_global_transform() -> None:
     assert "sprite.global_position" not in sprite_branch
 
 
+def test_control_bounds_use_the_full_global_transform() -> None:
+    # Regression: a Control under a rotated parent has an axis-aligned
+    # get_global_rect() that ignores ancestor rotation/scale. Framing from that
+    # rect centers the wrong point. All four local corners must be mapped
+    # through the full global transform, like the Sprite2D branch, so a rotated
+    # non-square control is centered and fit correctly.
+    bounds = _func(_capabilities(), "_target_bounds(", "_target_reframe_transform")
+    control_branch = bounds.split("if target is Control:", 1)[1].split(
+        "if target is Sprite2D:", 1
+    )[0]
+    assert "control.get_global_transform()" in control_branch
+    assert "control.size" in control_branch
+    assert "corner_tl" in control_branch and "corner_br" in control_branch
+    assert "global *" in control_branch
+    assert '"center": (min_corner + max_corner) * 0.5' in control_branch
+
+
+def test_offscreen_copy_preserves_the_full_transform() -> None:
+    # Regression: copying only a Control's global rect position/size drops any
+    # parent rotation/scale, so the offscreen copy is composed differently from
+    # the framed source. Node2D sets its global matrix directly; Control (which
+    # has no global setter) is parented under a holder carrying that full matrix,
+    # at identity local transform.
+    source = _capabilities()
+    setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
+    assert "if target is Node2D:" in setup
+    assert "(copy as Node2D).set_global_transform((target as Node2D).global_transform)" in setup
+    assert "elif target is Control:" in setup
+    assert "var holder := Node2D.new()" in setup
+    assert "holder.set_global_transform((target as Control).get_global_transform())" in setup
+    # The copied control must sit at identity local so the holder's matrix is
+    # the only transform applied to it.
+    assert "copy_control.position = Vector2.ZERO" in setup
+    assert "copy_control.rotation = 0.0" in setup
+    assert "copy_control.scale = Vector2.ONE" in setup
+    assert "copy_control.pivot_offset = Vector2.ZERO" in setup
+
+
+def test_windowed_probe_uses_a_rotated_non_square_target() -> None:
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    assert "TARGET_PARENT_ROTATION" in probe
+    assert '"type": "Node2D"' in probe
+    assert '"name": "RotatedParent"' in probe
+    assert '"parent_path": "RotatedParent"' in probe
+    # The target itself is non-square so a wrong transform is visible in the
+    # composed frame, not hidden by a symmetric shape.
+    assert "TARGET_SIZE = [240, 120]" in probe
+
+
+def test_post_ready_capture_errors_fail_ci_instead_of_skipping() -> None:
+    # Once readyz reports every execution bit, a rejected call or a missing PNG
+    # is a real regression. The probe must mark the lane measured+failed (exit 1)
+    # rather than not-measured (exit 2), so the CI gate goes red.
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    body = probe.split("# Success path: real pixels and bounds.", 1)[1]
+    body = body.split("# Failure path: trigger AFTER the editor canvas was reframed", 1)[0]
+    assert 'if not capture["ok"]:' in body
+    assert 'receipt["measured"] = True' in body
+    assert "capture call rejected after host ready" in body
+    assert "capture produced no PNG after host ready" in body
+    # Both regressions append a failure and return a not-passed verdict, which
+    # main() maps to EXIT_MEASURED_FAIL (1) and the gate turns into a red job.
+    assert body.count('receipt["failures"].append(') >= 2
+    assert 'receipt["verdict"]["passed"] = False' in body
+
+
 def test_result_publishes_original_canvas_transform() -> None:
     # Callers compare this matrix with the live viewport transform after the
     # call to prove pan/zoom were restored, on both success and failure paths.
