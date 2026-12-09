@@ -1,7 +1,7 @@
 tools:
   - name: gridmap_set_item
     description: "Set one GridMap cell item and orientation. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0,"maximum":23},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: false
@@ -13,7 +13,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: gridmap_fill
     description: "Fill bounded GridMap cells with one item. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0,"maximum":23},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: true
@@ -25,7 +25,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: gridmap_clear
     description: "Clear all cells from a GridMap. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0,"maximum":23},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: true
@@ -37,7 +37,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: gridmap_get_cell
     description: "Read one GridMap cell item and orientation. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0,"maximum":23},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false
@@ -49,7 +49,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: gridmap_get_used_cells
     description: "Return used GridMap cells, optionally filtered by item. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0,"maximum":23},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false
@@ -61,7 +61,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: gridmap_library_items
     description: "Return mesh-library item ids and names. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"parent_path":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"cell":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"size":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"item":{"type":"integer","minimum":-1},"orientation":{"type":"integer","minimum":0,"maximum":23},"limit":{"type":"integer","minimum":1,"maximum":2000}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false

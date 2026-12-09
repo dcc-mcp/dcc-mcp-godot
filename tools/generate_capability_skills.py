@@ -471,6 +471,9 @@ DESTRUCTIVE = {
     "gridmap_fill",
     "csg_bake",
     "apply_animation_preset",
+    # Creating a VisualShader writes a new resource and now refuses to
+    # overwrite an existing one, so it is a real filesystem mutation.
+    "visual_shader_create",
 }
 
 # Actions whose names use a domain prefix before `get_` still describe a
@@ -999,7 +1002,7 @@ CATEGORY_PROPERTIES = {
         "position": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
         "size": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
         "item": {"type": "integer", "minimum": -1},
-        "orientation": {"type": "integer", "minimum": 0},
+        "orientation": {"type": "integer", "minimum": 0, "maximum": 23},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
     },
     "camera-2d": {
@@ -1042,10 +1045,15 @@ CATEGORY_PROPERTIES = {
         "steps": {"type": "integer", "minimum": 2, "maximum": 64},
         "from": STRING,
         "to": STRING,
+        "remove": {"type": "boolean"},
     },
     "visual-shader": {
         "path": PATH,
         "shader_type": {"type": "string", "enum": ["spatial", "canvas_item", "particles"]},
+        "graph_stage": {
+            "type": "string",
+            "enum": ["start", "process", "collide", "start_custom", "process_custom"],
+        },
         "node_type": STRING,
         "position": VECTOR,
         "from_node": {"type": "integer", "minimum": 0},
@@ -1698,7 +1706,10 @@ def generate() -> None:
                 "reads instead of widening the limit. `write_project_file` creates missing "
                 "parent directories and rescans the editor filesystem; it overwrites the "
                 "target, so read it first. `move_project_file` and `rename_project_file` "
-                "refuse to overwrite an existing destination. `reimport_project_file` "
+                "refuse to overwrite an existing destination. They rename only the file on "
+                "disk and rescan the project: scenes or resources that reference the old "
+                "path are NOT updated, so use these only for unreferenced text/asset files "
+                "or fix references yourself before saving. `reimport_project_file` "
                 "queues a native reimport of an existing asset; it does not create files. "
                 "`get_class_info` is read-only ClassDB introspection and reports whether "
                 "the class exists."
@@ -1706,12 +1717,15 @@ def generate() -> None:
         if category == "csg":
             runtime_guidance = (
                 "\n\nCSG tools operate on the edited scene. `csg_create` adds a primitive "
-                "shape with undo; `csg_set_operation` accepts union, intersection, "
-                "and subtraction. `csg_bake` bakes a root CSG shape into a static "
-                "MeshInstance3D sibling using Godot's native bake and is destructive in the "
-                "scene. Baking hides the source shape in the same undoable action so the baked "
-                "mesh replaces its visible geometry without stacking; undo restores both. "
-                "Save and reopen the scene to verify persistence."
+                "shape with undo; `primitive=cone` maps to a tapered CSGCylinder3D. "
+                "`csg_set_operation` accepts union, intersection, and subtraction. "
+                "`csg_bake` bakes a root CSG shape into a static MeshInstance3D sibling using "
+                "Godot's native bake and is destructive in the scene. Baking hides the source "
+                "shape in the same undoable action so the baked mesh replaces its visible "
+                "geometry without stacking; undo restores both and redo re-applies them. A CSG "
+                "shape that is itself the edited scene root cannot be baked into an owned "
+                "sibling and is refused before any change. Save and reopen the scene to verify "
+                "persistence."
             )
         if category == "camera-2d":
             runtime_guidance = (
@@ -1719,11 +1733,14 @@ def generate() -> None:
                 "`node_path` is omitted, or configures the named Camera2D. "
                 "A non-Camera2D target is rejected, never replaced. "
                 "Limits are inclusive edges; set "
-                "`limits_enabled` before relying on them. Damping uses Godot's native "
+                "`limits_enabled` before relying on them. `drag_enabled` sets both native "
+                "drag axes; `zoom` components must be non-zero. Damping uses Godot's native "
                 "position/rotation smoothing; follow is expressed as `follow_node_path` "
-                "relative to the edited scene root. `current` activates the camera through "
-                "Godot's `make_current()` rather than a writable property. All inputs are "
-                "validated before a camera is created, so a rejected follow target or "
+                "relative to the edited scene root, reparents with local transform preserved, "
+                "and is scoped to the camera's own viewport. `current` activates the camera "
+                "through Godot's `make_current()` rather than a writable property. Creation "
+                "and configuration share one undo action, and all inputs are validated before "
+                "the camera is created, so one undo removes the whole camera and a rejected "
                 "property leaves the scene unchanged. This tool only authors editor properties; "
                 "verify actual follow behaviour in a running game."
             )
@@ -1734,8 +1751,28 @@ def generate() -> None:
                 "`gridmap_library_items` to discover valid item ids. Item -1 clears a cell. "
                 "`gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid "
                 "unbounded scene mutation, and `gridmap_clear` removes all cells. Cell writes, "
-                "fills and clears are recorded in the editor undo history. Save and "
-                "reopen the scene to verify persistence."
+                "fills and clears are recorded in the editor undo history. Orientation must be "
+                "in 0..23 (Godot's 6-axis x 4-rotation encoding); an invalid orientation is "
+                "rejected before any cell changes. Save and reopen the scene to verify persistence."
+            )
+        if category == "visual-shader":
+            runtime_guidance = (
+                "\n\n`visual_shader_create` writes a new `.tres`/`.res` and refuses to "
+                "overwrite an existing path; pick a fresh path or manage replacement outside "
+                "this tool. Spatial and canvas-item shaders author the fragment graph. "
+                "Particle shaders have no fragment graph: select the stage with `graph_stage` "
+                "(`start` by default, also `process`, `collide`, `start_custom`, "
+                "`process_custom`) before adding nodes or connections. Read back with "
+                "`visual_shader_get_graph` to verify persistence."
+            )
+        if category == "animation-presets":
+            runtime_guidance = (
+                "\n\n`apply_animation_preset` overwrites keys at the preset's sample times; "
+                "undo restores each replaced key's original value and transition. "
+                "`transition_animation_state` with `remove: true` removes an existing "
+                "transition and snapshots its settings so undo restores the original "
+                "transition, not a default one. All changes are recorded in the editor undo "
+                "history. Save and reopen the scene to verify persistence."
             )
         introduction = (
             "Use these editor-integrated tools after opening the target Godot project. "

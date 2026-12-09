@@ -10,6 +10,7 @@ and the path-taking actions must stay confined to `res://`.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import yaml
@@ -57,7 +58,9 @@ NEW_TOOLS = {
         "transition_animation_state": (False, False),
     },
     "visual-shader": {
-        "visual_shader_create": (False, False),
+        # Creating a resource writes it to disk and refuses to overwrite an
+        # existing file, so it is a real filesystem mutation.
+        "visual_shader_create": (False, True),
         "visual_shader_add_node": (False, False),
         "visual_shader_connect": (False, False),
         "visual_shader_get_graph": (True, False),
@@ -72,6 +75,7 @@ SAFETY_OVERRIDES = {
     "gridmap_clear": (False, True),
     "csg_bake": (False, True),
     "apply_animation_preset": (False, True),
+    "visual_shader_create": (False, True),
     "get_class_info": (True, False),
 }
 
@@ -262,15 +266,144 @@ def test_animation_and_transition_writes_are_undoable() -> None:
         body = source[start : source.index("\nfunc ", start + 1)]
         assert "undo.create_action(" in body
         assert "undo.add_undo_method(" in body
+        assert "undo.add_do_method(" in body, f"{handler} has no redo path"
+
+
+def test_animation_preset_restores_overwritten_keys() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _apply_animation_preset(") : source.index(
+            "func _transition_animation_state("
+        )
+    ]
+    # Snapshot old key value + transition before inserting, and restore both.
+    assert "track_find_key(" in body
+    assert "track_get_key_transition(" in body
+    assert "overwritten" in body
+    # Positional removals are unsafe once indices shift; remove by exact time.
+    assert '_animation_remove_key_at_time"' in body
+    # Godot's removal method is track_remove_key; the nonexistent
+    # track_remove_key_at_index from the first revision is gone.
+    assert 'undo.add_undo_method(animation, "track_remove_key_at_index"' not in body
+    assert "animation.track_remove_key(track, index)" in source
+
+
+def test_transition_undo_restores_original_settings() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _transition_animation_state(") : source.index("func _find_transition(")
+    ]
+    assert "_find_transition(machine, from, to)" in body
+    assert 'undo.add_undo_method(machine, "add_transition", from, to, existing)' in body
+    # Godot indexes transitions positionally; no get_transition(from, to).
+    assert "machine.get_transition(from, to)" not in body
+    # schema publishes the `remove` flag the host reads.
+    manifest = _skill_tools("animation-presets")
+    remove = next(t for t in manifest if t["name"] == "transition_animation_state")
+    schema = remove["input_schema"]
+    props = schema["properties"] if isinstance(schema, dict) else json.loads(schema)["properties"]
+    assert "remove" in props
+
+
+def test_gridmap_orientation_is_bounded() -> None:
+    source = _host_source()
+    for handler in ("_gridmap_set_item", "_gridmap_fill"):
+        start = source.index(f"func {handler}(")
+        body = source[start : source.index("\nfunc ", start + 1)]
+        assert "orientation > 23" in body
+        assert body.index("orientation > 23") < body.index("undo.create_action(")
+    manifest = _skill_tools("gridmap")
+    set_item = next(t for t in manifest if t["name"] == "gridmap_set_item")
+    schema = set_item["input_schema"]
+    props = schema["properties"] if isinstance(schema, dict) else json.loads(schema)["properties"]
+    assert props["orientation"]["maximum"] == 23
+
+
+def test_filesystem_search_honors_directory_and_reports_truncation() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _search_project_files(") : source.index("func _move_project_file(")
+    ]
+    assert 'params.has("directory")' in body
+    assert "_validated_directory(" in body
+    assert "_collect_files(root" in body
+    assert "candidates_truncated" in body
+    assert "candidates.size() >= MAX_RESULTS" in body
+
+
+def test_visual_shader_create_refuses_overwrite() -> None:
+    source = _host_source()
+    create = source[
+        source.index("func _visual_shader_create(") : source.index("func _visual_shader_add_node(")
+    ]
+    assert "FileAccess.file_exists(checked.path)" in create
+    assert "already exists" in create
+
+
+def test_visual_shader_particle_stages() -> None:
+    source = _host_source()
+    graph = source[
+        source.index("func _visual_shader_graph_type(") : source.index(
+            "func _visual_shader_create("
+        )
+    ]
+    assert "Shader.MODE_PARTICLES" in graph
+    assert "graph_stage" in graph
+    assert "VisualShader.Type.TYPE_START" in graph
+    assert "VisualShader.Type.TYPE_PROCESS" in graph
+    manifest = _skill_tools("visual-shader")
+    connect = next(t for t in manifest if t["name"] == "visual_shader_connect")
+    schema = connect["input_schema"]
+    props = schema["properties"] if isinstance(schema, dict) else json.loads(schema)["properties"]
+    assert "graph_stage" in props
+
+
+def test_camera_follow_is_atomic_and_scoped() -> None:
+    source = _host_source()
+    start = source.index("func _camera_2d_configure(")
+    body = source[start : source.index("func _current_camera(", start)]
+    # Creation and configuration share a single undo action.
+    assert body.count("undo.create_action(") == 1
+    assert 'undo.add_do_method(parent_node, "add_child", camera)' in body
+    assert "undo.add_do_reference(camera)" in body
+    # Browser-safe local transform: reparent without preserving global space.
+    assert '"reparent", follow_node, false' in body
+    # Drag alias sets both native axes and reports both.
+    assert '"drag_axes"' in body
+    assert "drag_horizontal_enabled" in body
+    assert "drag_vertical_enabled" in body
+    # Invalid zoom is refused before the camera is committed.
+    assert "zoom components must be non-zero" in body
+    assert body.index("zoom components must be non-zero") < body.index("undo.create_action(")
+    # Active-camera lookup is viewport-scoped, not a whole-tree traversal.
+    current = source[source.index("func _current_camera(") : source.index("# --- Filesystem")]
+    assert "exclude.get_viewport()" in current
+    assert "EditorInterface.get_edited_scene_root()" not in current
 
 
 def test_csg_bake_hides_source_and_registers_undo() -> None:
     source = _host_source()
     start = source.index("func _csg_bake(")
     body = source[start : source.index("\nfunc ", start + 1)]
-    assert "node.visible = false" in body
+    # Both directions are registered so undo restores visibility and redo
+    # re-hides the source alongside the baked mesh.
+    assert 'undo.add_do_property(node, "visible", false)' in body
     assert 'undo.add_undo_property(node, "visible"' in body
+    # A fresh mesh is a do-reference (freed on undo), like any new node.
+    assert "undo.add_do_reference(instance)" in body
+    assert "undo.add_undo_reference(instance)" not in body
+    # A CSG shape that is the scene root cannot own the baked mesh; refuse it.
+    assert "node == root" in body
     assert '"source_hidden"' in body
+
+
+def test_csg_cone_maps_to_tapered_cylinder() -> None:
+    source = _host_source()
+    primitives = source[source.index("const CSG_PRIMITIVES") : source.index("const CSG_OPERATIONS")]
+    assert '"cone": "CSGCylinder3D"' in primitives
+    create = source[source.index("func _csg_create(") : source.index("func _csg_set_operation(")]
+    assert 'primitive == "cone"' in create
+    assert 'node.set("cone", true)' in create
 
 
 def test_class_info_is_read_only_introspection() -> None:

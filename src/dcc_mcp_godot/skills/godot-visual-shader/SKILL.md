@@ -18,3 +18,5 @@ metadata:
 # Godot Visual Shader
 
 Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+
+`visual_shader_create` writes a new `.tres`/`.res` and refuses to overwrite an existing path; pick a fresh path or manage replacement outside this tool. Spatial and canvas-item shaders author the fragment graph. Particle shaders have no fragment graph: select the stage with `graph_stage` (`start` by default, also `process`, `collide`, `start_custom`, `process_custom`) before adding nodes or connections. Read back with `visual_shader_get_graph` to verify persistence.

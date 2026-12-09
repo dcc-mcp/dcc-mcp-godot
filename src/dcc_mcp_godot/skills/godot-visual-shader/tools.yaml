@@ -1,10 +1,10 @@
 tools:
   - name: visual_shader_create
     description: "Create a VisualShader resource under res://. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"graph_stage":{"type":"string","enum":["start","process","collide","start_custom","process_custom"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
-    destructive: false
+    destructive: true
     idempotent: false
     execution: sync
     affinity: main
@@ -13,7 +13,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: visual_shader_add_node
     description: "Add a node to a VisualShader graph. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"graph_stage":{"type":"string","enum":["start","process","collide","start_custom","process_custom"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: false
@@ -25,7 +25,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: visual_shader_connect
     description: "Connect two VisualShader graph nodes. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"graph_stage":{"type":"string","enum":["start","process","collide","start_custom","process_custom"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: false
@@ -37,7 +37,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: visual_shader_get_graph
     description: "Inspect a VisualShader graph. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"shader_type":{"type":"string","enum":["spatial","canvas_item","particles"]},"graph_stage":{"type":"string","enum":["start","process","collide","start_custom","process_custom"]},"node_type":{"type":"string","maxLength":500},"position":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4},"from_node":{"type":"integer","minimum":0},"from_port":{"type":"integer","minimum":0},"to_node":{"type":"integer","minimum":0},"to_port":{"type":"integer","minimum":0}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: true
     destructive: false

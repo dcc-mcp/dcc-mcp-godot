@@ -148,6 +148,61 @@ func undo(_arguments: Dictionary) -> Dictionary:
 """,
         encoding="utf-8",
     )
+    # Generic undo/redo driver plus readback for animation and state-machine
+    # transitions. Actions here are recorded on the edited scene root's history,
+    # so one undo/redo step reproduces the whole authoring change.
+    (work / "verify_authoring_undo.gd").write_text(
+        """@tool
+extends Node
+
+func _history(target: Node) -> UndoRedo:
+    var manager: EditorUndoRedoManager = EditorInterface.get_editor_undo_redo()
+    var id: int = manager.get_object_history_id(target)
+    return manager.get_history_undo_redo(id)
+
+func step(arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var path := str(arguments.get("history_path", "."))
+    var target: Node = root if path == "." or path.is_empty() else root.get_node_or_null(path)
+    if target == null: return {"error": "history target not found"}
+    var history := _history(target)
+    var direction := str(arguments.get("direction", "undo"))
+    var before: int = history.get_version()
+    if direction == "redo":
+        history.redo()
+    else:
+        history.undo()
+    return {"before": before, "after": history.get_version()}
+
+func animation_keys(arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var player := root.get_node_or_null(str(arguments.get("player", "Player"))) as AnimationPlayer
+    var anim := player.get_animation(str(arguments.get("animation", "move")))
+    var track := int(arguments.get("track", 0))
+    var keys: Array = []
+    for i in range(anim.track_get_key_count(track)):
+        keys.append({
+            "time": anim.track_get_key_time(track, i),
+            "value": anim.track_get_key_value(track, i),
+        })
+    return {"interpolation": anim.track_get_interpolation_type(track), "keys": keys}
+
+func transitions(arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var tree := root.get_node_or_null(str(arguments.get("tree", "Tree"))) as AnimationTree
+    var machine := tree.tree_root as AnimationNodeStateMachine
+    var out: Array = []
+    for i in range(machine.get_transition_count()):
+        var t := machine.get_transition(i)
+        out.append({
+            "from": str(machine.get_transition_from(i)),
+            "to": str(machine.get_transition_to(i)),
+            "advance": t.get_advance_mode(),
+        })
+    return {"transitions": out}
+""",
+        encoding="utf-8",
+    )
 
     result = {
         "passed": False,
@@ -478,6 +533,58 @@ func undo(_arguments: Dictionary) -> Dictionary:
         )
         check(preset["count"] == 3 and preset["keys"][-1]["value"] == 10.0, "animation preset keys")
 
+        # The preset's keys must undo cleanly and redo back to the same values.
+        verify = "res://verify_authoring_undo.gd"
+        applied_keys = call(
+            "execute_editor_script",
+            {
+                "path": verify,
+                "method": "animation_keys",
+                "arguments": {"player": "Player", "animation": "move"},
+            },
+        )["result"]
+        check(
+            len(applied_keys["keys"]) == 3 and applied_keys["keys"][-1]["value"] == 10.0,
+            "preset keys readback",
+        )
+        call(
+            "execute_editor_script",
+            {
+                "path": verify,
+                "method": "step",
+                "arguments": {"history_path": "Player", "direction": "undo"},
+            },
+        )
+        undone_keys = call(
+            "execute_editor_script",
+            {
+                "path": verify,
+                "method": "animation_keys",
+                "arguments": {"player": "Player", "animation": "move"},
+            },
+        )["result"]
+        check(len(undone_keys["keys"]) == 0, "preset keys removed on undo")
+        call(
+            "execute_editor_script",
+            {
+                "path": verify,
+                "method": "step",
+                "arguments": {"history_path": "Player", "direction": "redo"},
+            },
+        )
+        redone_keys = call(
+            "execute_editor_script",
+            {
+                "path": verify,
+                "method": "animation_keys",
+                "arguments": {"player": "Player", "animation": "move"},
+            },
+        )["result"]
+        check(
+            len(redone_keys["keys"]) == 3 and redone_keys["keys"][-1]["value"] == 10.0,
+            "preset keys restored on redo",
+        )
+
         # AnimationTree transition. create_animation_tree creates its own node
         # and returns the path; use that exact path for the state operations.
         tree = call(
@@ -492,11 +599,41 @@ func undo(_arguments: Dictionary) -> Dictionary:
         )
         check(transition["added"] is True, "state machine transition added")
 
+        # Removing a transition must restore the original settings on undo,
+        # not a default transition.
+        removed = call(
+            "transition_animation_state",
+            {"node_path": tree_path, "from": "Idle", "to": "Run", "remove": True},
+        )
+        check(removed["removed"] is True, "state machine transition removed")
+        call(
+            "execute_editor_script",
+            {
+                "path": verify,
+                "method": "step",
+                "arguments": {"history_path": "Tree", "direction": "undo"},
+            },
+        )
+        restored = call(
+            "execute_editor_script",
+            {"path": verify, "method": "transitions", "arguments": {"tree": "Tree"}},
+        )["result"]
+        check(
+            any(t["from"] == "Idle" and t["to"] == "Run" for t in restored["transitions"]),
+            "removed transition restored on undo",
+        )
+
         # VisualShader graph create/add/connect/read.
         shader = call(
             "visual_shader_create", {"path": "res://test.vshader.tres", "shader_type": "spatial"}
         )
         check(shader["created"] is True, "visual shader created")
+        # Creating over an existing path must be refused without touching it.
+        call(
+            "visual_shader_create",
+            {"path": "res://test.vshader.tres", "shader_type": "spatial"},
+            error=True,
+        )
         node = call(
             "visual_shader_add_node",
             {"path": "res://test.vshader.tres", "node_type": "VisualShaderNodeColorConstant"},
@@ -532,7 +669,50 @@ func undo(_arguments: Dictionary) -> Dictionary:
             "visual shader connection persisted",
         )
 
+        # Rejected values must leave the scene unchanged: GridMap orientation
+        # beyond Godot's 6-axis x 4-rotation encoding and zero camera zoom.
+        call(
+            "gridmap_set_item",
+            {"node_path": grid_path, "cell": [5, 5, 5], "item": 0, "orientation": 24},
+            error=True,
+        )
+        after_bad_orientation = call(
+            "execute_editor_script",
+            {"path": helper, "method": "cell", "arguments": {"x": 5, "y": 5, "z": 5}},
+        )
+        check(
+            after_bad_orientation["result"]["item"] == -1,
+            "invalid orientation leaves cell unchanged",
+        )
+        tree_before_zoom = call("get_scene_tree", {})
+        call(
+            "camera_2d_configure",
+            {"name": "BadZoomCamera", "parent_path": ".", "zoom": [0, 1]},
+            error=True,
+        )
+        tree_after_zoom = call("get_scene_tree", {})
+        check(
+            "BadZoomCamera" not in json.dumps(tree_after_zoom)
+            and json.dumps(tree_before_zoom) == json.dumps(tree_after_zoom),
+            "invalid zoom leaves scene unchanged",
+        )
+
+        # `drag_enabled` must set both native axes and report both; an
+        # explicitly configured camera exposes the combined value.
+        drag_camera = call(
+            "camera_2d_configure",
+            {"name": "DragCamera", "parent_path": ".", "drag_enabled": True, "current": False},
+        )
+        check(
+            drag_camera["configured"] is True and drag_camera["drag_enabled"] is True,
+            "drag alias sets both axes",
+        )
+
+        # Baking a CSG shape must leave an owned baked mesh in the scene that
+        # survives save/reopen; the source geometry is hidden in the same step.
         call("save_scene", {})
+        reopened = call("get_scene_tree", {"scene_path": "res://scene.tscn"})
+        check("WallBaked" in json.dumps(reopened), "baked CSG mesh saved with the scene")
         result["passed"] = True
     except Exception as error:
         result["error"] = repr(error)

@@ -1,7 +1,7 @@
 tools:
   - name: apply_animation_preset
     description: "Apply a deterministic animation curve preset. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"animation":{"type":"string","maxLength":500},"track":{"type":"integer","minimum":0},"preset":{"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]},"start_value":{"type":"number"},"end_value":{"type":"number"},"steps":{"type":"integer","minimum":2,"maximum":64},"from":{"type":"string","maxLength":500},"to":{"type":"string","maxLength":500}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"animation":{"type":"string","maxLength":500},"track":{"type":"integer","minimum":0},"preset":{"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]},"start_value":{"type":"number"},"end_value":{"type":"number"},"steps":{"type":"integer","minimum":2,"maximum":64},"from":{"type":"string","maxLength":500},"to":{"type":"string","maxLength":500},"remove":{"type":"boolean"}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: true
@@ -13,7 +13,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: transition_animation_state
     description: "Add or remove an AnimationTree state-machine transition. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"animation":{"type":"string","maxLength":500},"track":{"type":"integer","minimum":0},"preset":{"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]},"start_value":{"type":"number"},"end_value":{"type":"number"},"steps":{"type":"integer","minimum":2,"maximum":64},"from":{"type":"string","maxLength":500},"to":{"type":"string","maxLength":500}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"node_path":{"type":"string","maxLength":500},"animation":{"type":"string","maxLength":500},"track":{"type":"integer","minimum":0},"preset":{"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]},"start_value":{"type":"number"},"end_value":{"type":"number"},"steps":{"type":"integer","minimum":2,"maximum":64},"from":{"type":"string","maxLength":500},"to":{"type":"string","maxLength":500},"remove":{"type":"boolean"}},"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: false

@@ -3146,7 +3146,9 @@ func _vector2(value) -> Vector2:
 
 # --- CSG -------------------------------------------------------------------
 
-const CSG_PRIMITIVES := {"box": "CSGBox3D", "sphere": "CSGSphere3D", "cylinder": "CSGCylinder3D", "cone": "CSGCone3D", "torus": "CSGTorus3D", "polygon": "CSGPolygon3D"}
+# Godot has no CSGCone3D. A cone is a CSGCylinder3D with its `cone` property
+# enabled, so authoring maps it there instead of instantiating a missing class.
+const CSG_PRIMITIVES := {"box": "CSGBox3D", "sphere": "CSGSphere3D", "cylinder": "CSGCylinder3D", "cone": "CSGCylinder3D", "torus": "CSGTorus3D", "polygon": "CSGPolygon3D"}
 const CSG_OPERATIONS := {"union": CSGShape3D.OPERATION_UNION, "intersection": CSGShape3D.OPERATION_INTERSECTION, "subtraction": CSGShape3D.OPERATION_SUBTRACTION}
 
 func _csg_node(params: Dictionary) -> CSGShape3D:
@@ -3165,6 +3167,8 @@ func _csg_create(params: Dictionary) -> Dictionary:
 	for key in shape_properties:
 		if _has_property(node, str(key)):
 			node.set(str(key), _coerce_value(node.get(str(key)), shape_properties[key]))
+	if primitive == "cone" and _has_property(node, "cone"):
+		node.set("cone", true)
 	var added := _add_existing_node(node, str(params.get("parent_path", ".")))
 	if added.has("__error__"): return added
 	return {"created": true, "path": added.path, "primitive": primitive, "type": node.get_class()}
@@ -3188,29 +3192,32 @@ func _csg_bake(params: Dictionary) -> Dictionary:
 	var node := _csg_node(params)
 	if node == null: return _error("node_path must identify a CSGShape3D")
 	if not node.is_root_shape(): return _error("Only a root CSGShape3D can be baked")
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return _error("Open or create a scene before baking CSG")
+	var parent := node.get_parent()
+	# The baked mesh is added beside the source. If the source is the edited scene
+	# root, the parent is outside the scene and the mesh cannot be owned by the
+	# scene root: saving would silently lose it. Refuse before mutating anything.
+	if node == root or parent == null or not parent.is_inside_tree():
+		return _error("A root CSG shape that is the scene root cannot be baked into an owned sibling")
 	var baked = node.bake_static_mesh()
 	if not baked is Mesh: return _error("CSG bake produced no mesh")
-	var parent := node.get_parent()
-	if parent == null: return _error("Root CSG shape must be in the scene tree")
 	var instance := MeshInstance3D.new()
 	instance.name = str(params.get("name", "%sBaked" % node.name))
 	instance.mesh = baked
 	instance.transform = node.transform
-	# A baked mesh replaces the source's visible geometry. Hide the source in
-	# the same undo action so undo restores both the visibility and the mesh.
+	# Hide the source and add the baked mesh in one undoable action. Both the
+	# forward and reverse operations are registered, so redo re-hides the source
+	# exactly as the original bake did. The fresh mesh is a do-reference (freed
+	# on undo), matching how every other newly created node is registered.
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Bake CSG")
+	undo.add_do_property(node, "visible", false)
 	undo.add_undo_property(node, "visible", node.visible)
-	node.visible = false
-	var root := EditorInterface.get_edited_scene_root()
-	if root == null:
-		undo.commit_action()
-		baked.free()
-		return _error("Open or create a scene before baking CSG")
 	undo.add_do_method(parent, "add_child", instance)
 	undo.add_do_property(instance, "owner", root)
 	undo.add_undo_method(parent, "remove_child", instance)
-	undo.add_undo_reference(instance)
+	undo.add_do_reference(instance)
 	undo.commit_action()
 	return {"baked": true, "path": str(instance.get_path()), "source_path": str(node.get_path()), "source_hidden": not node.visible, "surface_count": baked.get_surface_count()}
 
@@ -3249,7 +3256,7 @@ func _gridmap_set_item(params: Dictionary) -> Dictionary:
 		var invalid := _gridmap_invalid_item(grid, item)
 		if not invalid.is_empty(): return _error(invalid)
 	var orientation := int(params.get("orientation", 0))
-	if orientation < 0: return _error("orientation must be non-negative")
+	if orientation < 0 or orientation > 23: return _error("orientation must be in 0..23")
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Set GridMap cell")
 	_add_gridmap_cell_undo(undo, grid, cell, item, orientation)
@@ -3276,7 +3283,7 @@ func _gridmap_fill(params: Dictionary) -> Dictionary:
 		var invalid := _gridmap_invalid_item(grid, item)
 		if not invalid.is_empty(): return _error(invalid)
 	var orientation := int(params.get("orientation", 0))
-	if orientation < 0: return _error("orientation must be non-negative")
+	if orientation < 0 or orientation > 23: return _error("orientation must be in 0..23")
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Fill GridMap cells")
 	for x in range(size.x):
@@ -3355,6 +3362,7 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 	var creating := explicit_path.is_empty()
 	var camera: Camera2D = null
 	var validation_camera: Camera2D = null
+	var parent_node: Node = null
 	if not creating:
 		var node := _scene_node(explicit_path)
 		if node == null: return _error("node_path does not resolve inside the scene: %s" % explicit_path)
@@ -3362,8 +3370,8 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 		camera = node as Camera2D
 		validation_camera = camera
 	else:
-		var parent := _scene_node(str(params.get("parent_path", ".")))
-		if parent == null: return _error("parent_path does not resolve inside the scene")
+		parent_node = _scene_node(str(params.get("parent_path", ".")))
+		if parent_node == null: return _error("parent_path does not resolve inside the scene")
 		var probe = ClassDB.instantiate("Camera2D")
 		validation_camera = probe as Camera2D
 	var followed_ok := true
@@ -3382,7 +3390,9 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 	# Friendly parameter names map onto Godot's actual Camera2D properties.
 	var aliases := {
 		"limits_enabled": "limit_enabled",
-		"drag_enabled": "drag_horizontal_enabled",
+		# `drag_enabled` is a two-axis convenience: set both native axes and
+		# report both, never a half-applied alias.
+		"drag_enabled": "drag_axes",
 		"smoothing_enabled": "position_smoothing_enabled",
 		"smoothing_speed": "position_smoothing_speed",
 	}
@@ -3390,53 +3400,86 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 		if params.has(key): applied[aliases[key]] = params[key]
 	# `current` is activation state, not a writable property in Godot 4.
 	var make_current := bool(params.get("current", false))
-	for key in ["offset", "zoom", "limit_enabled", "position_smoothing_enabled", "position_smoothing_speed"]:
+	for key in ["offset", "zoom", "limit_enabled", "drag_horizontal_enabled", "drag_vertical_enabled", "position_smoothing_enabled", "position_smoothing_speed"]:
 		if params.has(key): applied[key] = params[key]
 	for key in (params.get("properties", {}) as Dictionary): applied[str(key)] = params.properties[key]
+	# Validate every property on a detached probe before touching the scene.
+	# `drag_axes` is a synthetic alias, so expand it to the two real properties.
+	if applied.has("drag_axes"):
+		var both := bool(applied["drag_axes"])
+		applied.erase("drag_axes")
+		applied["drag_horizontal_enabled"] = both
+		applied["drag_vertical_enabled"] = both
 	for key in applied:
 		if not _has_property(validation_camera, str(key)):
 			if creating: validation_camera.free()
 			return _error("Camera2D property not found: %s" % key)
+	# A zero zoom component is rejected by the engine only after the node has
+	# been committed, so validate the value here against Godot's actual rule.
+	if applied.has("zoom"):
+		var zoom_value = applied["zoom"]
+		if not (zoom_value is Array and zoom_value.size() >= 2) or float(zoom_value[0]) == 0.0 or float(zoom_value[1]) == 0.0:
+			if creating: validation_camera.free()
+			return _error("zoom components must be non-zero")
 	if creating: validation_camera.free()
 	if not followed_ok:
 		return _error("follow_node_path does not resolve inside the scene or would create a cycle")
 	if applied.is_empty() and follow_path.is_empty() and not make_current:
 		return _error("No Camera2D properties or follow_node_path supplied")
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return _error("Open or create a scene before configuring Camera2D")
 	if creating:
-		var added := _add_node({"type": "Camera2D", "name": params.get("name", "Camera2D"), "parent_path": params.get("parent_path", ".")})
-		if added.has("__error__"): return added
-		camera = _scene_node(added.path) as Camera2D
+		# Create the camera as part of the same undo action as its configuration,
+		# so a single undo removes the whole camera instead of leaving an
+		# unconfigured node behind. Add it manually here rather than through
+		# _add_node(), which commits its own separate undo action.
+		camera = ClassDB.instantiate("Camera2D") as Camera2D
+		camera.name = str(params.get("name", "Camera2D"))
+	# Current camera lookup must be scoped to the camera's viewport so a camera
+	# in a different SubViewport is not handed undo ownership by mistake.
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Configure Camera2D")
+	if creating:
+		undo.add_do_method(parent_node, "add_child", camera)
+		undo.add_do_property(camera, "owner", root)
+		undo.add_undo_method(parent_node, "remove_child", camera)
+	if follow_node != null:
+		var previous_parent: Node = camera.get_parent() if not creating else parent_node
+		# Reparent with `keep_global_transform=false`: the requested limits and
+		# offsets are local to the follow node, so preserving the old global
+		# transform would shift them by the follow node's transform.
+		undo.add_do_method(camera, "reparent", follow_node, false)
+		undo.add_undo_method(camera, "reparent", previous_parent, false)
 	for key in applied:
 		var previous = camera.get(key)
 		undo.add_do_property(camera, key, _coerce_value(previous, applied[str(key)]))
 		undo.add_undo_property(camera, key, previous)
-	# Godot Camera2D follows its parent transform with no script. Authoring a
-	# follow target therefore means reparenting the camera under that node, with
-	# undo, so the native transform propagation drives it in the running game.
-	if follow_node != null:
-		var previous_parent := camera.get_parent()
-		undo.add_do_method(camera, "reparent", follow_node, true)
-		undo.add_undo_method(camera, "reparent", previous_parent, true)
 	if make_current:
 		var previous_current := _current_camera(camera)
 		undo.add_do_method(camera, "make_current")
 		if previous_current != null and previous_current != camera:
 			undo.add_undo_method(previous_current, "make_current")
+	if creating: undo.add_do_reference(camera)
 	undo.commit_action()
+	# Guard the readback too: a host that lacks a property (for example
+	# `limit_enabled` before Godot 4.5) must not crash after the change is
+	# committed. Absent properties are reported as null, never guessed.
 	return {
-		"configured": true, "path": str(camera.get_path()), "limits_enabled": camera.limit_enabled,
-		"drag_enabled": camera.drag_horizontal_enabled or camera.drag_vertical_enabled,
+		"configured": true, "path": str(camera.get_path()),
+		"limits_enabled": camera.get("limit_enabled") if _has_property(camera, "limit_enabled") else null,
+		"drag_enabled": bool(camera.drag_horizontal_enabled) or bool(camera.drag_vertical_enabled),
 		"smoothing_enabled": camera.position_smoothing_enabled, "follow_node_path": follow_path,
 		"current": camera.is_current(),
 	}
 
 
 func _current_camera(exclude: Camera2D) -> Camera2D:
-	var root := EditorInterface.get_edited_scene_root()
-	if root == null: return null
-	return _find_current_camera(root, exclude)
+	# The active camera is a viewport-scoped concept. Search only the edited
+	# scene's own viewport (or, for a camera in a SubViewport, that viewport),
+	# so an unrelated SubViewport camera is never made current on undo.
+	var viewport := exclude.get_viewport() if exclude != null else null
+	if viewport == null: return null
+	return _find_current_camera(viewport, exclude)
 
 
 func _find_current_camera(node: Node, exclude: Camera2D) -> Camera2D:
@@ -3474,8 +3517,20 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 	if query.is_empty(): return _error("A non-empty query is required")
 	var extensions := _string_array(params.get("extensions", []))
 	var limit := clampi(int(params.get("max_results", 100)), 1, 500)
+	var root := "res://"
+	if params.has("directory"):
+		var directory := str(params.directory).replace("\\", "/").trim_suffix("/")
+		if directory.is_empty(): directory = "res://"
+		var checked_directory := _validated_directory(directory)
+		if checked_directory.has("error"): return _error(checked_directory.error)
+		root = checked_directory.path
+	var candidates := _collect_files(root, extensions)
+	# Candidate enumeration is capped at MAX_RESULTS before text scanning. When
+	# that cap is hit, more files could contain matches, so `truncated` must be
+	# true even if fewer than `limit` matches were found.
+	var candidates_truncated := candidates.size() >= MAX_RESULTS
 	var matches: Array[Dictionary] = []
-	for path in _collect_files("res://", extensions):
+	for path in candidates:
 		if matches.size() >= limit: break
 		var file := FileAccess.open(path, FileAccess.READ)
 		if file == null or file.get_length() > MAX_TEXT_BYTES:
@@ -3490,7 +3545,7 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 				matches.append({"path": path, "line": line, "column": column + 1, "text": str(text_line).strip_edges().substr(0, 500)})
 				if matches.size() >= limit: break
 			line += 1
-	return {"query": query, "matches": matches, "count": matches.size(), "truncated": matches.size() >= limit}
+	return {"query": query, "matches": matches, "count": matches.size(), "truncated": candidates_truncated or matches.size() >= limit}
 
 
 func _move_project_file(params: Dictionary, rename_only: bool) -> Dictionary:
@@ -3558,32 +3613,59 @@ func _apply_animation_preset(params: Dictionary) -> Dictionary:
 	var start_value := float(params.get("start_value", 0.0))
 	var end_value := float(params.get("end_value", 1.0))
 	var length := animation.length
-	# Apply now, then register only the inverse operations. Registering do and
-	# undo methods while also mutating inline would apply every key twice on
-	# commit_action(); here the live state is already the desired one.
-	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Apply animation preset")
-	var previous_interpolation := animation.track_get_interpolation_type(track)
-	undo.add_undo_method(animation, "track_set_interpolation_type", track, previous_interpolation)
-	animation.track_set_interpolation_type(track, easings[preset])
-	var inserted: Array[Dictionary] = []
-	var key_indices: Array[int] = []
+	# A preset can replace an existing key at the same time. Snapshot every
+	# overwritten key's value and transition first so undo restores the original
+	# keyframes rather than deleting a key the caller already had.
+	var overwritten: Array[Dictionary] = []
+	var sample_values: Array[float] = []
 	for step in range(steps):
 		var fraction := float(step) / float(steps - 1)
+		var time := length * fraction
+		# Only a key at the exact sample time is replaced by track_insert_key.
+		var previous_index := animation.track_find_key(track, time, Animation.FIND_MODE_EXACT)
+		if previous_index >= 0:
+			overwritten.append({
+				"time": time,
+				"value": animation.track_get_key_value(track, previous_index),
+				"transition": animation.track_get_key_transition(track, previous_index),
+			})
 		var eased := fraction
 		if preset == "ease_in": eased = fraction * fraction
 		elif preset == "ease_out": eased = 1.0 - (1.0 - fraction) * (1.0 - fraction)
 		elif preset == "ease_in_out": eased = fraction * fraction * (3.0 - 2.0 * fraction)
-		var value := start_value + (end_value - start_value) * eased
-		var time := length * fraction
-		var key_index := animation.track_insert_key(track, time, value)
-		if key_index >= 0: key_indices.append(key_index)
-		inserted.append({"time": time, "value": value, "key": key_index})
-	# Remove from the end so earlier indices stay valid during undo.
-	key_indices.reverse()
-	for key_index in key_indices: undo.add_undo_method(animation, "track_remove_key_at_index", track, key_index)
+		sample_values.append(start_value + (end_value - start_value) * eased)
+	# Compute the preset times once so do/undo/redo share the exact values.
+	var times: Array[float] = []
+	for step in range(steps): times.append(length * float(step) / float(steps - 1))
+	var previous_interpolation := animation.track_get_interpolation_type(track)
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Apply animation preset")
+	# Both directions are registered, so redo reproduces the full preset after
+	# an undo, and undo restores the interpolated type plus replaced keys.
+	undo.add_do_method(animation, "track_set_interpolation_type", track, easings[preset])
+	undo.add_undo_method(animation, "track_set_interpolation_type", track, previous_interpolation)
+	for index in range(steps):
+		undo.add_do_method(animation, "track_insert_key", track, times[index], sample_values[index])
+	# On undo, remove the preset keys by time before restoring any overwritten
+	# key: indices shift as keys are re-inserted, so a positional removal could
+	# delete the wrong key. Godot's native API is track_remove_key(track, key);
+	# there is no track_remove_key_at_index, which the first revision registered.
+	for time in times:
+		undo.add_undo_method(self, "_animation_remove_key_at_time", animation, track, time)
+	for original in overwritten:
+		undo.add_undo_method(animation, "track_insert_key", track, original.time, original.value, original.transition)
 	undo.commit_action()
+	var inserted: Array[Dictionary] = []
+	for index in range(steps):
+		inserted.append({"time": times[index], "value": sample_values[index], "key": index})
 	return {"applied": true, "preset": preset, "track": track, "keys": inserted, "count": inserted.size()}
+
+
+# Undo helper: remove only the exact preset key at a known time, leaving any
+# other key the caller had at a neighbouring time untouched.
+func _animation_remove_key_at_time(animation: Animation, track: int, time: float) -> void:
+	var index := animation.track_find_key(track, time, Animation.FIND_MODE_EXACT)
+	if index >= 0: animation.track_remove_key(track, index)
 
 
 func _transition_animation_state(params: Dictionary) -> Dictionary:
@@ -3599,18 +3681,32 @@ func _transition_animation_state(params: Dictionary) -> Dictionary:
 	var undo := _plugin.get_undo_redo()
 	if bool(params.get("remove", false)):
 		if not machine.has_transition(from, to): return _error("Transition does not exist")
+		# Snapshot the existing transition before removal; undo must restore its
+		# settings, not a fresh default transition. Both directions are registered
+		# so redo removes it again.
+		var existing := _find_transition(machine, from, to)
 		undo.create_action("DCC-MCP: Remove state transition")
-		undo.add_undo_method(machine, "add_transition", from, to, AnimationNodeStateMachineTransition.new())
+		undo.add_undo_method(machine, "add_transition", from, to, existing)
+		undo.add_do_method(machine, "remove_transition", from, to)
 		machine.remove_transition(from, to)
 		undo.commit_action()
 		return {"removed": true, "from": from, "to": to}
 	if machine.has_transition(from, to): return _error("Transition already exists")
 	var transition := AnimationNodeStateMachineTransition.new()
 	undo.create_action("DCC-MCP: Add state transition")
+	undo.add_do_method(machine, "add_transition", from, to, transition)
 	undo.add_undo_method(machine, "remove_transition", from, to)
 	machine.add_transition(from, to, transition)
 	undo.commit_action()
 	return {"added": true, "from": from, "to": to}
+
+
+# Godot indexes transitions positionally; there is no get_transition(from, to).
+func _find_transition(machine: AnimationNodeStateMachine, from: String, to: String) -> AnimationNodeStateMachineTransition:
+	for index in range(machine.get_transition_count()):
+		if str(machine.get_transition_from(index)) == from and str(machine.get_transition_to(index)) == to:
+			return machine.get_transition(index) as AnimationNodeStateMachineTransition
+	return null
 
 
 # --- VisualShader graph ----------------------------------------------------
@@ -3625,8 +3721,23 @@ func _visual_shader(params: Dictionary) -> VisualShader:
 # domain (spatial/canvas_item/particles), while `VisualShader.Type` selects the
 # graph (vertex/fragment/light). Passing one where the other is expected is a
 # hard GDScript type error, so they are mapped separately here.
-func _visual_shader_graph_type(_shader: VisualShader) -> VisualShader.Type:
-	# The fragment graph is the authoring surface these tools expose; the
+func _visual_shader_graph_type(shader: VisualShader, params: Dictionary = {}) -> VisualShader.Type:
+	# Spatial/canvas_item shaders author the fragment graph; particle shaders
+	# have no fragment graph and must use a particle stage (start by default,
+	# or an explicitly requested stage). Choosing TYPE_FRAGMENT for a particle
+	# shader makes every add_node/connect call fail on an invalid graph type.
+	if shader.get_mode() == Shader.MODE_PARTICLES:
+		var stages := {
+			"start": VisualShader.Type.TYPE_START,
+			"process": VisualShader.Type.TYPE_PROCESS,
+			"collide": VisualShader.Type.TYPE_COLLIDE,
+			"start_custom": VisualShader.Type.TYPE_START_CUSTOM,
+			"process_custom": VisualShader.Type.TYPE_PROCESS_CUSTOM,
+		}
+		var stage := str(params.get("graph_stage", "start"))
+		if not stages.has(stage): return VisualShader.Type.TYPE_MAX
+		return stages[stage]
+	# The fragment graph is the authoring surface for non-particle shaders; the
 	# rendering domain is chosen separately at creation through `shader_type`.
 	return VisualShader.Type.TYPE_FRAGMENT
 
@@ -3634,6 +3745,8 @@ func _visual_shader_graph_type(_shader: VisualShader) -> VisualShader.Type:
 func _visual_shader_create(params: Dictionary) -> Dictionary:
 	var checked := _validated_path(params.get("path", ""), ["tres", "res"])
 	if checked.has("error"): return _error(checked.error)
+	if FileAccess.file_exists(checked.path):
+		return _error("A resource already exists at %s; choose a new path" % checked.path)
 	var shader := VisualShader.new()
 	var shader_type := str(params.get("shader_type", "spatial"))
 	var modes := {"spatial": Shader.MODE_SPATIAL, "canvas_item": Shader.MODE_CANVAS_ITEM, "particles": Shader.MODE_PARTICLES}
@@ -3653,7 +3766,8 @@ func _visual_shader_add_node(params: Dictionary) -> Dictionary:
 	if not instance is VisualShaderNode:
 		if instance != null: instance.free()
 		return _error("node_type is not a VisualShaderNode: %s" % node_type)
-	var graph_type := _visual_shader_graph_type(shader)
+	var graph_type := _visual_shader_graph_type(shader, params)
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for particle VisualShader")
 	var id := shader.get_valid_node_id(graph_type)
 	shader.add_node(graph_type, instance, _vector2(params.get("position", [0, 0])), id)
 	var error := ResourceSaver.save(shader, str(params.get("path", "")))
@@ -3664,7 +3778,8 @@ func _visual_shader_add_node(params: Dictionary) -> Dictionary:
 func _visual_shader_connect(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
-	var graph_type := _visual_shader_graph_type(shader)
+	var graph_type := _visual_shader_graph_type(shader, params)
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for particle VisualShader")
 	var from_node := int(params.get("from_node", -1))
 	var to_node := int(params.get("to_node", -1))
 	var from_port := int(params.get("from_port", 0))
@@ -3682,7 +3797,8 @@ func _visual_shader_connect(params: Dictionary) -> Dictionary:
 func _visual_shader_get_graph(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
-	var graph_type := _visual_shader_graph_type(shader)
+	var graph_type := _visual_shader_graph_type(shader, params)
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for particle VisualShader")
 	var nodes: Array[Dictionary] = []
 	for node_id in shader.get_node_list(graph_type):
 		var node := shader.get_node(graph_type, node_id)
@@ -3777,6 +3893,19 @@ func _path_contains_symlink(path: String) -> bool:
 		if directory.is_link(segment): return true
 		current = current.path_join(segment)
 	return false
+
+
+func _validated_directory(raw_path: String) -> Dictionary:
+	# Directory inputs are validated like files: confined to res://, no '..',
+	# and no symlink component that could escape the project.
+	var path := raw_path.replace("\\", "/")
+	if not path.begins_with("res://") or ".." in path:
+		return {"error": "Directory must be below res:// without '..'"}
+	if _path_contains_symlink(path):
+		return {"error": "Directory crosses a symlink and is not confined to the project"}
+	var directory := DirAccess.open(path)
+	if directory == null: return {"error": "Directory not found: %s" % path}
+	return {"path": path.trim_suffix("/")}
 
 
 func _existing_path(raw_path, extensions: Array) -> Dictionary:
