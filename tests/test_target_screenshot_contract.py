@@ -219,9 +219,9 @@ def test_control_bounds_use_the_full_global_transform() -> None:
     # through the full global transform, like the Sprite2D branch, so a rotated
     # non-square control is centered and fit correctly.
     bounds = _func(_capabilities(), "_target_bounds(", "_target_reframe_transform")
-    control_branch = bounds.split("if target is Control:", 1)[1].split(
-        "if target is Sprite2D:", 1
-    )[0]
+    control_branch = bounds.split("if target is Control:", 1)[1].split("if target is Sprite2D:", 1)[
+        0
+    ]
     assert "control.get_global_transform()" in control_branch
     assert "control.size" in control_branch
     assert "corner_tl" in control_branch and "corner_br" in control_branch
