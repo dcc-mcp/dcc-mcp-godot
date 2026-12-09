@@ -87,3 +87,15 @@ def test_verify_addon_fails_when_manifest_missing(capsys, tmp_path) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert code == 1
     assert payload["ok"] is False
+
+
+def test_rotate_token_refuses_explicit_env_token(capsys, monkeypatch) -> None:
+    """A standalone CLI must not claim rotation when an env token is configured."""
+    monkeypatch.setenv("DCC_MCP_GODOT_BRIDGE_TOKEN", "x" * 40)
+    # The real guard must fire before any token file is written; no monkeypatch
+    # of rotate_bridge_token, or the guard under test would be bypassed.
+    code = cli.main(["rotate-token"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert payload["status"] == "error"
+    assert payload["reason"] == "explicit_token"

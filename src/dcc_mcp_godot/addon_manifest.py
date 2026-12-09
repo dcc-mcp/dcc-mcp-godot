@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,7 @@ def verify_manifest(
     *,
     require_signature: bool = False,
     allow_extra: bool = False,
+    required_paths: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Verify an installed addon against ``document``.
 
@@ -157,6 +159,13 @@ def verify_manifest(
     names = set(declared)
     if not allow_extra:
         names |= set(current)
+    # A caller that tolerates preserved extras can still require full coverage
+    # of release-owned files: a manifest omitting one must not pass.
+    for name in required_paths:
+        name = str(name).replace("\\", "/")
+        if name in current and name not in declared:
+            problems.append(f"undeclared_release_file:{name}")
+        names.add(name)
     for name in sorted(names):
         if name not in current:
             problems.append(f"missing:{name}")

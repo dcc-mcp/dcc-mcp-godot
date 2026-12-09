@@ -178,3 +178,56 @@ def test_fixture_cleans_native_memory_before_freezing_export_baseline():
     assert "ProjectSettings.save()" in script
     assert "if before != after:" in script
     assert "FileAccess.WRITE" not in script
+
+
+def test_export_probe_waits_for_backend_readiness_before_editor_script():
+    import ast
+    from pathlib import Path
+
+    import probe_export_jobs
+
+    source = ast.parse(Path(probe_export_jobs.__file__).read_text())
+    body = ast.unparse(source)
+    assert "_wait_for_ready(server.mcp_url)" in body
+    assert body.index("_wait_for_ready(server.mcp_url)") < body.index("execute_editor_script")
+    assert all(bit in body for bit in probe_export_jobs.READINESS_BITS)
+
+
+def test_wait_for_ready_refuses_partial_readiness(monkeypatch):
+    import json
+
+    import probe_export_jobs
+
+    partial = {
+        "process": True,
+        "dcc": False,
+        "skill_catalog": True,
+        "dispatcher": True,
+        "host_execution_bridge": False,
+        "main_thread_executor": False,
+    }
+    calls = {"n": 0}
+
+    class _Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps(partial).encode("utf-8")
+
+    def _urlopen(_url, timeout=10):
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise RuntimeError("stop polling")
+        return _Response()
+
+    monkeypatch.setattr(probe_export_jobs.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(probe_export_jobs.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(probe_export_jobs.time, "monotonic", lambda: 0.0)
+    with pytest.raises(RuntimeError, match="stop polling"):
+        probe_export_jobs._wait_for_ready("http://127.0.0.1:1/mcp")

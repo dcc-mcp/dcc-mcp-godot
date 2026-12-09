@@ -13,6 +13,7 @@ current token in its ``hello`` message before any method is dispatched.
 
 from __future__ import annotations
 
+import getpass
 import hmac
 import os
 import secrets
@@ -20,6 +21,15 @@ import stat
 import tempfile
 from pathlib import Path
 from typing import Any
+
+try:  # pragma: no cover - available on Windows installs via pywin32
+    import win32security  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - non-Windows / minimal install
+    win32security = None  # type: ignore[assignment]
+
+# GENERIC_ALL lives in win32con on some pywin32 versions; avoid a second hard
+# import by falling back to its documented value when the attribute is absent.
+_GENERIC_ALL = getattr(win32security, "GENERIC_ALL", 0x10000000)
 
 TOKEN_ENV = "DCC_MCP_GODOT_BRIDGE_TOKEN"
 TOKEN_FILE_ENV = "DCC_MCP_GODOT_BRIDGE_TOKEN_FILE"
@@ -55,6 +65,79 @@ def token_matches(presented: Any, expected: str) -> bool:
     return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _token_dir_name() -> str:
+    """Return a per-account directory name so co-tenant users never collide."""
+    raw = getpass.getuser() or "unknown"
+    safe = "".join(char if char.isalnum() or char in "-_" else "_" for char in raw)
+    return f"{_DEFAULT_TOKEN_DIR_NAME}-{safe}"
+
+
+def _current_user_sid():  # pragma: no cover - Windows-only helper
+    if win32security is None:
+        return None
+    try:
+        return win32security.LookupAccountName(None, getpass.getuser())[0]
+    except Exception:
+        # An unknown account name must not crash bridge startup; callers treat
+        # a missing SID as "cannot prove privacy" and fail closed where needed.
+        return None
+
+
+def _acl_is_private(path: Path) -> bool:  # pragma: no cover - Windows-only helper
+    """True only when a Windows DACL grants access to the current account alone.
+
+    Well-known service/owner SIDs are allowed because the OS needs them; every
+    other explicit allow ACE is rejected as a shared credential.
+    """
+    if win32security is None:
+        return False
+    try:
+        sid = _current_user_sid()
+        security = win32security.GetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION)
+        dacl = security.GetSecurityDescriptorDacl()
+        if dacl is None or sid is None:
+            return False
+        system = win32security.ConvertStringSidToSid("S-1-5-18")
+        admins = win32security.ConvertStringSidToSid("S-1-5-32-544")
+        for index in range(dacl.GetAceCount()):
+            ace_type, _mask, ace_sid = dacl.GetAce(index)[:3]
+            if ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE:
+                continue
+            if ace_sid not in (sid, system, admins):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _apply_private_acl(path: Path) -> None:  # pragma: no cover - Windows-only helper
+    """Replace a credential path's DACL with an owner-only one."""
+    if win32security is None:
+        return
+    sid = _current_user_sid()
+    if sid is None:
+        return
+    dacl = win32security.ACL()
+    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, _GENERIC_ALL, sid)
+    security = win32security.GetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION)
+    security.SetSecurityDescriptorDacl(1, dacl, 0)
+    win32security.SetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION, security)
+
+
+def _token_parent_is_private(path: Path) -> bool:
+    """True when the containing directory satisfies the reader policy."""
+    try:
+        info = os.stat(path.parent)
+    except OSError:
+        return False
+    if os.name != "nt":
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+    elif not _acl_is_private(path.parent):
+        return False
+    return True
+
+
 def default_token_dir() -> Path:
     """Return a directory whose permissions satisfy ``_token_file_is_private``.
 
@@ -62,20 +145,29 @@ def default_token_dir() -> Path:
     directly in it would be rejected by the privacy check on every watchdog
     poll and the bridge would revoke its own token. Create an owner-only
     subdirectory and validate it before use so a pre-created or linked
-    directory is never adopted.
+    directory is never adopted. The name includes the account so two users
+    sharing a temp root never resolve to the same directory.
     """
-    base = Path(tempfile.gettempdir()) / _DEFAULT_TOKEN_DIR_NAME
+    base = Path(tempfile.gettempdir()) / _token_dir_name()
     base.mkdir(parents=True, exist_ok=True)
-    try:
-        base.chmod(_OWNER_DIR_ONLY)
-    except OSError:  # pragma: no cover - best effort on non-POSIX hosts
-        pass
+    if os.name == "nt":  # pragma: no cover - Windows-only branch
+        _apply_private_acl(base)
+    else:
+        try:
+            base.chmod(_OWNER_DIR_ONLY)
+        except OSError:  # pragma: no cover - best effort on non-POSIX hosts
+            pass
     try:
         info = base.lstat()
     except OSError as exc:  # pragma: no cover - unreadable temp dir
         raise RuntimeError("Unable to create a private bridge token directory") from exc
-    if os.name != "nt":
-        if not stat.S_ISDIR(info.st_mode) or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError("Bridge token directory is not a directory")
+    if os.name == "nt":  # pragma: no cover - Windows-only branch
+        if not _acl_is_private(base):
+            raise RuntimeError("Bridge token directory is not private")
+    else:
+        if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
             raise RuntimeError("Bridge token directory is not owner-only")
         owner = getattr(info, "st_uid", None)
         current_uid = getattr(os, "getuid", lambda: None)()
@@ -93,36 +185,44 @@ def default_token_file() -> Path:
 
 
 def write_token_file(path: Path, token: str) -> None:
-    """Publish ``token`` to an owner-only file, replacing any previous token."""
+    """Publish ``token`` to an owner-only file, replacing any previous token.
+
+    Reject a destination the reader would refuse; otherwise a rotation would
+    report success and the watchdog would revoke the active credential on its
+    next poll. The bytes are written through the descriptor ``mkstemp`` created,
+    never by reopening the pathname, so a concurrent swap cannot redirect them.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Write through a temporary file in the same directory so a concurrent
-    # reader never observes a partially written token.
+    if not _token_parent_is_private(path):
+        raise BridgeAuthError("bridge token directory is not private")
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
     )
     temporary = Path(temporary_name)
     try:
-        # Close the raw descriptor before touching the file by path: Windows
-        # refuses to replace or unlink a file that still has an open handle, and
-        # ``os.fchmod`` does not exist there at all. Restricting permissions by
-        # path is portable and best-effort on non-POSIX hosts; the token file
-        # still lives in the owner's private temp directory.
-        os.close(descriptor)
-        try:
-            os.chmod(temporary, _OWNER_ONLY)
-        except OSError:
-            pass
-        with temporary.open("w", encoding="utf-8") as stream:
+        if os.name != "nt":
+            try:
+                os.fchmod(descriptor, _OWNER_ONLY)
+            except OSError:  # pragma: no cover - best effort
+                pass
+        else:  # pragma: no cover - Windows has no os.fchmod
+            _apply_private_acl(temporary)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1  # ownership transferred to the stream
             stream.write(token)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        try:
-            path.chmod(_OWNER_ONLY)
-        except OSError:
-            # Best effort on platforms without POSIX permissions.
-            pass
+        if os.name == "nt":  # pragma: no cover - Windows-only branch
+            _apply_private_acl(path)
+        else:
+            try:
+                path.chmod(_OWNER_ONLY)
+            except OSError:  # pragma: no cover - best effort
+                pass
     finally:
+        if descriptor != -1:
+            os.close(descriptor)
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
@@ -130,59 +230,82 @@ def write_token_file(path: Path, token: str) -> None:
             pass
 
 
-def _token_file_is_private(path: Path) -> bool:
-    """True only for a regular, non-linked file owned by this user and private.
-
-    A token file is a credential: adopting a symlink, a file owned by another
-    user, or a world-readable file would let a different local process read or
-    redirect the bridge credential. Windows has no useful POSIX mode bits, so
-    there ownership and the owner-only temp directory are the practical checks;
-    the reparse-point check rejects junctions/symlinks there too.
-    """
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
-    # Reject symlinks and junctions and require a regular file.
+def _stat_is_private(info: os.stat_result) -> bool:
+    """Shared privacy predicate for lstat/fstat results."""
     if not stat.S_ISREG(info.st_mode):
         return False
     attributes = int(getattr(info, "st_file_attributes", 0))
     reparse = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
     if attributes & reparse:
         return False
-    # Reject a file owned by a different user when ownership can be checked.
     owner = getattr(info, "st_uid", None)
     current_uid = getattr(os, "getuid", lambda: None)()
     if owner is not None and current_uid is not None and owner != current_uid:
         return False
-    # On POSIX, refuse group/world accessibility; a token file is owner-only.
-    if os.name != "nt":
-        if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-            return False
-        # The containing directory must not be group/world writable either, or a
-        # different user could replace the file even if it is currently private.
-        try:
-            parent = os.stat(path.parent)
-        except OSError:
-            return False
-        if parent.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            return False
+    if os.name != "nt" and info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        return False
+    return True
+
+
+def _token_file_is_private(path: Path) -> bool:
+    """True only for a regular, non-linked file owned by this user and private.
+
+    A token file is a credential: adopting a symlink, a file owned by another
+    user, or a world-readable file would let a different local process read or
+    redirect the bridge credential. On Windows the ACL is checked in addition
+    to the regular-file and reparse-point checks.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not _stat_is_private(info) or not _token_parent_is_private(path):
+        return False
+    if os.name == "nt":  # pragma: no cover - Windows-only branch
+        return _acl_is_private(path)
     return True
 
 
 def read_token_file(path: Path) -> str | None:
     """Read a stored token, or ``None`` when absent or unusable.
 
-    The same ownership/permission/symlink checks apply to the initial load and
-    to every watchdog poll, so a credential swapped in behind the bridge's back
-    is never adopted from an unsafe file.
+    Validate and read the *same* open descriptor: the privacy check applies to
+    the file actually read, not to a pathname that could be swapped in between
+    an ``lstat`` and a second open. The same checks apply on every watchdog
+    poll, so a credential replaced behind the bridge's back is never adopted.
     """
-    if not _token_file_is_private(path):
+    if not _token_parent_is_private(path):
+        return None
+    # Windows has no O_NOFOLLOW: compare lstat identity with the opened file so
+    # a symlink/junction cannot redirect the read to another file.
+    try:
+        link_info = os.lstat(path)
+    except OSError:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
         return None
     try:
-        token = path.read_text(encoding="utf-8").strip()
+        opened = os.fstat(descriptor)
+        if (getattr(opened, "st_ino", None), getattr(opened, "st_dev", None)) != (
+            getattr(link_info, "st_ino", None),
+            getattr(link_info, "st_dev", None),
+        ):
+            return None
+        if not _stat_is_private(opened):
+            return None
+        if os.name == "nt" and not _acl_is_private(path):  # pragma: no cover
+            return None
+        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+            descriptor = -1
+            token = stream.read().strip()
     except (OSError, UnicodeError):
         return None
+    finally:
+        if descriptor != -1:
+            os.close(descriptor)
     return token if len(token) >= TOKEN_MIN_LENGTH else None
 
 

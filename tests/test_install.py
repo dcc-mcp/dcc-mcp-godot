@@ -710,6 +710,11 @@ def test_release_install_enforces_signature_policy(tmp_path: Path, monkeypatch) 
     destination = tmp_path / "addons" / "dcc_mcp_godot"
     destination.mkdir(parents=True)
     (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    # The release source defines the files that must be covered by the manifest.
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
 
     # Build an unsigned manifest: valid checksums, no signature.
     monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
@@ -722,3 +727,56 @@ def test_release_install_enforces_signature_policy(tmp_path: Path, monkeypatch) 
     # With a key configured, the same unsigned manifest must be rejected.
     monkeypatch.setenv(addon_manifest.SIGNING_KEY_ENV, "test-signing-key")
     assert install_project._verify_shipped_manifest(destination) is False
+
+
+def test_verify_manifest_rejects_undeclared_release_file(tmp_path: Path, monkeypatch) -> None:
+    """A manifest omitting a release-owned file must fail even with extras allowed."""
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    (source / "capabilities.gd").write_text("extends Node\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    # Manifest declares only plugin.cfg; capabilities.gd is omitted.
+    declared = {"plugin.cfg": addon_manifest.build_manifest(source)["files"]["plugin.cfg"]}
+    document = {
+        "schema": addon_manifest.MANIFEST_SCHEMA,
+        "algorithm": "sha256",
+        "files": declared,
+        "signed": False,
+    }
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    for name in ("plugin.cfg", "capabilities.gd"):
+        (destination / name).write_bytes((source / name).read_bytes())
+    (destination / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    assert install_project._verify_shipped_manifest(destination) is False
+
+
+def test_legacy_force_failure_preserves_installed_addon(tmp_path: Path, monkeypatch) -> None:
+    """A rejected legacy --force update must leave the old addon in place."""
+    from dcc_mcp_godot import install_project
+
+    project = tmp_path / "project"
+    destination = project / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Installed\n", encoding="utf-8")
+    (project / "project.godot").write_text("[application]\n", encoding="utf-8")
+
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Update\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+
+    def _reject(_destination):
+        raise install_project.ReceiptError("installed_addon_manifest_missing_or_invalid")
+
+    monkeypatch.setattr(install_project, "_write_installed_manifest", _reject)
+    with pytest.raises(install_project.ReceiptError):
+        install_project.install_addon(project, overwrite=True)
+    assert (destination / "plugin.cfg").read_text(encoding="utf-8") == "[plugin]\nname=Installed\n"

@@ -22,6 +22,29 @@ from pathlib import Path
 from live_godot_smoke import _mcp_post, _tool_context
 
 REQUIRED_SKILLS = ("godot-export", "godot-script", "godot-editor")
+# The MCP layer refuses main-thread tools until every execution bit is ready.
+# A loopback bridge connection alone does not mean the editor can execute yet.
+READINESS_BITS = ("dcc", "host_execution_bridge", "main_thread_executor")
+READINESS_TIMEOUT = 90.0
+
+
+def _wait_for_ready(mcp_url: str) -> dict[str, object]:
+    """Wait for /v1/readyz to report the host execution path as ready."""
+    url = f"{mcp_url.rsplit('/mcp', 1)[0]}/v1/readyz"
+    deadline = time.monotonic() + READINESS_TIMEOUT
+    report: dict[str, object] = {}
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if isinstance(payload, dict):
+                report = payload
+                if all(bool(report.get(bit)) for bit in READINESS_BITS):
+                    return report
+        except (urllib.error.URLError, OSError, ValueError):
+            report = {}
+        time.sleep(0.1)
+    raise RuntimeError(f"backend not ready: {report!r}")
 
 # A loopback bridge connection is not a ready backend: the adapter publishes
 # these execution bits from its own monitor, and tools that need the host
@@ -290,9 +313,14 @@ func prepare(arguments: Dictionary) -> Dictionary:
         while not get_bridge().is_connected():
             assert editor.poll() is None and time.monotonic() < deadline
             time.sleep(0.1)
-        # A connected bridge can still refuse tools/call with -32002 until the
-        # adapter publishes all host execution bits; wait for the strict gate.
+        # A connected socket is not a ready editor: tool calls are refused
+        # until the adapter publishes every host execution bit. Wait on both
+        # strict gates before issuing tools/call, and fail early if the editor
+        # exits while we are waiting.
         wait_for_backend_ready(server.mcp_url)
+        _wait_for_ready(server.mcp_url)
+        if editor.poll() is not None:
+            raise AssertionError("editor exited before the backend became ready")
         inventory()
         call("load_skill", {"skill_names": list(REQUIRED_SKILLS)})
         inventory()

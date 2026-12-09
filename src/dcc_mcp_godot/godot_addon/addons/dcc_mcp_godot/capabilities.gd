@@ -484,8 +484,9 @@ func _save_scene(params: Dictionary) -> Dictionary:
 	# either save branch, including the headless re-save path.
 	var implicit := root.scene_file_path
 	if not implicit.is_empty():
-		var checked_implicit := _validated_path(implicit, ["tscn"])
-		if checked_implicit.has("error"): return _error(checked_implicit.error)
+		# Confinement only: the open scene may be a binary .scn, and the explicit
+		# save-as .tscn restriction must not apply to an implicit save.
+		if not _write_is_confined(implicit): return _error(_write_confinement_error(implicit))
 	if DisplayServer.get_name() == "headless" and not implicit.is_empty():
 		EditorInterface.save_scene_as(implicit, false)
 		return {"saved": true, "scene_path": implicit}
@@ -1816,10 +1817,12 @@ func _get_scene_dependencies(params: Dictionary) -> Dictionary:
 
 func _cross_scene_set_property(params: Dictionary) -> Dictionary:
 	var changed: Array[String] = []
-	for path in _collect_files("res://", ["tscn"]):
-		# Batch writes must enforce the same central denylist as single writes:
-		# a discovered scene path is still a caller-influenced write target.
+	# Validate every candidate before the first save: a late protected path would
+	# otherwise leave earlier scenes modified while the RPC reports an error.
+	var candidates := _collect_files("res://", ["tscn"])
+	for path in candidates:
 		if not _write_is_confined(path): return _error(_write_confinement_error(path))
+	for path in candidates:
 		var packed = load(path)
 		if not packed is PackedScene: continue
 		var root = packed.instantiate()
@@ -2047,6 +2050,9 @@ func _collect_all_addon_files(path: String, output: Array[String], depth: int) -
 	if depth > 64 or output.size() >= 100000: return 1
 	var directory := DirAccess.open(path)
 	if directory == null: return 1
+	# Godot filters dot-prefixed entries unless include_hidden is requested;
+	# without it an undeclared hidden file would escape verification.
+	directory.set_include_hidden(true)
 	directory.list_dir_begin()
 	var name := directory.get_next()
 	while not name.is_empty():

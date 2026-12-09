@@ -436,7 +436,6 @@ def _source_is_release() -> bool:
     hook.
     """
     import importlib.metadata
-    import sysconfig
 
     if os.environ.get("DCC_MCP_GODOT_DEV_SOURCE", "").strip().lower() in {"1", "true", "yes", "on"}:
         return False
@@ -453,13 +452,22 @@ def _source_is_release() -> bool:
                 return False
     except (OSError, ValueError, TypeError):
         pass
-    # A regular wheel install places the package inside site-packages.
-    purelib = sysconfig.get_paths().get("purelib", "")
-    if not purelib:
-        return False
-    base = Path(purelib).resolve()
-    package = Path(__file__).resolve().parent
-    return base in package.parents
+    # A non-editable installed distribution is a release regardless of where
+    # its files live: user-site installs sit outside the default purelib path.
+    # distribution.files ties the running package to the recorded wheel.
+    package = Path(__file__).resolve()
+    try:
+        files = distribution.files or []
+        locate = getattr(distribution, "locate_file", lambda entry: Path(entry))
+        return any(
+            package == locate(entry).resolve()
+            for entry in files
+            if str(entry).replace("\\", "/").endswith("install_project.py")
+        )
+    except (OSError, ValueError, TypeError):
+        # Without a usable file index, fall back to metadata presence: a
+        # non-editable distribution is still a release, never a dev tree.
+        return True
 
 
 def _verify_shipped_manifest(destination: Path) -> bool:
@@ -472,18 +480,37 @@ def _verify_shipped_manifest(destination: Path) -> bool:
     own, and those must not invalidate the release-owned files being verified.
     The strict full-tree check remains in force for every other caller.
     """
-    from .addon_manifest import SIGNING_KEY_ENV, load_manifest, verify_manifest
+    from .addon_manifest import (
+        MANIFEST_NAME,
+        SIGNING_KEY_ENV,
+        _relative_files,
+        load_manifest,
+        verify_manifest,
+    )
 
     shipped = load_manifest(destination)
     if shipped is None:
         return False
+    # Every file in the release source is owned by the release; preserved extras
+    # in the destination are not. Requiring the source set here keeps `allow_extra`
+    # from accepting a manifest that omits a shipped file such as capabilities.gd.
+    source = addon_source()
+    required = {
+        path.relative_to(source).as_posix()
+        for path in _relative_files(source)
+        if path.name != MANIFEST_NAME
+    }
     # A configured signing key means updates must carry a valid HMAC, not just
     # matching checksums; otherwise a matching unsigned replacement manifest
     # would pass installation while `verify-addon` rejects the same tree.
     require_signature = bool(os.environ.get(SIGNING_KEY_ENV))
     return bool(
         verify_manifest(
-            destination, shipped, allow_extra=True, require_signature=require_signature
+            destination,
+            shipped,
+            allow_extra=True,
+            require_signature=require_signature,
+            required_paths=required,
         )["ok"]
     )
 
@@ -516,8 +543,29 @@ def install_addon(project: Path, *, overwrite: bool = False) -> Path:
     destination = project / "addons" / "dcc_mcp_godot"
     if destination.exists() and not overwrite:
         raise FileExistsError(f"Addon already exists: {destination}; pass --force to replace it")
-    shutil.copytree(addon_source(), destination, dirs_exist_ok=overwrite)
-    _write_installed_manifest(destination)
+    # Stage and verify before touching the destination: a rejected update must
+    # leave the previously installed addon intact (the legacy path has no
+    # receipt transaction to roll it back).
+    staged = destination.parent / f".{destination.name}.legacy-stage-{uuid.uuid4().hex}"
+    backup = destination.parent / f".{destination.name}.legacy-backup-{uuid.uuid4().hex}"
+    try:
+        shutil.copytree(addon_source(), staged)
+        _write_installed_manifest(staged)
+    except Exception:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    had_destination = destination.exists()
+    try:
+        if had_destination:
+            shutil.move(str(destination), str(backup))
+        shutil.move(str(staged), str(destination))
+    except Exception:
+        if had_destination and backup.exists() and not destination.exists():
+            shutil.move(str(backup), str(destination))
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
     return destination
 
 

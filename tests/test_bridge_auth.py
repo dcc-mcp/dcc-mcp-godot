@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import socket
+from pathlib import Path
 
 import pytest
 import websockets
@@ -425,9 +426,78 @@ def test_default_token_file_uses_private_directory(monkeypatch, tmp_path) -> Non
     monkeypatch.setenv(bridge_auth.TOKEN_FILE_ENV, "")
     monkeypatch.setattr(bridge_auth.tempfile, "gettempdir", lambda: str(tmp_path))
     token_file = bridge_auth.default_token_file()
-    assert token_file.parent.name == bridge_auth._DEFAULT_TOKEN_DIR_NAME
+    assert token_file.parent.name.startswith(bridge_auth._DEFAULT_TOKEN_DIR_NAME + "-")
     assert token_file.name == bridge_auth._DEFAULT_TOKEN_FILE_NAME
     token = bridge_auth.load_or_create_token(token_file)
     assert bridge_auth.read_token_file(token_file) == token
     if os.name != "nt":
         assert token_file.parent.stat().st_mode & 0o077 == 0
+
+
+def test_default_token_dir_is_per_account(monkeypatch, tmp_path) -> None:
+    """Two accounts sharing a temp root must not resolve to the same directory."""
+    from dcc_mcp_godot import bridge_auth
+
+    monkeypatch.setenv(bridge_auth.TOKEN_FILE_ENV, "")
+    monkeypatch.setattr(bridge_auth.tempfile, "gettempdir", lambda: str(tmp_path))
+    # Fake account names cannot map to Windows SIDs; the ACL policy is covered
+    # separately, so stub it here to isolate the per-user path derivation.
+    monkeypatch.setattr(bridge_auth, "_apply_private_acl", lambda _p: None)
+    monkeypatch.setattr(bridge_auth, "_acl_is_private", lambda _p: True)
+    monkeypatch.setattr(bridge_auth.getpass, "getuser", lambda: "alice")
+    first = bridge_auth.default_token_dir()
+    monkeypatch.setattr(bridge_auth.getpass, "getuser", lambda: "bob")
+    second = bridge_auth.default_token_dir()
+    assert first != second
+    assert "alice" in first.name and "bob" in second.name
+
+
+def test_write_token_file_does_not_reopen_pathname(monkeypatch, tmp_path) -> None:
+    """Credential bytes must go through the mkstemp descriptor, not a re-open."""
+    from dcc_mcp_godot import bridge_auth
+
+    monkeypatch.setattr(
+        Path,
+        "open",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("token file was reopened by path")
+        ),
+    )
+    path = tmp_path / "bridge.token"
+    token = bridge_auth.generate_token()
+    bridge_auth.write_token_file(path, token)
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        assert os.read(descriptor, 4096).decode("utf-8") == token
+    finally:
+        os.close(descriptor)
+
+
+def test_write_token_file_rejects_world_writable_parent(tmp_path) -> None:
+    """A rotation into a directory the reader rejects must fail before writing."""
+    from dcc_mcp_godot import bridge_auth
+
+    if os.name == "nt":
+        pytest.skip("POSIX mode bits are not meaningful on Windows")
+    unsafe = tmp_path / "shared"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    try:
+        with pytest.raises(bridge_auth.BridgeAuthError):
+            bridge_auth.write_token_file(unsafe / "bridge.token", bridge_auth.generate_token())
+        assert not (unsafe / "bridge.token").exists()
+    finally:
+        unsafe.chmod(0o700)
+
+
+def test_read_token_file_rejects_acl_without_current_user(monkeypatch, tmp_path) -> None:
+    """A credential with a shared ACL must be rejected on Windows."""
+    from dcc_mcp_godot import bridge_auth
+
+    token = bridge_auth.generate_token()
+    path = tmp_path / "shared.token"
+    path.write_text(token, encoding="utf-8")
+    monkeypatch.setattr(bridge_auth.os, "name", "nt")
+    monkeypatch.setattr(bridge_auth, "_token_parent_is_private", lambda _p: True)
+    monkeypatch.setattr(bridge_auth, "_acl_is_private", lambda _p: False)
+    assert bridge_auth.read_token_file(path) is None

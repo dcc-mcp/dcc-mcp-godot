@@ -845,7 +845,10 @@ def _assert_token_file_backed(running: DccBridge | None) -> None:
     nothing. Reporting success there would be a lie, so callers must be told the
     token is externally configured and must be rotated by updating that source.
     """
-    if isinstance(running, GodotDccBridge) and running._explicit_token:
+    configured = os.environ.get(TOKEN_ENV)
+    if (configured is not None and bool(configured)) or (
+        isinstance(running, GodotDccBridge) and running._explicit_token
+    ):
         raise BridgeTokenConfigurationError(
             "bridge token is configured through the environment; "
             "rotate it by updating that configuration and restarting"

@@ -62,26 +62,33 @@ def _run_serve(arguments: Sequence[str]) -> int:
 
 def _security_main(verb: str, rest: list[str]) -> int:
     """Handle the security-maintenance subcommands with machine-readable output."""
-    if verb == "rotate-token":
-        import hashlib
+    if verb in {"rotate-token", "revoke-token"}:
+        try:
+            if verb == "rotate-token":
+                import hashlib
 
-        token = bridge.rotate_bridge_token()
-        fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
-        # Never print the token itself: it is shared with the editor through the
-        # owner-only file. A short fingerprint is enough to confirm rotation.
-        print(
-            json.dumps(
-                {
-                    "status": "ok",
-                    "token_file": str(default_token_file()),
-                    "token_fingerprint": fingerprint,
-                }
-            )
-        )
-        return 0
-    if verb == "revoke-token":
-        removed = bridge.revoke_bridge_token()
-        print(json.dumps({"status": "ok", "revoked": removed}))
+                token = bridge.rotate_bridge_token()
+                fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+                # Never print the token itself: it is shared with the editor
+                # through the owner-only file. A short fingerprint is enough.
+                print(
+                    json.dumps(
+                        {
+                            "status": "ok",
+                            "scope": "token_file",
+                            "token_file": str(default_token_file()),
+                            "token_fingerprint": fingerprint,
+                        }
+                    )
+                )
+            else:
+                removed = bridge.revoke_bridge_token()
+                print(json.dumps({"status": "ok", "scope": "token_file", "revoked": removed}))
+        except bridge.BridgeTokenConfigurationError as exc:
+            # In a separate CLI process the running server may use an explicit
+            # env token this process cannot see; the guard rejects that case.
+            print(json.dumps({"status": "error", "reason": "explicit_token", "message": str(exc)}))
+            return 2
         return 0
     if verb == "verify-addon":
         # ``addon_source`` belongs to install_project, not addon_manifest. Use

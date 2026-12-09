@@ -200,3 +200,30 @@ def test_host_rejects_symlink_traversal() -> None:
     assert "symbolic link" in body
     symlink_walk = source[source.index("func _path_has_symlink(") :]
     assert "directory.is_link(part)" in symlink_walk
+
+
+def test_batch_scene_write_validates_all_candidates_before_first_save() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    start = source.index("func _cross_scene_set_property(")
+    body = source[start : source.index("func _detect_circular_dependencies(", start)]
+    first_loop = body.index("for path in candidates:")
+    confinement = body.index("_write_is_confined(path)", first_loop)
+    save_loop = body.index("for path in candidates:", first_loop + 1)
+    save = body.index("ResourceSaver.save(", confinement)
+    assert confinement < save_loop < save
+
+
+def test_implicit_save_applies_confinement_without_tscn_extension_check() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    start = source.index("var implicit := root.scene_file_path")
+    body = source[start : source.index("func _add_node(", start)]
+    assert "_write_is_confined(implicit)" in body
+    assert "_validated_path(implicit" not in body
+
+
+def test_integrity_traversal_includes_hidden_entries() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    start = source.index("func _collect_all_addon_files(")
+    body = source[start : source.index("func _get_export_info(", start)]
+    assert "directory.set_include_hidden(true)" in body
+    assert "directory.list_dir_begin()" in body

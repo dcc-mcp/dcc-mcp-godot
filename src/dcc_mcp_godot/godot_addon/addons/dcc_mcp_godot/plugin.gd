@@ -161,9 +161,18 @@ func _bridge_token() -> String:
 		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/var/tmp"): default_dir = "/var/tmp"
 		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/usr/tmp"): default_dir = "/usr/tmp"
 		if default_dir.is_empty(): return ""
-		# Python places the token in an owner-only dcc-mcp-godot/ subdirectory
+		# Python places the token in an owner-only, per-account subdirectory
 		# because a bare /tmp is world-writable and its privacy check rejects it.
-		path = default_dir.path_join("dcc-mcp-godot").path_join("bridge.token")
+		# Mirror getpass.getuser()'s environment lookup order exactly.
+		var account := OS.get_environment("LOGNAME")
+		if account.is_empty(): account = OS.get_environment("USER")
+		if account.is_empty(): account = OS.get_environment("LNAME")
+		if account.is_empty(): account = OS.get_environment("USERNAME")
+		if account.is_empty(): return ""
+		var regex := RegEx.new()
+		regex.compile("[^A-Za-z0-9_-]")
+		var safe := regex.sub(account, "_", true)
+		path = default_dir.path_join("dcc-mcp-godot-%s" % safe).path_join("bridge.token")
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null: return ""
 	var token := file.get_as_text().strip_edges()
