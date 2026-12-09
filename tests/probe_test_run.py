@@ -1,13 +1,15 @@
 """Real editor MCP acceptance for the in-editor GDScript test-suite API.
 
 Drives ``test_run`` through the production HTTP MCP bridge against a real
-headless Godot editor. Covers the three reviewed paths:
+headless Godot editor. Covers the reviewed paths:
 
 1. a documented ``@tool`` suite runs (and an unannotated copy loads as
    ``load_error``);
 2. an assertion recorded by ``after_each()`` fails its test instead of being
    dropped;
-3. an unknown suite name is reported as ``unknown_suite`` without breaking the
+3. a GDScript runtime error that aborts a test is reported as a failure;
+4. a failing assertion in ``after_all()`` fails its suite;
+5. an unknown suite name is reported as ``unknown_suite`` without breaking the
    response envelope.
 """
 
@@ -56,6 +58,28 @@ NO_TOOL_SUITE = """extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"
 
 func test_body() -> void:
     assert_true(true)
+"""
+
+# A runtime error aborts the test method; Object.call() still returns null and
+# the runner used to report the aborted test as a pass with no failures.
+RUNTIME_ERROR_SUITE = """@tool
+extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"
+
+func test_body() -> void:
+    var values: Array = []
+    var index := values.size()
+    assert_equal(values[index], 1)
+"""
+
+# A failing assertion in after_all() used to be dropped, leaving the suite green.
+AFTER_ALL_SUITE = """@tool
+extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"
+
+func test_body() -> void:
+    pass
+
+func after_all() -> void:
+    assert_true(false, "review teardown failure")
 """
 
 
@@ -122,6 +146,10 @@ def run(godot, out):
     (work / "tests/test_probe_tool_suite.gd").write_text(TOOL_SUITE, encoding="utf-8")
     (work / "tests/test_probe_cleanup_suite.gd").write_text(CLEANUP_SUITE, encoding="utf-8")
     (work / "tests/test_probe_no_tool_suite.gd").write_text(NO_TOOL_SUITE, encoding="utf-8")
+    (work / "tests/test_probe_runtime_error_suite.gd").write_text(
+        RUNTIME_ERROR_SUITE, encoding="utf-8"
+    )
+    (work / "tests/test_probe_after_all_suite.gd").write_text(AFTER_ALL_SUITE, encoding="utf-8")
     (work / "project.godot").write_text(
         'config_version=5\n[application]\nconfig/name="test-run-probe"\n'
         '[editor_plugins]\nenabled=PackedStringArray("res://addons/dcc_mcp_godot/plugin.cfg")\n',
@@ -261,6 +289,33 @@ def run(godot, out):
         check(
             any(f.get("message") == "cleanup assertion" for f in suite["failures"]),
             "after_each assertion detail retained",
+        )
+
+        # Path 4: a GDScript runtime error that aborts a test is reported as a
+        # failure with detail, not silently counted as a pass.
+        data = call_test_run("test_probe_runtime_error_suite")
+        check(data.get("total_failed") == 1, "runtime error is counted as a failed test")
+        check(data.get("total_passed") == 0, "runtime error is not counted as a pass")
+        suite = data["suites"][0]
+        check(suite["status"] == "failed", "suite with a runtime error reports failed")
+        check(
+            any(f.get("assertion") == "runtime_error" for f in suite["failures"]),
+            "runtime error failure detail retained",
+        )
+
+        # Path 5: a failing assertion in after_all() fails its suite. The test
+        # body still passes; only the teardown failure is added.
+        data = call_test_run("test_probe_after_all_suite")
+        check(data.get("total_failed") == 1, "after_all assertion is counted as a failure")
+        suite = data["suites"][0]
+        check(
+            any(t["name"] == "after_all" and t["status"] == "failed" for t in suite["tests"]),
+            "after_all failure recorded as a test result",
+        )
+        check(suite["status"] == "failed", "suite with a failing after_all reports failed")
+        check(
+            any(f.get("message") == "review teardown failure" for f in suite["failures"]),
+            "after_all assertion detail retained",
         )
 
         # Path 3: unknown suite name surfaces without breaking the envelope.

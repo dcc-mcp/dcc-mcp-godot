@@ -69,6 +69,14 @@ Failures include the test name, assertion name, message, and detail. A test with
 no recorded failures passes. The base class caps recorded failures at 1000 per
 suite.
 
+Failures in lifecycle hooks (`before_each`, `after_each`, `after_all`) are
+collected as well: an assertion in a cleanup hook fails the test or suite rather
+than being silently dropped. Runtime GDScript errors (for example an
+out-of-bounds array access) are also reported as failures. A method aborted by
+such an error produces an `assertion: "runtime_error"` failure with the engine
+error message, so it is never counted as a passing test. Error capture uses the
+engine's `Logger` API where available and is skipped on builds without it.
+
 ## Running the suite
 
 Load the `godot-testing-qa` skill, then call `test_run`:

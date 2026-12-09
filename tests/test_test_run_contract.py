@@ -18,6 +18,7 @@ ROOT = Path(__file__).parents[1]
 ADDON = ROOT / "src" / "dcc_mcp_godot" / "godot_addon" / "addons" / "dcc_mcp_godot"
 CAPABILITIES = ADDON / "capabilities.gd"
 SUITE_BASE = ADDON / "mcp_test_suite.gd"
+ERROR_LOGGER = ADDON / "test_error_logger.gd"
 TOOLS_YAML = ROOT / "src" / "dcc_mcp_godot" / "skills" / "godot-testing-qa" / "tools.yaml"
 SKILL_MD = ROOT / "src" / "dcc_mcp_godot" / "skills" / "godot-testing-qa" / "SKILL.md"
 EXAMPLE = ROOT / "tests" / "godot_project" / "tests" / "test_example_suite.gd"
@@ -156,6 +157,41 @@ def test_after_each_assertions_are_collected_for_the_current_test() -> None:
     assert run.index(after_hook) < run.index(drain)
 
 
+def test_after_all_assertions_are_collected_into_a_failure() -> None:
+    run = _body("_run_test_suite(", "_script_extends_test_suite(")
+    assert 'var after_all_error := _safe_hook(instance, "after_all")' in run
+    # The assertion buffer is drained after after_all(), and the teardown
+    # failures are appended to the suite report and counted as a failed test.
+    assert run.index("var teardown_failures: Array[Dictionary] = []") < run.index(
+        'var after_all_error := _safe_hook(instance, "after_all")'
+    )
+    assert run.index('var after_all_error := _safe_hook(instance, "after_all")') < run.index(
+        '"name": "after_all", "status": "failed", "failures": teardown_failures'
+    )
+    assert '"name": "after_all"' in run
+    assert "report.failed += 1" in run
+
+
+def test_runtime_errors_are_captured_and_reported_as_failures() -> None:
+    run = _body("_run_test_suite(", "_script_extends_test_suite(")
+    assert "OS.add_logger(error_logger)" in run
+    assert "OS.remove_logger(error_logger)" in run
+    assert '"assertion": "runtime_error"' in run
+    assert "GDScript runtime error aborted the test" in run
+    # The error buffer is cleared before every hook/test and drained after, so
+    # one aborted method cannot contaminate the next test's result.
+    assert run.index("_clear_test_errors(error_logger)") < run.index(
+        "_drain_test_errors(error_logger)"
+    )
+
+
+def test_error_logger_is_version_gated() -> None:
+    body = _body("_new_test_error_logger(", "_clear_test_errors(")
+    assert 'ClassDB.class_exists("Logger")' in body
+    assert "res://addons/dcc_mcp_godot/test_error_logger.gd" in body
+    assert "if types != expected: return null" in body
+
+
 def test_counts_cover_suites_and_individual_tests() -> None:
     body = _body("_test_run(", "_discover_test_suites(")
     for key in (
@@ -199,6 +235,15 @@ def test_base_class_provides_assertions_and_lifecycle_hooks() -> None:
     # Assertions record failures instead of aborting the run.
     assert "_failures.append" in source
     assert "MAX_FAILURES" in source
+
+
+def test_error_logger_captures_gdscript_errors() -> None:
+    source = ERROR_LOGGER.read_text(encoding="utf-8")
+    assert "extends Logger" in source
+    assert "func _log_error(" in source
+    assert "func _log_message(" in source
+    assert "func drain_errors()" in source
+    assert "func clear_errors()" in source
 
 
 def test_example_suite_extends_the_base_class() -> None:
