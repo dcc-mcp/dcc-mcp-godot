@@ -40,11 +40,97 @@ const RUNTIME_ACTIONS := [
 	"get_test_report", "get_performance_monitors",
 ]
 
+# Records the do/undo operations that the single-step handlers would normally
+# register on the editor UndoRedoManager. A failed batch is rewound from these
+# records without ever touching the manager: Godot exposes no GDScript API to
+# keep the manager's mirror undo/redo stacks in sync with a raw UndoRedo.undo(),
+# so rewinding through the manager would break undo of edits made before the
+# batch. On success the whole transaction is replayed into the manager as one
+# action, so a single editor undo reverts the batch and pre-batch history stays
+# intact.
+class BatchUndo extends RefCounted:
+	var _steps: Array[Dictionary] = []
+	var _current: Dictionary = {}
+
+	func create_action(name: String, _mode := 0, _context = null, _backward := false, _mark := true) -> void:
+		_current = {"name": name, "do": [], "undo": []}
+
+	func add_do_method(object: Object, method: StringName, ...args) -> void:
+		_current["do"].append({"kind": "method", "object": object, "method": method, "args": args.duplicate()})
+
+	func add_undo_method(object: Object, method: StringName, ...args) -> void:
+		_current["undo"].append({"kind": "method", "object": object, "method": method, "args": args.duplicate()})
+
+	func add_do_property(object: Object, property: StringName, value) -> void:
+		_current["do"].append({"kind": "property", "object": object, "property": property, "value": value})
+
+	func add_undo_property(object: Object, property: StringName, value) -> void:
+		_current["undo"].append({"kind": "property", "object": object, "property": property, "value": value})
+
+	func add_do_reference(object: Object) -> void:
+		_current["do"].append({"kind": "reference", "object": object, "value": null})
+
+	func add_undo_reference(object: Object) -> void:
+		_current["undo"].append({"kind": "reference", "object": object, "value": null})
+
+	func commit_action(_execute := true) -> void:
+		if _current.is_empty(): return
+		for op in _current["do"]:
+			_apply(op)
+		_steps.append(_current)
+		_current = {}
+
+	# Apply recorded undo operations in reverse step order but in registration
+	# order within a step, matching Godot's non-backward undo execution. Nodes
+	# introduced by a reverted add (do-reference) are freed once detached.
+	func rewind() -> void:
+		for step_index in range(_steps.size() - 1, -1, -1):
+			for op in _steps[step_index]["undo"]:
+				_apply(op)
+			for op in _steps[step_index]["do"]:
+				if str(op.get("kind", "")) != "reference": continue
+				var object: Object = op.get("object") as Object
+				if object is Node and is_instance_valid(object) and not (object as Node).is_inside_tree():
+					object.free()
+
+	# Register one manager action: do operations in forward order for redo,
+	# undo operations in reverse step order so one editor undo rewinds all steps.
+	func replay(manager) -> void:
+		manager.create_action("DCC-MCP: Batch (%d steps)" % _steps.size())
+		for step in _steps:
+			for op in step["do"]:
+				_register(manager, op, true)
+		for step_index in range(_steps.size() - 1, -1, -1):
+			for op in _steps[step_index]["undo"]:
+				_register(manager, op, false)
+		# The scene already reflects the do operations; record the action
+		# without executing them a second time.
+		manager.commit_action(false)
+
+	func _apply(op: Dictionary) -> void:
+		var object: Object = op.get("object") as Object
+		if object == null or not is_instance_valid(object): return
+		match str(op.get("kind", "")):
+			"method": Callable(object, StringName(op.get("method", ""))).callv(op.get("args", []))
+			"property": object.set(StringName(op.get("property", "")), op.get("value"))
+			"reference": pass
+
+	func _register(manager, op: Dictionary, is_do: bool) -> void:
+		var object: Object = op.get("object") as Object
+		if object == null or not is_instance_valid(object): return
+		var prefix := "add_do_" if is_do else "add_undo_"
+		match str(op.get("kind", "")):
+			"method": manager.callv(prefix + "method", [object, op.get("method", "")] + op.get("args", []))
+			"property": manager.callv(prefix + "property", [object, op.get("property", ""), op.get("value")])
+			"reference": manager.callv(prefix + "reference", [object])
+
+
 var _plugin: EditorPlugin
 var _messages: Array[Dictionary] = []
 var _pending_preview: Dictionary = {}
 var _pending_resource_preview: Dictionary = {}
 var _resource_preview_generation := 0
+var _batch_undo: BatchUndo = null
 
 const RESOURCE_PREVIEW_TIMEOUT_MS := 20000
 const RESOURCE_PREVIEW_MAX_DIMENSION := 1024
@@ -407,7 +493,7 @@ func _add_existing_node(node: Node, parent_path: String, own_children: bool = fa
 	if parent == null:
 		node.free()
 		return _error("Parent node not found: %s" % parent_path)
-	var undo := _plugin.get_undo_redo()
+	var undo = _undo_for_edit()
 	undo.create_action("DCC-MCP: Add %s" % node.name)
 	undo.add_do_method(parent, "add_child", node)
 	undo.add_do_property(node, "owner", root)
@@ -426,7 +512,7 @@ func _delete_node(params: Dictionary) -> Dictionary:
 	if node == null or node == root: return _error("A non-root scene node is required")
 	var parent := node.get_parent()
 	var index := node.get_index()
-	var undo := _plugin.get_undo_redo()
+	var undo = _undo_for_edit()
 	undo.create_action("DCC-MCP: Delete %s" % node.name)
 	undo.add_do_method(parent, "remove_child", node)
 	undo.add_undo_method(parent, "add_child", node)
@@ -451,12 +537,17 @@ func _move_node(params: Dictionary) -> Dictionary:
 	if node == null or parent == null or node == EditorInterface.get_edited_scene_root(): return _error("Valid non-root node and parent are required")
 	if node == parent or node.is_ancestor_of(parent): return _error("Cannot create a scene-tree cycle")
 	var old_parent := node.get_parent()
-	var undo := _plugin.get_undo_redo()
+	var old_index := node.get_index()
+	var keep_transform := bool(params.get("keep_global_transform", true))
+	var undo = _undo_for_edit()
 	undo.create_action("DCC-MCP: Move %s" % node.name)
-	undo.add_do_method(node, "reparent", parent, bool(params.get("keep_global_transform", true)))
-	undo.add_undo_method(node, "reparent", old_parent, bool(params.get("keep_global_transform", true)))
+	undo.add_do_method(node, "reparent", parent, keep_transform)
+	undo.add_undo_method(node, "reparent", old_parent, keep_transform)
+	# reparent appends the node as the last child, so undoing the move without
+	# restoring the original index silently reorders the scene.
+	undo.add_undo_method(old_parent, "move_child", node, old_index)
 	undo.commit_action()
-	return {"moved": true, "path": str(node.get_path())}
+	return {"moved": true, "path": str(node.get_path()), "previous_index": old_index}
 
 
 func _update_property(params: Dictionary) -> Dictionary:
@@ -466,7 +557,7 @@ func _update_property(params: Dictionary) -> Dictionary:
 	if not _has_property(node, property_name): return _error("Property not found: %s" % property_name)
 	var previous = node.get(property_name)
 	var value = _coerce_value(previous, params.get("value"))
-	var undo := _plugin.get_undo_redo()
+	var undo = _undo_for_edit()
 	undo.create_action("DCC-MCP: Set %s" % property_name)
 	undo.add_do_property(node, property_name, value)
 	undo.add_undo_property(node, property_name, previous)
@@ -512,7 +603,7 @@ func _rename_node(params: Dictionary) -> Dictionary:
 	var new_name := str(params.get("name", ""))
 	if new_name.is_empty() or "/" in new_name: return _error("A valid node name is required")
 	var previous := node.name
-	var undo := _plugin.get_undo_redo()
+	var undo = _undo_for_edit()
 	undo.create_action("DCC-MCP: Rename %s" % previous)
 	undo.add_do_property(node, "name", new_name)
 	undo.add_undo_property(node, "name", previous)
@@ -1508,12 +1599,14 @@ func _batch_set_property(params: Dictionary) -> Dictionary:
 
 
 # Execute an ordered list of editor commands as one logical transaction.
-# Godot's UndoRedo applies do-operations at commit_action, not at registration,
-# so later steps (for example set_property on a node just added) need earlier
-# steps to be committed before they can resolve their targets. Each command
-# therefore reuses the normal single-action handler, and rollback undoes every
-# committed step. BATCH_COMMANDS is restricted to handlers that commit exactly
-# one undo action on success, so undo count equals the number of applied steps.
+# Each step reuses the normal single-action handler so later steps can resolve
+# nodes created earlier. While the batch runs, handlers record their do/undo
+# operations on a standalone BatchUndo instead of the editor UndoRedoManager:
+# Godot exposes no GDScript manager-level undo(), and calling raw UndoRedo.undo()
+# leaves the manager's mirror undo/redo stacks stale. A failure rewinds only the
+# recorder, so edits made before the batch remain undoable and redoable. A
+# success is replayed into the manager as ONE action, making the batch atomic
+# for editor undo/redo as well.
 func _batch_execute(params: Dictionary) -> Dictionary:
 	var commands = params.get("commands", [])
 	if not commands is Array or commands.is_empty():
@@ -1523,40 +1616,55 @@ func _batch_execute(params: Dictionary) -> Dictionary:
 	var manager = _plugin.get_undo_redo()
 	var root := EditorInterface.get_edited_scene_root()
 	var history_id: int = manager.get_object_history_id(root) if root != null else manager.GLOBAL_HISTORY
-	var undo: UndoRedo = manager.get_history_undo_redo(history_id)
-	var marker: int = undo.get_version()
+	var history: UndoRedo = manager.get_history_undo_redo(history_id)
+	var marker: int = history.get_version() if history != null else 0
 	# Validate every entry before mutating: a malformed command in the list must
 	# reject the whole batch before anything touches the scene.
 	var prepared: Array[Dictionary] = []
 	for index in range(commands.size()):
 		var entry = commands[index]
 		if not entry is Dictionary:
-			return _batch_failure(index, "Command must be an object", [], 0, true, undo, marker)
+			return _batch_failure(index, "Command must be an object", [], 0, true, marker, marker)
 		var command := str((entry as Dictionary).get("command", ""))
 		if not command in BATCH_COMMANDS:
 			var reason := "Unknown batch command: %s" % command
 			var suggestions := _batch_suggestions(command)
 			if not suggestions.is_empty():
 				reason += "; did you mean %s?" % ", ".join(suggestions)
-			return _batch_failure(index, reason, [], 0, true, undo, marker)
+			return _batch_failure(index, reason, [], 0, true, marker, marker)
 		if not (entry as Dictionary).has("params") or not (entry as Dictionary).params is Dictionary:
-			return _batch_failure(index, "Command params must be an object", [], 0, true, undo, marker)
+			return _batch_failure(index, "Command params must be an object", [], 0, true, marker, marker)
 		prepared.append({"command": command, "params": (entry as Dictionary).params})
 	var results: Array[Dictionary] = []
 	var applied := 0
+	_batch_undo = BatchUndo.new()
+	var failed_index := -1
+	var failure_text := ""
 	for index in range(prepared.size()):
 		var item := prepared[index]
 		var result := execute(item.command, item.params)
 		if result.has("__error__"):
-			var reason := str(result["__error__"])
-			var rolled_back := _undo_to_marker(undo, marker)
-			return _batch_failure(index, reason, results, applied, rolled_back, undo, marker)
+			failed_index = index
+			failure_text = str(result["__error__"])
+			break
 		applied += 1
 		results.append({
 			"command": item.command,
 			"index": index,
 			"result": result,
 		})
+	var recorder: BatchUndo = _batch_undo
+	_batch_undo = null
+	if failed_index >= 0:
+		# Rewind the recorder only; the editor's undo/redo stacks were never
+		# touched by this batch, so pre-batch history stays in sync.
+		recorder.rewind()
+		return _batch_failure(failed_index, failure_text, results, applied, true, marker, marker)
+	# Nothing failed: register one editor action so a single editor undo removes
+	# the whole batch and normal undo/redo of earlier edits still works.
+	if applied > 0:
+		recorder.replay(manager)
+	var final_version: int = history.get_version() if history != null else 0
 	return {
 		"applied": true,
 		"rolled_back": false,
@@ -1566,11 +1674,11 @@ func _batch_execute(params: Dictionary) -> Dictionary:
 		"failure_reason": "",
 		"undone_steps": 0,
 		"undo_version_at_start": marker,
-		"undo_version_at_failure": undo.get_version(),
+		"undo_version_at_failure": final_version,
 	}
 
 
-func _batch_failure(index: int, reason: String, results: Array[Dictionary], applied: int, rolled_back: bool, undo: UndoRedo, marker: int) -> Dictionary:
+func _batch_failure(index: int, reason: String, results: Array[Dictionary], applied: int, rolled_back: bool, marker: int, final_version: int) -> Dictionary:
 	return {
 		"applied": false,
 		"rolled_back": rolled_back,
@@ -1580,18 +1688,15 @@ func _batch_failure(index: int, reason: String, results: Array[Dictionary], appl
 		"failure_reason": reason,
 		"undone_steps": applied,
 		"undo_version_at_start": marker,
-		"undo_version_at_failure": undo.get_version(),
+		"undo_version_at_failure": final_version,
 	}
 
 
-func _undo_to_marker(undo: UndoRedo, marker: int) -> bool:
-	# UndoRedo.undo() is fail-closed while an action is open; stop if the editor
-	# refuses, so a partial rollback is reported instead of claimed as clean.
-	var guard: int = undo.get_version() - marker
-	for _step in range(guard):
-		if not undo.undo():
-			return false
-	return undo.get_version() == marker
+# Return the active batch recorder when one is running, otherwise the editor's
+# UndoRedoManager. Single-step handlers use this so they work unchanged both
+# inside and outside a batch.
+func _undo_for_edit():
+	return _batch_undo if _batch_undo != null else _plugin.get_undo_redo()
 
 
 func _batch_suggestions(command: String) -> Array[String]:

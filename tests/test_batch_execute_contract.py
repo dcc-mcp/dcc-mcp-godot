@@ -176,20 +176,22 @@ def test_host_declares_the_undo_backed_allowlist() -> None:
 
 def test_host_uses_the_edited_scene_undo_history() -> None:
     body = _body("_batch_execute(", "_batch_failure(")
-    # The editor's UndoRedoManager has no undo()/get_version(); its per-scene
-    # UndoRedo history must be used for the rollback marker.
+    # The editor's UndoRedoManager has no undo(); the per-scene UndoRedo history
+    # is still read for reporting, but rollback no longer calls raw undo() on
+    # it (that would leave the manager's mirror stacks stale).
     assert "get_object_history_id(root)" in body
     assert "get_history_undo_redo(history_id)" in body
-    assert "var marker: int = undo.get_version()" in body
+    assert "var marker: int = history.get_version()" in body
     assert body.index("var marker: int") < body.index("execute(item.command, item.params)")
 
 
 def test_host_rolls_back_all_applied_steps_on_failure() -> None:
     body = _body("_batch_execute(", "_batch_failure(")
-    assert "_undo_to_marker(undo, marker)" in body
+    assert "_batch_undo = BatchUndo.new()" in body
+    assert "recorder.rewind()" in body
     failed = body.index('if result.has("__error__")')
-    assert body.index("_undo_to_marker(undo, marker)", failed) < body.index(
-        "_batch_failure(index, reason", failed
+    assert body.index("recorder.rewind()", failed) < body.index(
+        "_batch_failure(failed_index", failed
     )
 
 
@@ -199,11 +201,32 @@ def test_host_returns_per_step_results_and_failure_details() -> None:
         assert f'"{key}":' in body
 
 
-def test_host_undo_loop_is_bounded_and_fail_closed() -> None:
-    body = _body("_undo_to_marker(", "_batch_suggestions(")
-    assert "for _step in range(guard):" in body
-    assert "if not undo.undo():" in body
-    assert "return undo.get_version() == marker" in body
+def test_host_rewind_avoids_raw_undo_on_the_editor_history() -> None:
+    source = _source()
+    # A raw UndoRedo.undo() on the editor's history desynchronises the manager's
+    # mirror undo/redo stacks. Rollback must use the recorder instead.
+    assert "_undo_to_marker" not in source
+    # Only comments may mention UndoRedo.undo(); there must be no call site.
+    code_lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
+    assert not any("undo.undo()" in line for line in code_lines)
+    assert "recorder.rewind()" in _body("_batch_execute(", "_batch_failure(")
+
+
+def test_host_replays_a_successful_batch_as_one_editor_action() -> None:
+    body = _body("_batch_execute(", "_batch_failure(")
+    assert "recorder.replay(manager)" in body
+    replay = _body("replay(manager)", "_apply(op")
+    # One create_action and one commit_action means one editor undo removes the
+    # whole batch, leaving edits made before the batch intact.
+    assert "manager.create_action(" in replay
+    assert "manager.commit_action(false)" in replay
+
+
+def test_move_node_undo_restores_the_original_child_index() -> None:
+    move = _body("_move_node(", "_update_property(")
+    assert "var old_index := node.get_index()" in move
+    # reparent appends as last child, so undo must restore the index too.
+    assert 'undo.add_undo_method(old_parent, "move_child", node, old_index)' in move
 
 
 def test_host_suggests_close_commands_for_unknown_names() -> None:

@@ -69,7 +69,17 @@ def _resolve(mcp_url: str, suffix: str) -> str:
 
 
 def _call(mcp_url: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    response = _mcp_post(mcp_url, "tools/call", {"name": tool, "arguments": arguments})
+    response: dict[str, Any] = {}
+    # The bridge can briefly report "not ready" while Godot rescans the
+    # filesystem or reconnects its host executor. Retry only that explicit
+    # rejection, with a bounded budget.
+    deadline = time.monotonic() + 30
+    while True:
+        response = _mcp_post(mcp_url, "tools/call", {"name": tool, "arguments": arguments})
+        error = response.get("error")
+        if not error or "not ready" not in str(error) or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
     if response.get("error"):
         raise RuntimeError(f"MCP call {tool} failed: {response['error']!r}")
     result = response.get("result", {})
@@ -117,6 +127,13 @@ def run(godot: Path, out: Path) -> dict[str, Any]:
 
     project = work / "project"
     project.mkdir()
+    # Stage the editor-side probe script before the editor boots so it is part
+    # of the initial filesystem scan and cannot make the bridge briefly
+    # unready mid-run.
+    (project / "batch_undo_probe.gd").write_text(
+        (ROOT / "tests" / "godot_project" / "batch_undo_probe.gd").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     (project / "project.godot").write_text(
         'config_version=5\n\n[application]\nconfig/name="Batch Execute Smoke"\n'
         '[rendering]\nrenderer/rendering_method="gl_compatibility"\n'
@@ -175,7 +192,7 @@ def run(godot: Path, out: Path) -> dict[str, Any]:
         if not mcp_url:
             raise RuntimeError("MCP URL not published")
         editor = subprocess.Popen(
-            [str(godot), "--headless", "--editor", "--path", str(project), "--quit-after", "300"],
+            [str(godot), "--headless", "--editor", "--path", str(project), "--quit-after", "900"],
             stdout=log_stream,
             stderr=subprocess.STDOUT,
             text=True,
@@ -198,12 +215,30 @@ def run(godot: Path, out: Path) -> dict[str, Any]:
                     "godot-batch-refactor",
                     "godot-scene-management",
                     "godot-node",
+                    "godot-editor",
                 ]
             },
         )
         batch = _resolve(mcp_url, "batch_execute")
         create_scene = _resolve(mcp_url, "create_scene")
         get_tree = _resolve(mcp_url, "get_scene_tree")
+        exec_script = _resolve(mcp_url, "execute_editor_script")
+        get_file = _resolve(mcp_url, "get_scene_file_content")
+
+        def undo_state() -> dict[str, Any]:
+            return _context(
+                _call(
+                    mcp_url,
+                    exec_script,
+                    {
+                        "path": "res://batch_undo_probe.gd",
+                        "method": "snapshot",
+                        "arguments": {},
+                        "budget_ms": 50,
+                        "chunked": False,
+                    },
+                )
+            ).get("result", {})
 
         _call(
             mcp_url,
@@ -341,7 +376,180 @@ def run(godot: Path, out: Path) -> dict[str, Any]:
         )
         check(set(names()) == {"Alpha", "Gamma"}, "unknown command leaves the scene unchanged")
 
-        # 5) readback via scene tree as an independent view
+        # 5) failed batch must leave the editor UndoRedoManager's mirror stacks
+        # untouched. The root cause was a raw UndoRedo.undo() that rewound the
+        # underlying history but not the manager's undo/redo stacks, so edits
+        # made before the batch could no longer be undone/redone.
+        add_node = _resolve(mcp_url, "add_node")
+        _call(mcp_url, add_node, {"type": "Node2D", "name": "PreBatch", "parent_path": "."})
+        time.sleep(0.2)
+        before_state = undo_state()
+        check(before_state.get("history_count", -1) >= 1, "pre-batch edit is in the undo stack")
+        check(before_state.get("current_action", -2) >= 0, "pre-batch edit is the current action")
+        move_failure = _context(
+            _call(
+                mcp_url,
+                batch,
+                {
+                    "commands": [
+                        {
+                            "command": "rename_node",
+                            "params": {"node_path": "PreBatch", "name": "MidBatch"},
+                        },
+                        {
+                            "command": "update_property",
+                            "params": {
+                                "node_path": "MidBatch",
+                                "property": "missing_property",
+                                "value": 1,
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        check(move_failure.get("applied") is False, "mid-batch rename failure is reported")
+        check(move_failure.get("rolled_back") is True, "mid-batch rename is rolled back")
+        after_state = undo_state()
+        check(
+            after_state.get("history_count") == before_state.get("history_count"),
+            "failed batch leaves the editor undo stack depth unchanged",
+        )
+        check(
+            after_state.get("current_action") == before_state.get("current_action"),
+            "failed batch leaves the current editor action unchanged",
+        )
+        check(
+            after_state.get("version") == before_state.get("version"),
+            "failed batch leaves the editor undo version unchanged",
+        )
+        check("MidBatch" not in names() and "PreBatch" in names(), "rename was reverted")
+
+        # 6) move rollback must restore the original child index, not just the
+        # parent. A set-based name comparison cannot catch a reorder, so compare
+        # the ordered child lists directly.
+        # Scene children currently contain PreBatch plus Alpha/Gamma; create a
+        # dedicated fixture parent with a known child order.
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "MoveParent", "parent_path": "."},
+        )
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "First", "parent_path": "MoveParent"},
+        )
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "Second", "parent_path": "MoveParent"},
+        )
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "OtherParent", "parent_path": "."},
+        )
+        time.sleep(0.2)
+
+        def children_of(path: str) -> list[str]:
+            # The edited-scene tree can be reported empty for a moment while
+            # Godot rescans after a write; retry until the fixture is visible.
+            for _ in range(10):
+                ctx = _context(_call(mcp_url, get_tree, {}))
+                root = ctx.get("root", ctx)
+                node = root
+                for part in path.split("/"):
+                    if part in ("", "."):
+                        continue
+                    node = next(
+                        (child for child in node.get("children", []) if child.get("name") == part),
+                        {},
+                    )
+                result = [child.get("name") for child in node.get("children", [])]
+                if result:
+                    return result
+                time.sleep(0.2)
+            return []
+
+        ordered_before = children_of("MoveParent")
+        check(
+            ordered_before == ["First", "Second"],
+            "move fixture starts with a known child order",
+        )
+        move_rollback = _context(
+            _call(
+                mcp_url,
+                batch,
+                {
+                    "commands": [
+                        {
+                            "command": "move_node",
+                            "params": {
+                                "node_path": "MoveParent/First",
+                                "parent_path": "OtherParent",
+                            },
+                        },
+                        {
+                            "command": "update_property",
+                            "params": {
+                                "node_path": "OtherParent/First",
+                                "property": "missing_property",
+                                "value": 1,
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        check(move_rollback.get("applied") is False, "move batch reports failure")
+        check(move_rollback.get("rolled_back") is True, "move batch reports rollback")
+        check(
+            children_of("MoveParent") == ordered_before,
+            "move rollback restores the original child index and order",
+        )
+
+        # 7) save_scene is not an undoable command: it must be rejected inside a
+        # batch and must not touch the scene file on disk.
+        file_before = _context(_call(mcp_url, get_file, {"path": "res://batch_smoke.tscn"}))
+        disk_before = str(file_before.get("content", ""))
+        rejected = _call(
+            mcp_url,
+            batch,
+            {
+                "commands": [
+                    {
+                        "command": "add_node",
+                        "params": {"type": "Node2D", "name": "BeforeReject", "parent_path": "."},
+                    },
+                    {"command": "save_scene", "params": {}},
+                ]
+            },
+        )
+        rejection_text = " ".join(
+            [
+                str(rejected.get("error", "")),
+                str(_context(rejected).get("failure_reason", "")),
+                str(_context(rejected).get("text", "")),
+                " ".join(_context(rejected).get("possible_solutions", [])),
+            ]
+        ).lower()
+        check(
+            rejected.get("success") is False or rejected.get("isError") is True,
+            "save_scene inside a batch is rejected",
+        )
+        check(
+            "value must be one of" in rejection_text or "save_scene" in rejection_text,
+            "save_scene is rejected as a non-batchable command",
+        )
+        file_after = _context(_call(mcp_url, get_file, {"path": "res://batch_smoke.tscn"}))
+        check(
+            str(file_after.get("content", "")) == disk_before,
+            "rejected save_scene leaves the scene file unchanged",
+        )
+        check("BeforeReject" not in names(), "failed save_scene batch rolls back its earlier step")
+
+        # 8) readback via scene tree as an independent view
         tree = _context(_call(mcp_url, get_tree, {}))
         receipt["tree"] = tree
         receipt["passed"] = True
