@@ -12,8 +12,13 @@ base class is installed at `res://addons/dcc_mcp_godot/mcp_test_suite.gd` and is
 registered as `class_name McpTestSuite`. Create a `res://tests/` directory and
 add files named `test_*.gd`:
 
+Every suite script must carry `@tool`. `test_run` instantiates suites inside the
+editor process, and Godot only instantiates `@tool` scripts there; omitting it
+makes the suite load as `load_error`.
+
 ```gdscript
 # res://tests/test_player.gd
+@tool
 extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"
 
 func before_all() -> void:
@@ -39,6 +44,7 @@ func test_health_value() -> void:
 The class name form also works once the editor has scanned the addon:
 
 ```gdscript
+@tool
 extends McpTestSuite
 ```
 

@@ -693,13 +693,16 @@ func _run_test_suite(path: String) -> Dictionary:
 		var test_error := ""
 		if before_error.is_empty():
 			test_error = _safe_call(instance, test_name)
+		var after_error := _safe_hook(instance, "after_each")
+		# Drain assertions only after cleanup finishes. Assertions recorded by
+		# after_each() belong to the test that just ran; collecting before the
+		# hook silently dropped them and reported a passing test.
 		var failures: Array[Dictionary] = []
 		if instance.has_method("get_failures"):
 			var raw: Array = instance.call("get_failures")
 			for item in raw:
 				if item is Dictionary: failures.append(item)
 			instance.call("clear_failures")
-		var after_error := _safe_hook(instance, "after_each")
 		var usable_failures := failures.duplicate(true)
 		if not before_error.is_empty():
 			usable_failures.append({"test": test_name, "assertion": "before_each", "message": before_error})

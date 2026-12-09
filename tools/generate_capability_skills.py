@@ -1402,7 +1402,9 @@ def generate() -> None:
                 "\n\n## GDScript test-suite API\n\n"
                 "`test_run` discovers `res://tests/test_*.gd` files, instantiates each suite "
                 "whose script extends `McpTestSuite`, and runs its public `test_*` methods "
-                "in the open editor. The base class ships at "
+                "in the open editor. Every suite script must be annotated `@tool`: Godot only "
+                "instantiates `@tool` scripts in the editor, so an unannotated suite loads as "
+                "`load_error`. The base class ships at "
                 "`res://addons/dcc_mcp_godot/mcp_test_suite.gd` with `class_name McpTestSuite`; "
                 "extend it by name, or with `extends "
                 '"res://addons/dcc_mcp_godot/mcp_test_suite.gd"'

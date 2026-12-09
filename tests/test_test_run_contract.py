@@ -146,6 +146,16 @@ def test_suite_hooks_and_assertion_failures_are_recorded() -> None:
     assert '"status": "passed" if usable_failures.is_empty() else "failed"' in run
 
 
+def test_after_each_assertions_are_collected_for_the_current_test() -> None:
+    run = _body("_run_test_suite(", "_script_extends_test_suite(")
+    after_hook = 'var after_error := _safe_hook(instance, "after_each")'
+    drain = 'var raw: Array = instance.call("get_failures")'
+    assert after_hook in run and drain in run
+    # Cleanup must finish before the drain, otherwise assertions recorded by
+    # after_each() are dropped and the test is wrongly reported as passing.
+    assert run.index(after_hook) < run.index(drain)
+
+
 def test_counts_cover_suites_and_individual_tests() -> None:
     body = _body("_test_run(", "_discover_test_suites(")
     for key in (
@@ -193,10 +203,17 @@ def test_base_class_provides_assertions_and_lifecycle_hooks() -> None:
 
 def test_example_suite_extends_the_base_class() -> None:
     source = EXAMPLE.read_text(encoding="utf-8")
+    assert "@tool" in source
     assert 'extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"' in source
     assert "func test_arithmetic()" in source
     assert "func test_intentional_failure()" in source
     assert "assert_equal(1, 2" in source
+
+
+def test_documentation_requires_tool_annotation() -> None:
+    docs = (ROOT / "docs" / "test-suite-api.md").read_text(encoding="utf-8")
+    assert "@tool" in docs
+    assert "load_error" in docs
 
 
 # --- Adapter dispatch ------------------------------------------------------
@@ -212,3 +229,29 @@ def test_dispatch_forwards_suite_filter_untouched(monkeypatch) -> None:
     monkeypatch.setattr(capability_dispatch, "call_host", call_host)
     capability_dispatch.dispatch("test_run", {"suite": "test_player"})
     assert calls == [("capability.test_run", {"suite": "test_player"})]
+
+
+def test_unknown_suite_message_does_not_break_the_response(monkeypatch) -> None:
+    # The Godot host returns both ``unknown_suite`` and ``message`` keys.
+    # ``skill_success`` reserves ``message`` positionally, so forwarding the
+    # result with ``**result`` used to raise TypeError and hid unknown_suite.
+    def call_host(method: str, params: dict, **_: object) -> dict:
+        return {
+            "suites_run": 0,
+            "passed": 0,
+            "failed": 0,
+            "load_errors": 0,
+            "total_passed": 0,
+            "total_failed": 0,
+            "suites": [],
+            "unknown_suite": "no_such",
+            "message": "No test suite matched: no_such",
+        }
+
+    monkeypatch.setattr(capability_dispatch, "call_host", call_host)
+    result = capability_dispatch.dispatch("test_run", {"suite": "no_such"})
+    assert result["success"] is True
+    context = result["context"]
+    assert context["unknown_suite"] == "no_such"
+    assert context["suites"] == []
+    assert "No test suite matched: no_such" in result["message"]

@@ -1,5 +1,8 @@
+@tool
 # Example GDScript test suite for `test_run`.
 # Copy this pattern into your own project's res://tests/ directory.
+# @tool is required: test_run instantiates suites inside the editor, and an
+# unannotated script cannot be instantiated there, producing a load_error.
 extends "res://addons/dcc_mcp_godot/mcp_test_suite.gd"
 
 var _counter: int = 0

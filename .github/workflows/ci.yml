@@ -154,6 +154,21 @@ jobs:
           name: input-action-probe
           path: input-action-probe
           if-no-files-found: ignore
+      # Drive the in-editor GDScript test-suite API through the real bridge:
+      # a documented @tool suite runs, an after_each assertion fails its test,
+      # and an unknown suite name reaches the client as unknown_suite.
+      - name: Exercise test_run against a real editor
+        run: >-
+          python tests/probe_test_run.py
+          --godot "${{ steps.godot.outputs.path }}"
+          --out test-run-probe
+      - name: Upload test_run receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-run-probe
+          path: test-run-probe
+          if-no-files-found: warn
       - run: python tests/live_godot_smoke.py --godot "${{ steps.godot.outputs.path }}"
       # Scene previews need a windowed host: under --headless the engine drops
       # to rendering/dummy and the host refuses the capability by design, so the
