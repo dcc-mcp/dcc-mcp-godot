@@ -1500,28 +1500,54 @@ def _run_adopt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if installed["install_state"] != "installed" or installed["receipt"] is None:
             raise ReceiptError("install_readback_failed")
     except (OSError, ValueError) as exc:
+        rollback_errors: list[str] = []
+        rollback_locked = False
         if config_backup is not None:
             try:
                 _restore_config_backup(
                     project_file, config_backup, applied_snapshot or original_snapshot
                 )
-            except BaseException:
-                pass
-        result.update(status="failed", install_state=state["install_state"])
+            except BaseException as rollback_exc:
+                rollback_errors.append(type(rollback_exc).__name__)
+                rollback_locked = rollback_locked or isinstance(rollback_exc, PermissionError)
+        # No receipt existed on entry (checked above), so the receipt at this
+        # path can only be the one this adopt attempt created. Remove it so a
+        # normal retry is not blocked by ownership_conflict.
+        try:
+            _receipt_path(project).unlink(missing_ok=True)
+        except BaseException as rollback_exc:
+            rollback_errors.append(type(rollback_exc).__name__)
+            rollback_locked = rollback_locked or isinstance(rollback_exc, PermissionError)
+        result.update(
+            status="requires_restart" if rollback_locked else "failed",
+            install_state=state["install_state"],
+        )
         result["steps"] = [
             {"id": "ownership", "status": "ok"},
             {
                 "id": "adopt",
                 "status": "failed",
                 "error_type": type(exc).__name__,
+                "rollback": (
+                    "deferred"
+                    if rollback_locked
+                    else ("incomplete" if rollback_errors else "restored")
+                ),
             },
         ]
         result["verify"] = {
             "directly_usable": False,
             "failure_stage": "adopt",
-            "failure_reason": (exc.code if isinstance(exc, ReceiptError) else "filesystem_error"),
+            "failure_reason": (
+                "rollback_locked"
+                if rollback_locked
+                else (exc.code if isinstance(exc, ReceiptError) else "filesystem_error")
+            ),
         }
-        return INSTALL_EXIT_INSTALL, result
+        return (
+            INSTALL_EXIT_REQUIRES_RESTART if rollback_locked else INSTALL_EXIT_INSTALL,
+            result,
+        )
 
     if config_backup is not None:
         try:

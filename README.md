@@ -158,11 +158,13 @@ dcc-mcp-godot
 
 ### Release artifacts and AssetLib
 
-Each release attaches a standalone `dcc-mcp-godot-<version>.zip` addon archive
-and a `.sha256` sidecar; the same archive is published to Godot AssetLib. For a
-manual copy, extract the archive into the project and adopt it into the
-receipt-owned lifecycle so `status`, `upgrade`, `uninstall` and `verify` keep
-working:
+The CI release workflow builds a standalone `dcc-mcp-godot-<version>.zip` addon
+archive and a `.sha256` sidecar, and attaches both to each GitHub Release. These
+attachments first appear on the next published release; earlier releases do not
+include them. Publication to the Godot AssetLib is **pending** and is not yet
+available. For a manual copy from a release archive, extract it into the project
+and adopt it into the receipt-owned lifecycle so `status`, `upgrade`,
+`uninstall` and `verify` keep working:
 
 ```bash
 dcc-mcp-godot adopt /path/to/project --dry-run --json
@@ -172,8 +174,8 @@ dcc-mcp-godot adopt /path/to/project --yes --json
 `adopt` never overwrites addon files: it accepts only a complete, byte-identical
 copy and writes the same receipt as `install`. The plugin toolbar's **How to
 update...** entry opens the documented CLI upgrade path. See
-[`install.md`](install.md#manual-install-from-assetlib-or-a-release-archive) for
-the full manual install, upgrade, and receipt flow. Telemetry is opt-out and
+[`install.md`](install.md#manual-install-from-a-release-archive) for the full
+manual install, upgrade, and receipt flow. Telemetry is opt-out and
 collects no project or file content; no adapter-specific telemetry is added.
 
 Each adapter instance uses an OS-assigned MCP port and registers it for CLI discovery.

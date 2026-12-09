@@ -60,15 +60,19 @@ When several Godot editors are registered, `verify` probes them independently
 and accepts only the matching project. An operator may narrow the same check
 with `--instance-id <uuid>`; project-path readback is still mandatory.
 
-## Manual install from AssetLib or a release archive
+## Manual install from a release archive
 
-The CLI-driven, receipt-backed agent path above is the standard path. The addon
-is also published to Godot AssetLib and attached to each GitHub Release as
-`dcc-mcp-godot-<version>.zip` with a `.sha256` sidecar, for users who copy files
-in manually or whose host cannot run the lifecycle CLI.
+The CLI-driven, receipt-backed agent path above is the standard path. The CI
+release workflow also builds a standalone `dcc-mcp-godot-<version>.zip` addon
+archive with a `.sha256` sidecar and attaches both to each GitHub Release, for
+users who copy files in manually or whose host cannot run the lifecycle CLI.
+These attachments first appear on the next published release; earlier releases
+do not include them. Publication to the Godot AssetLib is **pending** and is not
+yet available.
 
-1. Download the archive from AssetLib or the GitHub Release. Verify it against
-   the sidecar, for example `sha256sum -c dcc-mcp-godot-<version>.zip.sha256`.
+1. Download the archive from the GitHub Release's Assets section. Verify it
+   against the sidecar, for example
+   `sha256sum -c dcc-mcp-godot-<version>.zip.sha256`.
 2. Extract it into the project so the tree lands at
    `<project>/addons/dcc_mcp_godot` (the ZIP root already contains `addons/`).
    Enable **DCC-MCP Godot** under **Project Settings > Plugins**.

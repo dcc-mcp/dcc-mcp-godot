@@ -151,3 +151,46 @@ def test_adopted_addon_can_be_uninstalled_by_receipt(
     assert code == 0
     assert not (tmp_path / "addons" / "dcc_mcp_godot").exists()
     assert not (tmp_path / ".dcc-mcp" / "receipts" / "godot.json").exists()
+
+
+def test_adopt_rolls_back_new_receipt_after_readback_failure_and_allows_retry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """A failed adopt must not leave an orphan receipt that blocks the next try."""
+    project_file = tmp_path / "project.godot"
+    original = '[application]\nconfig/name="Adopt"\n'
+    project_file.write_text(original, encoding="utf-8")
+    _copy_addon(tmp_path)
+    receipt = tmp_path / ".dcc-mcp" / "receipts" / "godot.json"
+
+    failed = {"done": False}
+    real_inspect = install_module._inspect_install
+
+    def fail_once_after_receipt(project: Path):
+        state = real_inspect(project)
+        # Simulate a post-commit readback failure: report an incomplete install
+        # once the adopt attempt has written its receipt.
+        if not failed["done"] and state["receipt"] is not None:
+            failed["done"] = True
+            state["install_state"] = "partial"
+        return state
+
+    monkeypatch.setattr(install_module, "_inspect_install", fail_once_after_receipt)
+
+    code = install_module.main(["adopt", str(tmp_path), "--yes", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 30
+    assert payload["status"] == "failed"
+    assert payload["steps"][1]["rollback"] == "restored"
+    assert payload["verify"]["failure_reason"] == "install_readback_failed"
+    assert project_file.read_text(encoding="utf-8") == original
+    assert not receipt.exists()
+
+    # A normal retry now succeeds because no receipt was left behind.
+    monkeypatch.setattr(install_module, "_inspect_install", real_inspect)
+    code = install_module.main(["adopt", str(tmp_path), "--yes", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 50
+    assert payload["install_state"] == "installed"
+    assert receipt.is_file()
