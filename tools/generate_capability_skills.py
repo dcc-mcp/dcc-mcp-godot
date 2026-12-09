@@ -304,10 +304,6 @@ CATEGORIES = {
         ("scan_project_files", "Scan the project filesystem for external changes."),
         ("get_class_info", "Introspect a ClassDB class and its properties, methods and signals."),
     ],
-    "selection": [
-        ("get_selection", "Return the editor's currently selected nodes."),
-        ("set_selection", "Replace the editor's node selection."),
-    ],
     "animation-presets": [
         ("apply_animation_preset", "Apply a deterministic animation curve preset."),
         ("transition_animation_state", "Add or remove an AnimationTree state-machine transition."),
@@ -1036,9 +1032,6 @@ CATEGORY_PROPERTIES = {
         "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
         "class_name": STRING,
     },
-    "selection": {
-        "node_paths": {"type": "array", "items": NODE_PATH, "maxItems": 200},
-    },
     "animation-presets": {
         "node_path": NODE_PATH,
         "animation": STRING,
@@ -1716,8 +1709,9 @@ def generate() -> None:
                 "shape with undo; `csg_set_operation` accepts union, intersection, "
                 "and subtraction. `csg_bake` bakes a root CSG shape into a static "
                 "MeshInstance3D sibling using Godot's native bake and is destructive in the "
-                "scene. Baking replaces the shape's visible geometry with a baked mesh; save "
-                "and reopen the scene to verify persistence."
+                "scene. Baking hides the source shape in the same undoable action so the baked "
+                "mesh replaces its visible geometry without stacking; undo restores both. "
+                "Save and reopen the scene to verify persistence."
             )
         if category == "camera-2d":
             runtime_guidance = (
@@ -1727,7 +1721,10 @@ def generate() -> None:
                 "Limits are inclusive edges; set "
                 "`limits_enabled` before relying on them. Damping uses Godot's native "
                 "position/rotation smoothing; follow is expressed as `follow_node_path` "
-                "relative to the edited scene root. This tool only authors editor properties; "
+                "relative to the edited scene root. `current` activates the camera through "
+                "Godot's `make_current()` rather than a writable property. All inputs are "
+                "validated before a camera is created, so a rejected follow target or "
+                "property leaves the scene unchanged. This tool only authors editor properties; "
                 "verify actual follow behaviour in a running game."
             )
         if category == "gridmap":
@@ -1736,7 +1733,8 @@ def generate() -> None:
                 "`gridmap_fill` require a MeshLibrary assigned to the GridMap; use "
                 "`gridmap_library_items` to discover valid item ids. Item -1 clears a cell. "
                 "`gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid "
-                "unbounded scene mutation, and `gridmap_clear` removes all cells. Save and "
+                "unbounded scene mutation, and `gridmap_clear` removes all cells. Cell writes, "
+                "fills and clears are recorded in the editor undo history. Save and "
                 "reopen the scene to verify persistence."
             )
         introduction = (

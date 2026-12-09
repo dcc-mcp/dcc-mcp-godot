@@ -74,6 +74,44 @@ def run(godot: str, out: Path) -> dict:
     )
     (work / "follow.gd").write_text("extends Node2D\n", encoding="utf-8")
     (work / "notes.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    # @tool helper used to verify that capability-driven GridMap edits are
+    # recorded in the shared editor undo history and can be rolled back.
+    (work / "verify_gridmap_undo.gd").write_text(
+        """@tool
+extends Node
+
+func setup(arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var grid := root.get_node_or_null("ProbeGridMap") as GridMap
+    if grid == null:
+        grid = GridMap.new()
+        grid.name = "ProbeGridMap"
+        root.add_child(grid)
+        grid.owner = root
+    var library := grid.mesh_library as MeshLibrary
+    if library == null:
+        library = MeshLibrary.new()
+        library.create_item(0)
+        grid.mesh_library = library
+    return {"path": str(grid.get_path())}
+
+func cell(arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var grid := root.get_node_or_null("ProbeGridMap") as GridMap
+    var at := Vector3i(arguments.get("x", 0), arguments.get("y", 0), arguments.get("z", 0))
+    return {"item": grid.get_cell_item(at), "orientation": grid.get_cell_item_orientation(at)}
+
+func undo(_arguments: Dictionary) -> Dictionary:
+    var manager: EditorUndoRedoManager = EditorInterface.get_editor_undo_redo()
+    var grid := EditorInterface.get_edited_scene_root().get_node_or_null("ProbeGridMap")
+    var history_id: int = manager.get_object_history_id(grid)
+    var history: UndoRedo = manager.get_history_undo_redo(history_id)
+    var before: int = history.get_version()
+    history.undo()
+    return {"before": before, "after": history.get_version()}
+""",
+        encoding="utf-8",
+    )
 
     result = {
         "passed": False,
@@ -173,11 +211,11 @@ def run(godot: str, out: Path) -> dict:
             "godot-gridmap",
             "godot-camera-2d",
             "godot-filesystem",
-            "godot-selection",
             "godot-animation-presets",
             "godot-animation",
             "godot-animation-tree",
             "godot-visual-shader",
+            "godot-editor",
             "godot-scene-management",
             "godot-node",
         ]
@@ -212,8 +250,6 @@ def run(godot: str, out: Path) -> dict:
             "reimport_project_file",
             "scan_project_files",
             "get_class_info",
-            "get_selection",
-            "set_selection",
             "apply_animation_preset",
             "transition_animation_state",
             "visual_shader_create",
@@ -226,6 +262,7 @@ def run(godot: str, out: Path) -> dict:
             "add_animation_track",
             "create_animation_tree",
             "add_state_machine_state",
+            "execute_editor_script",
             "save_scene",
             "get_scene_tree",
         }
@@ -281,13 +318,31 @@ def run(godot: str, out: Path) -> dict:
         missing = call("get_class_info", {"class_name": "DefinitelyNotAClass"})
         check(missing["exists"] is False, "unknown class reported explicitly")
 
-        # Selection get/set.
+        # A symlink inside the project must not let a text tool read or write
+        # outside it. The link is created after the editor starts so the scan
+        # does not import it as a project resource.
+        outside = out / "outside-secret.txt"
+        outside.write_text("DO NOT READ\n", encoding="utf-8")
+        link = work / "escape.txt"
+        try:
+            link.symlink_to(outside)
+        except (NotImplementedError, OSError):
+            link = None  # Windows without developer mode cannot create symlinks.
+        if link is not None:
+            call("read_project_file", {"path": "res://escape.txt"}, error=True)
+            call(
+                "write_project_file",
+                {"path": "res://escape.txt", "content": "overwritten"},
+                error=True,
+            )
+            check(outside.read_text() == "DO NOT READ\n", "symlink target untouched")
+            search = call("search_project_files", {"query": "DO NOT READ"})
+            check(
+                all(m["path"] != "res://escape.txt" for m in search["matches"]),
+                "search does not follow symlink",
+            )
+
         call("open_scene", {"path": "res://scene.tscn"})
-        call("set_selection", {"node_paths": ["Follow"]})
-        selected = call("get_selection", {})
-        check(selected["count"] == 1 and "Follow" in selected["nodes"][0], "selection readback")
-        call("set_selection", {"node_paths": []})
-        check(call("get_selection", {})["count"] == 0, "selection cleared")
 
         # Camera2D creation, limits, damping, and parent-based follow.
         camera = call(
@@ -308,7 +363,20 @@ def run(godot: str, out: Path) -> dict:
             camera["configured"] is True and camera["smoothing_enabled"] is True,
             "camera configured",
         )
-        call("get_scene_tree", {})
+        # A rejected follow target must not leave a committed Camera2D behind.
+        tree_before = call("get_scene_tree", {})
+        call(
+            "camera_2d_configure",
+            {"name": "BadCamera", "follow_node_path": "NoSuchNode", "smoothing_enabled": True},
+            error=True,
+        )
+        tree_after = call("get_scene_tree", {})
+        before_snapshot = json.dumps(tree_before)
+        after_snapshot = json.dumps(tree_after)
+        check(
+            "BadCamera" not in after_snapshot and before_snapshot == after_snapshot,
+            "invalid follow leaves scene unchanged",
+        )
 
         # CSG create/operation/inspect/bake.
         csg = call("csg_create", {"parent_path": ".", "primitive": "box", "name": "Wall"})
@@ -319,6 +387,29 @@ def run(godot: str, out: Path) -> dict:
         check(info["operation"] == "subtraction", "csg operation readback")
         baked = call("csg_bake", {"node_path": csg_path, "name": "WallBaked"})
         check(baked["baked"] is True and baked["surface_count"] > 0, "csg baked mesh")
+
+        # GridMap cell writes must be recorded in editor undo history.
+        helper = "res://verify_gridmap_undo.gd"
+        setup = call("execute_editor_script", {"path": helper, "method": "setup"})
+        grid_path = setup["result"]["path"]
+        cell_args = {"x": 2, "y": 3, "z": 4}
+        before = call(
+            "execute_editor_script", {"path": helper, "method": "cell", "arguments": cell_args}
+        )
+        check(before["result"]["item"] == -1, "grid cell initially empty")
+        call(
+            "gridmap_set_item",
+            {"node_path": grid_path, "cell": [2, 3, 4], "item": 0, "orientation": 1},
+        )
+        after = call(
+            "execute_editor_script", {"path": helper, "method": "cell", "arguments": cell_args}
+        )
+        check(after["result"]["item"] == 0, "grid cell written")
+        call("execute_editor_script", {"path": helper, "method": "undo"})
+        undone = call(
+            "execute_editor_script", {"path": helper, "method": "cell", "arguments": cell_args}
+        )
+        check(undone["result"]["item"] == -1, "grid cell write undone")
 
         # Animation preset.
         call("add_node", {"type": "AnimationPlayer", "name": "Player", "parent_path": "."})
@@ -370,9 +461,34 @@ def run(godot: str, out: Path) -> dict:
             {"path": "res://test.vshader.tres", "node_type": "VisualShaderNodeColorConstant"},
         )
         check(node["added"] is True and node["node_id"] >= 0, "visual shader node added")
+        # A VisualShader already has its output node at id 0; connect to it.
+        output_node_id = 0
+        connected = call(
+            "visual_shader_connect",
+            {
+                "path": "res://test.vshader.tres",
+                "from_node": node["node_id"],
+                "from_port": 0,
+                "to_node": output_node_id,
+                "to_port": 0,
+            },
+        )
+        check(connected["connected"] is True, "visual shader connected")
+        call(
+            "visual_shader_connect",
+            {"path": "res://test.vshader.tres", "from_node": 9999, "to_node": 9998},
+            error=True,
+        )
         graph = call("visual_shader_get_graph", {"path": "res://test.vshader.tres"})
         check(
             any(n["id"] == node["node_id"] for n in graph["nodes"]), "visual shader graph readback"
+        )
+        check(
+            any(
+                c["from_node"] == node["node_id"] and c["to_node"] == output_node_id
+                for c in graph["connections"]
+            ),
+            "visual shader connection persisted",
         )
 
         call("save_scene", {})

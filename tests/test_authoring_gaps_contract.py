@@ -52,7 +52,6 @@ NEW_TOOLS = {
         "scan_project_files": (False, False),
         "get_class_info": (True, False),
     },
-    "selection": {"get_selection": (True, False), "set_selection": (False, False)},
     "animation-presets": {
         "apply_animation_preset": (False, True),
         "transition_animation_state": (False, False),
@@ -179,8 +178,6 @@ def test_host_defines_a_handler_for_every_new_tool() -> None:
         "reimport_project_file": "_reimport_project_file",
         "scan_project_files": "_scan_project_files",
         "get_class_info": "_get_class_info",
-        "get_selection": "_get_selection",
-        "set_selection": "_set_selection",
         "apply_animation_preset": "_apply_animation_preset",
         "transition_animation_state": "_transition_animation_state",
         "visual_shader_create": "_visual_shader_create",
@@ -210,6 +207,13 @@ def test_filesystem_paths_stay_confined() -> None:
     validator = source[source.index("func _validated_path(") : source.index("func _existing_path(")]
     assert 'path.begins_with("res://")' in validator
     assert '".." in path' in validator
+    # Text-only validation is not a boundary: every path component must be
+    # checked for symlinks before FileAccess/DirAccess is allowed to follow it.
+    assert "_path_contains_symlink(" in validator
+    assert "directory.is_link(segment)" in source
+    # Recursive search enumeration must not follow symlinks either.
+    collector = source[source.index("func _collect_files_recursive(") :]
+    assert "directory.is_link(name)" in collector
 
 
 def test_destructive_scene_tools_report_their_effects() -> None:
@@ -228,6 +232,45 @@ def test_camera_2d_follow_uses_native_parent_transform() -> None:
     assert '"reparent", follow_node' in body
     assert '"reparent", previous_parent' in body
     assert "is_ancestor_of(follow_node)" in body
+    # Validation must finish before the node is added, so a bad follow target
+    # cannot commit a camera that a retry would duplicate.
+    assert body.index("followed_ok") < body.index("_add_node(")
+    # Godot 4 current is a method-driven state, not a writable property.
+    # The input parameter is read, but it must never be applied as a property.
+    assert "make_current" in body
+    applied_keys = body[body.index("for key in [") : body.index("for key in (params.get")]
+    assert '"current"' not in applied_keys
+
+
+def test_gridmap_writes_are_undoable() -> None:
+    source = _host_source()
+    for handler in ("_gridmap_set_item", "_gridmap_fill", "_gridmap_clear"):
+        start = source.index(f"func {handler}(")
+        body = source[start : source.index("\nfunc ", start + 1)]
+        assert "undo.create_action(" in body, f"{handler} has no undo action"
+        assert "_add_gridmap_cell_undo(" in body, f"{handler} does not register cell undo"
+    fill = source[source.index("func _gridmap_fill(") : source.index("func _gridmap_clear(")]
+    # Each axis is bounded before the multiplication so an oversized value
+    # cannot wrap around the cell limit.
+    assert fill.index("size.x > limit") < fill.index("size.x * size.y * size.z")
+
+
+def test_animation_and_transition_writes_are_undoable() -> None:
+    source = _host_source()
+    for handler in ("_apply_animation_preset", "_transition_animation_state"):
+        start = source.index(f"func {handler}(")
+        body = source[start : source.index("\nfunc ", start + 1)]
+        assert "undo.create_action(" in body
+        assert "undo.add_undo_method(" in body
+
+
+def test_csg_bake_hides_source_and_registers_undo() -> None:
+    source = _host_source()
+    start = source.index("func _csg_bake(")
+    body = source[start : source.index("\nfunc ", start + 1)]
+    assert "node.visible = false" in body
+    assert 'undo.add_undo_property(node, "visible"' in body
+    assert '"source_hidden"' in body
 
 
 def test_class_info_is_read_only_introspection() -> None:
@@ -249,3 +292,8 @@ def test_visual_shader_maps_two_enums_separately() -> None:
     assert "Shader.MODE_SPATIAL" in body
     assert "VisualShader.Type.TYPE_FRAGMENT" in body
     assert "connect_nodes(graph_type" in body
+    # Error-returning Godot APIs must be compared with OK. A bool `if not`
+    # inverts the result because OK is zero.
+    connect = source[source.index("func _visual_shader_connect(") :]
+    assert "connect_error != OK" in connect
+    assert "if not shader.connect_nodes(" not in connect

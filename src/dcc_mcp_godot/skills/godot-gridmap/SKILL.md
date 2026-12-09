@@ -19,4 +19,4 @@ metadata:
 
 Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
 
-GridMap cells use integer 3D coordinates. `gridmap_set_item` and `gridmap_fill` require a MeshLibrary assigned to the GridMap; use `gridmap_library_items` to discover valid item ids. Item -1 clears a cell. `gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid unbounded scene mutation, and `gridmap_clear` removes all cells. Save and reopen the scene to verify persistence.
+GridMap cells use integer 3D coordinates. `gridmap_set_item` and `gridmap_fill` require a MeshLibrary assigned to the GridMap; use `gridmap_library_items` to discover valid item ids. Item -1 clears a cell. `gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid unbounded scene mutation, and `gridmap_clear` removes all cells. Cell writes, fills and clears are recorded in the editor undo history. Save and reopen the scene to verify persistence.

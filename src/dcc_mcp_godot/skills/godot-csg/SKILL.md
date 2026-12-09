@@ -19,4 +19,4 @@ metadata:
 
 Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
 
-CSG tools operate on the edited scene. `csg_create` adds a primitive shape with undo; `csg_set_operation` accepts union, intersection, and subtraction. `csg_bake` bakes a root CSG shape into a static MeshInstance3D sibling using Godot's native bake and is destructive in the scene. Baking replaces the shape's visible geometry with a baked mesh; save and reopen the scene to verify persistence.
+CSG tools operate on the edited scene. `csg_create` adds a primitive shape with undo; `csg_set_operation` accepts union, intersection, and subtraction. `csg_bake` bakes a root CSG shape into a static MeshInstance3D sibling using Godot's native bake and is destructive in the scene. Baking hides the source shape in the same undoable action so the baked mesh replaces its visible geometry without stacking; undo restores both. Save and reopen the scene to verify persistence.

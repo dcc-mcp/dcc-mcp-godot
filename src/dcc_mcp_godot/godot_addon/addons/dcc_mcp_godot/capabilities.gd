@@ -2506,8 +2506,6 @@ func _execute_authoring(action: String, params: Dictionary) -> Dictionary:
 		"reimport_project_file": return _reimport_project_file(params)
 		"scan_project_files": return _scan_project_files()
 		"get_class_info": return _get_class_info(params)
-		"get_selection": return _get_selection()
-		"set_selection": return _set_selection(params)
 		"apply_animation_preset": return _apply_animation_preset(params)
 		"transition_animation_state": return _transition_animation_state(params)
 		"visual_shader_create": return _visual_shader_create(params)
@@ -3198,11 +3196,23 @@ func _csg_bake(params: Dictionary) -> Dictionary:
 	instance.name = str(params.get("name", "%sBaked" % node.name))
 	instance.mesh = baked
 	instance.transform = node.transform
-	var added := _add_existing_node(instance, str(parent.get_path()))
-	if added.has("__error__"):
+	# A baked mesh replaces the source's visible geometry. Hide the source in
+	# the same undo action so undo restores both the visibility and the mesh.
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Bake CSG")
+	undo.add_undo_property(node, "visible", node.visible)
+	node.visible = false
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		undo.commit_action()
 		baked.free()
-		return added
-	return {"baked": true, "path": added.path, "source_path": str(node.get_path()), "surface_count": baked.get_surface_count()}
+		return _error("Open or create a scene before baking CSG")
+	undo.add_do_method(parent, "add_child", instance)
+	undo.add_do_property(instance, "owner", root)
+	undo.add_undo_method(parent, "remove_child", instance)
+	undo.add_undo_reference(instance)
+	undo.commit_action()
+	return {"baked": true, "path": str(instance.get_path()), "source_path": str(node.get_path()), "source_hidden": not node.visible, "surface_count": baked.get_surface_count()}
 
 
 func _csg_get_info(params: Dictionary) -> Dictionary:
@@ -3235,8 +3245,15 @@ func _gridmap_set_item(params: Dictionary) -> Dictionary:
 	var cell := _vector3i(params.get("cell", [0, 0, 0]))
 	var item := int(params.get("item", -1))
 	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
+	if item >= 0:
+		var invalid := _gridmap_invalid_item(grid, item)
+		if not invalid.is_empty(): return _error(invalid)
 	var orientation := int(params.get("orientation", 0))
-	grid.set_cell_item(cell, item, orientation)
+	if orientation < 0: return _error("orientation must be non-negative")
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Set GridMap cell")
+	_add_gridmap_cell_undo(undo, grid, cell, item, orientation)
+	undo.commit_action()
 	return {"updated": true, "cell": _json_value(cell), "item": item, "orientation": orientation}
 
 
@@ -3247,24 +3264,54 @@ func _gridmap_fill(params: Dictionary) -> Dictionary:
 	var size := _vector3i(params.get("size", [1, 1, 1]))
 	if size.x <= 0 or size.y <= 0 or size.z <= 0: return _error("size components must be positive")
 	var limit := clampi(int(params.get("limit", 200)), 1, 2000)
+	# Bound each axis before multiplying. An oversized axis cannot yield a valid
+	# fill, and checking it first avoids relying on 64-bit overflow semantics.
+	if size.x > limit or size.y > limit or size.z > limit:
+		return _error("Fill axis exceeds limit %d" % limit)
 	var total := size.x * size.y * size.z
 	if total > limit: return _error("Fill of %d cells exceeds limit %d" % [total, limit])
 	var item := int(params.get("item", -1))
 	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
+	if item >= 0:
+		var invalid := _gridmap_invalid_item(grid, item)
+		if not invalid.is_empty(): return _error(invalid)
 	var orientation := int(params.get("orientation", 0))
+	if orientation < 0: return _error("orientation must be non-negative")
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Fill GridMap cells")
 	for x in range(size.x):
 		for y in range(size.y):
 			for z in range(size.z):
-				grid.set_cell_item(rect_position + Vector3i(x, y, z), item, orientation)
+				_add_gridmap_cell_undo(undo, grid, rect_position + Vector3i(x, y, z), item, orientation)
+	undo.commit_action()
 	return {"filled": true, "cell_count": total, "item": item, "orientation": orientation}
 
 
 func _gridmap_clear(params: Dictionary) -> Dictionary:
 	var grid := _gridmap(params)
 	if grid == null: return _error("node_path must identify a GridMap")
-	var count := grid.get_used_cells().size()
-	grid.clear()
+	var cells := grid.get_used_cells()
+	var count := cells.size()
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Clear GridMap")
+	for cell in cells:
+		_add_gridmap_cell_undo(undo, grid, cell, -1, 0)
+	undo.commit_action()
 	return {"cleared": true, "cell_count": count}
+
+
+func _add_gridmap_cell_undo(undo: EditorUndoRedoManager, grid: GridMap, cell: Vector3i, item: int, orientation: int) -> void:
+	var previous_item := grid.get_cell_item(cell)
+	var previous_orientation := grid.get_cell_item_orientation(cell)
+	undo.add_do_method(grid, "set_cell_item", cell, item, orientation)
+	undo.add_undo_method(grid, "set_cell_item", cell, previous_item, previous_orientation)
+
+
+func _gridmap_invalid_item(grid: GridMap, item: int) -> String:
+	var library := grid.mesh_library
+	if library == null: return "GridMap has no MeshLibrary assigned"
+	if item not in library.get_item_list(): return "MeshLibrary has no item with id %d" % item
+	return ""
 
 
 func _gridmap_get_cell(params: Dictionary) -> Dictionary:
@@ -3301,28 +3348,33 @@ func _gridmap_library_items(params: Dictionary) -> Dictionary:
 # --- Camera2D --------------------------------------------------------------
 
 func _camera_2d_configure(params: Dictionary) -> Dictionary:
-	# An explicit node_path configures an existing Camera2D; omitting it creates
-	# one under parent_path. Without this split, an empty node_path resolves to
-	# the scene root and silently becomes "node_path must identify a Camera2D".
+	# Validate every input before mutating the scene. Creating the node first and
+	# rejecting a bad follow target or property afterwards leaves a committed
+	# node behind, so a retry creates a second camera.
 	var explicit_path := str(params.get("node_path", ""))
-	var node: Node = null
-	if not explicit_path.is_empty():
-		node = _scene_node(explicit_path)
+	var creating := explicit_path.is_empty()
+	var camera: Camera2D = null
+	var validation_camera: Camera2D = null
+	if not creating:
+		var node := _scene_node(explicit_path)
 		if node == null: return _error("node_path does not resolve inside the scene: %s" % explicit_path)
+		if not node is Camera2D: return _error("node_path must identify a Camera2D")
+		camera = node as Camera2D
+		validation_camera = camera
 	else:
-		var added := _add_node({"type": "Camera2D", "name": params.get("name", "Camera2D"), "parent_path": params.get("parent_path", ".")})
-		if added.has("__error__"): return added
-		node = _scene_node(added.path)
-	if not node is Camera2D: return _error("node_path must identify a Camera2D")
-	var camera := node as Camera2D
+		var parent := _scene_node(str(params.get("parent_path", ".")))
+		if parent == null: return _error("parent_path does not resolve inside the scene")
+		var probe = ClassDB.instantiate("Camera2D")
+		validation_camera = probe as Camera2D
+	var followed_ok := true
 	var follow_path := str(params.get("follow_node_path", ""))
 	var follow_node: Node = null
 	if not follow_path.is_empty():
 		follow_node = _scene_node(follow_path)
-		if follow_node == null: return _error("follow_node_path does not resolve inside the scene: %s" % follow_path)
-		if camera == follow_node or camera.is_ancestor_of(follow_node):
-			return _error("follow_node_path would create a scene-tree cycle")
-	var properties := params.get("properties", {}) as Dictionary
+		if follow_node == null:
+			followed_ok = false
+		elif not creating and (camera == follow_node or camera.is_ancestor_of(follow_node)):
+			followed_ok = false
 	var applied: Dictionary = {}
 	var limits := {"left": "limit_left", "top": "limit_top", "right": "limit_right", "bottom": "limit_bottom"}
 	for key in limits:
@@ -3336,17 +3388,29 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 	}
 	for key in aliases:
 		if params.has(key): applied[aliases[key]] = params[key]
-	for key in ["offset", "zoom", "current", "limit_enabled", "position_smoothing_enabled", "position_smoothing_speed"]:
+	# `current` is activation state, not a writable property in Godot 4.
+	var make_current := bool(params.get("current", false))
+	for key in ["offset", "zoom", "limit_enabled", "position_smoothing_enabled", "position_smoothing_speed"]:
 		if params.has(key): applied[key] = params[key]
-	for key in properties: applied[key] = properties[key]
-	if applied.is_empty() and follow_path.is_empty(): return _error("No Camera2D properties or follow_node_path supplied")
+	for key in (params.get("properties", {}) as Dictionary): applied[str(key)] = params.properties[key]
 	for key in applied:
-		if not _has_property(camera, key): return _error("Camera2D property not found: %s" % key)
+		if not _has_property(validation_camera, str(key)):
+			if creating: validation_camera.free()
+			return _error("Camera2D property not found: %s" % key)
+	if creating: validation_camera.free()
+	if not followed_ok:
+		return _error("follow_node_path does not resolve inside the scene or would create a cycle")
+	if applied.is_empty() and follow_path.is_empty() and not make_current:
+		return _error("No Camera2D properties or follow_node_path supplied")
+	if creating:
+		var added := _add_node({"type": "Camera2D", "name": params.get("name", "Camera2D"), "parent_path": params.get("parent_path", ".")})
+		if added.has("__error__"): return added
+		camera = _scene_node(added.path) as Camera2D
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Configure Camera2D")
 	for key in applied:
 		var previous = camera.get(key)
-		undo.add_do_property(camera, key, _coerce_value(previous, applied[key]))
+		undo.add_do_property(camera, key, _coerce_value(previous, applied[str(key)]))
 		undo.add_undo_property(camera, key, previous)
 	# Godot Camera2D follows its parent transform with no script. Authoring a
 	# follow target therefore means reparenting the camera under that node, with
@@ -3355,12 +3419,32 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 		var previous_parent := camera.get_parent()
 		undo.add_do_method(camera, "reparent", follow_node, true)
 		undo.add_undo_method(camera, "reparent", previous_parent, true)
+	if make_current:
+		var previous_current := _current_camera(camera)
+		undo.add_do_method(camera, "make_current")
+		if previous_current != null and previous_current != camera:
+			undo.add_undo_method(previous_current, "make_current")
 	undo.commit_action()
 	return {
 		"configured": true, "path": str(camera.get_path()), "limits_enabled": camera.limit_enabled,
 		"drag_enabled": camera.drag_horizontal_enabled or camera.drag_vertical_enabled,
 		"smoothing_enabled": camera.position_smoothing_enabled, "follow_node_path": follow_path,
+		"current": camera.is_current(),
 	}
+
+
+func _current_camera(exclude: Camera2D) -> Camera2D:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return null
+	return _find_current_camera(root, exclude)
+
+
+func _find_current_camera(node: Node, exclude: Camera2D) -> Camera2D:
+	if node is Camera2D and node != exclude and (node as Camera2D).is_current(): return node
+	for child in node.get_children():
+		var found := _find_current_camera(child, exclude)
+		if found != null: return found
+	return null
 
 
 # --- Filesystem and ClassDB ------------------------------------------------
@@ -3460,31 +3544,6 @@ func _get_class_info(params: Dictionary) -> Dictionary:
 	}
 
 
-# --- Editor selection ------------------------------------------------------
-
-func _get_selection() -> Dictionary:
-	var selected: Array[String] = []
-	for node in EditorInterface.get_selection().get_selected_nodes():
-		if node is Node: selected.append(str((node as Node).get_path()))
-	return {"nodes": selected, "count": selected.size()}
-
-
-func _set_selection(params: Dictionary) -> Dictionary:
-	if not params.has("node_paths"): return _error("node_paths is required (use [] to clear)")
-	var nodes: Array[Node] = []
-	for raw in params.get("node_paths", []):
-		var node := _scene_node(str(raw))
-		if node == null: return _error("Selection node not found: %s" % str(raw))
-		nodes.append(node)
-	var selection := EditorInterface.get_selection()
-	selection.clear()
-	for node in nodes: selection.add_node(node)
-	var selected: Array[String] = []
-	for node in selection.get_selected_nodes():
-		if node is Node: selected.append(str((node as Node).get_path()))
-	return {"nodes": selected, "count": selected.size()}
-
-
 # --- Animation presets -----------------------------------------------------
 
 func _apply_animation_preset(params: Dictionary) -> Dictionary:
@@ -3499,8 +3558,16 @@ func _apply_animation_preset(params: Dictionary) -> Dictionary:
 	var start_value := float(params.get("start_value", 0.0))
 	var end_value := float(params.get("end_value", 1.0))
 	var length := animation.length
+	# Apply now, then register only the inverse operations. Registering do and
+	# undo methods while also mutating inline would apply every key twice on
+	# commit_action(); here the live state is already the desired one.
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Apply animation preset")
+	var previous_interpolation := animation.track_get_interpolation_type(track)
+	undo.add_undo_method(animation, "track_set_interpolation_type", track, previous_interpolation)
 	animation.track_set_interpolation_type(track, easings[preset])
 	var inserted: Array[Dictionary] = []
+	var key_indices: Array[int] = []
 	for step in range(steps):
 		var fraction := float(step) / float(steps - 1)
 		var eased := fraction
@@ -3510,7 +3577,12 @@ func _apply_animation_preset(params: Dictionary) -> Dictionary:
 		var value := start_value + (end_value - start_value) * eased
 		var time := length * fraction
 		var key_index := animation.track_insert_key(track, time, value)
+		if key_index >= 0: key_indices.append(key_index)
 		inserted.append({"time": time, "value": value, "key": key_index})
+	# Remove from the end so earlier indices stay valid during undo.
+	key_indices.reverse()
+	for key_index in key_indices: undo.add_undo_method(animation, "track_remove_key_at_index", track, key_index)
+	undo.commit_action()
 	return {"applied": true, "preset": preset, "track": track, "keys": inserted, "count": inserted.size()}
 
 
@@ -3524,12 +3596,20 @@ func _transition_animation_state(params: Dictionary) -> Dictionary:
 	var from := str(params.get("from", ""))
 	var to := str(params.get("to", ""))
 	if not machine.has_node(from) or not machine.has_node(to): return _error("Both transition states must exist")
+	var undo := _plugin.get_undo_redo()
 	if bool(params.get("remove", false)):
 		if not machine.has_transition(from, to): return _error("Transition does not exist")
+		undo.create_action("DCC-MCP: Remove state transition")
+		undo.add_undo_method(machine, "add_transition", from, to, AnimationNodeStateMachineTransition.new())
 		machine.remove_transition(from, to)
+		undo.commit_action()
 		return {"removed": true, "from": from, "to": to}
 	if machine.has_transition(from, to): return _error("Transition already exists")
-	machine.add_transition(from, to, AnimationNodeStateMachineTransition.new())
+	var transition := AnimationNodeStateMachineTransition.new()
+	undo.create_action("DCC-MCP: Add state transition")
+	undo.add_undo_method(machine, "remove_transition", from, to)
+	machine.add_transition(from, to, transition)
+	undo.commit_action()
 	return {"added": true, "from": from, "to": to}
 
 
@@ -3589,8 +3669,11 @@ func _visual_shader_connect(params: Dictionary) -> Dictionary:
 	var to_node := int(params.get("to_node", -1))
 	var from_port := int(params.get("from_port", 0))
 	var to_port := int(params.get("to_port", 0))
-	if not shader.connect_nodes(graph_type, from_node, from_port, to_node, to_port):
-		return _error("Unable to connect VisualShader nodes; check ids, ports and types")
+	# connect_nodes returns Error (OK == 0). A bool `if not` treats the success
+	# code as false and every nonzero failure code as true: the exact inverse.
+	var connect_error := shader.connect_nodes(graph_type, from_node, from_port, to_node, to_port)
+	if connect_error != OK:
+		return _error("Unable to connect VisualShader nodes: %s" % error_string(connect_error))
 	var error := ResourceSaver.save(shader, str(params.get("path", "")))
 	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
 	return {"connected": true, "from_node": from_node, "from_port": from_port, "to_node": to_node, "to_port": to_port}
@@ -3673,7 +3756,27 @@ func _validated_path(raw_path, extensions: Array) -> Dictionary:
 		return {"error": "Path must be a file below res:// without '..'"}
 	if not extensions.is_empty() and path.get_extension().to_lower() not in extensions:
 		return {"error": "Path extension must be one of: %s" % ", ".join(extensions)}
+	# A text-only res:// check is not a boundary: a symlink inside the project
+	# can point at any host path, and FileAccess follows it. Reject every path
+	# with a symlink component, including ancestors of not-yet-created files.
+	if _path_contains_symlink(path):
+		return {"error": "Path crosses a symlink and is not confined to the project"}
 	return {"path": path}
+
+
+# Walk each component from res:// instead of comparing normalized strings. On
+# Windows a junction or symlink can leave the project while staying syntactically
+# inside it, and Godot has no cross-platform realpath() for res:// paths.
+func _path_contains_symlink(path: String) -> bool:
+	var segments := path.trim_prefix("res://").split("/")
+	var current := "res://"
+	for segment in segments:
+		if segment.is_empty(): continue
+		var directory := DirAccess.open(current)
+		if directory == null: return false
+		if directory.is_link(segment): return true
+		current = current.path_join(segment)
+	return false
 
 
 func _existing_path(raw_path, extensions: Array) -> Dictionary:
@@ -3696,6 +3799,10 @@ func _collect_files_recursive(path: String, extensions: Array, output: Array[Str
 	var name := directory.get_next()
 	while not name.is_empty() and output.size() < MAX_RESULTS:
 		if name.begins_with("."):
+			name = directory.get_next(); continue
+		# Never follow symlinks out of the project. A link can appear as either
+		# a directory or a file; both would otherwise be opened by file search.
+		if directory.is_link(name):
 			name = directory.get_next(); continue
 		var child := path.path_join(name)
 		if directory.current_is_dir(): _collect_files_recursive(child, extensions, output)
