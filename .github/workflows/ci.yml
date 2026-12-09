@@ -168,6 +168,17 @@ jobs:
         with:
           name: test-run-probe
           path: test-run-probe
+      - name: Exercise atomic batch_execute rollback in a real editor
+        run: >-
+          python tests/probe_batch_execute.py
+          --godot "${{ steps.godot.outputs.path }}"
+          --out batch-execute-probe
+      - name: Upload batch_execute probe receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch-execute-probe
+          path: batch-execute-probe
           if-no-files-found: warn
       - run: python tests/live_godot_smoke.py --godot "${{ steps.godot.outputs.path }}"
       # Scene previews need a windowed host: under --headless the engine drops

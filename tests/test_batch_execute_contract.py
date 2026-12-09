@@ -214,11 +214,15 @@ def test_host_rewind_avoids_raw_undo_on_the_editor_history() -> None:
 
 def test_host_replays_a_successful_batch_as_one_editor_action() -> None:
     body = _body("_batch_execute(", "_batch_failure(")
-    assert "recorder.replay(manager)" in body
-    replay = _body("replay(manager)", "_apply(op")
+    # The scene root is passed as the action context so a batch that deletes
+    # its first target does not fall back to GLOBAL_HISTORY.
+    assert "recorder.replay(manager, root)" in body
+    replay = _body("replay(manager", "_apply(op")
     # One create_action and one commit_action means one editor undo removes the
-    # whole batch, leaving edits made before the batch intact.
+    # whole batch, leaving edits made before the batch intact. The context is
+    # threaded into create_action to keep the action on the scene history.
     assert "manager.create_action(" in replay
+    assert "context, false, true" in replay
     assert "manager.commit_action(false)" in replay
 
 
@@ -226,7 +230,7 @@ def test_move_node_undo_restores_the_original_child_index() -> None:
     move = _body("_move_node(", "_update_property(")
     assert "var old_index := node.get_index()" in move
     # reparent appends as last child, so undo must restore the index too.
-    assert 'undo.add_undo_method(old_parent, "move_child", node, old_index)' in move
+    assert '_undo_method(undo, false, old_parent, "move_child", [node, old_index])' in move
 
 
 def test_host_suggests_close_commands_for_unknown_names() -> None:
@@ -234,6 +238,63 @@ def test_host_suggests_close_commands_for_unknown_names() -> None:
     assert "did you mean" in execute_body
     suggestions = _body("_batch_suggestions(", "_edit_distance(")
     assert "_edit_distance(command, candidate) <= 2" in suggestions
+
+
+# --------------------------------------------------------------------------
+# Review-round regressions (five confirmed CodeRabbit threads)
+# --------------------------------------------------------------------------
+
+
+def test_batch_undo_uses_no_variadic_gdscript_args() -> None:
+    """Godot 4.4 cannot parse ...args; the recorder must stay 4.4-compatible."""
+    source = _source()
+    code_lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
+    assert not any("...args" in line for line in code_lines)
+    batch_undo = source[source.index("class BatchUndo") : source.index("var _plugin")]
+    assert "func add_do_method(object: Object, method: StringName, args: Array" in batch_undo
+    assert "func add_undo_method(object: Object, method: StringName, args: Array" in batch_undo
+    # callv flattens the Array into the real manager's variadic signature.
+    helper = _body("_undo_method(", "_batch_suggestions(")
+    assert 'undo.callv("add_do_method" if is_do else "add_undo_method"' in helper
+
+
+def test_undo_method_helper_routes_both_sinks() -> None:
+    helper = _body("_undo_method(", "_batch_suggestions(")
+    assert "if undo == _batch_undo and undo != null" in helper
+    assert "undo.add_do_method(object, StringName(method), args)" in helper
+    assert "undo.add_undo_method(object, StringName(method), args)" in helper
+
+
+def test_delete_undo_restores_owner_for_every_subtree_node() -> None:
+    delete = _body("_delete_node(", "_duplicate_node(")
+    # remove_child clears owner on the whole subtree; undo must restore each.
+    assert "node.find_children" in delete
+    assert 'owners.append({"node": node, "owner": node.owner})' in delete
+    assert 'undo.add_undo_property(entry.node, "owner", entry.owner)' in delete
+    # The old single-node-only restore must be gone.
+    assert 'undo.add_undo_property(node, "owner", root)' not in delete
+
+
+def test_move_undo_restores_original_name() -> None:
+    move = _body("_move_node(", "_update_property(")
+    assert "var old_name := node.name" in move
+    assert 'undo.add_undo_property(node, "name", old_name)' in move
+
+
+def test_batch_rejects_wrong_type_params_before_mutation() -> None:
+    execute_body = _body("_batch_execute(", "_batch_failure(")
+    assert "_batch_validate_params(command, (entry as Dictionary).params)" in execute_body
+    validator = _body("_batch_validate_params(", "_batch_suggestions(")
+    # properties={} stays valid; only non-Dictionary properties are rejected.
+    assert 'command == "add_node" and p.has("properties")' in validator
+    assert "not p.properties is Dictionary" in validator
+
+
+def test_batch_treats_empty_result_as_failure() -> None:
+    execute_body = _body("_batch_execute(", "_batch_failure(")
+    assert "if result.is_empty():" in execute_body
+    assert "failed_index = index" in execute_body
+    assert "Command %s returned no result" in execute_body
 
 
 # --------------------------------------------------------------------------

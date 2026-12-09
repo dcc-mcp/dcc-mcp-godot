@@ -225,20 +225,23 @@ def run(godot: Path, out: Path) -> dict[str, Any]:
         exec_script = _resolve(mcp_url, "execute_editor_script")
         get_file = _resolve(mcp_url, "get_scene_file_content")
 
-        def undo_state() -> dict[str, Any]:
+        def probe(method: str, arguments: dict[str, Any]) -> dict[str, Any]:
             return _context(
                 _call(
                     mcp_url,
                     exec_script,
                     {
                         "path": "res://batch_undo_probe.gd",
-                        "method": "snapshot",
-                        "arguments": {},
+                        "method": method,
+                        "arguments": arguments,
                         "budget_ms": 50,
                         "chunked": False,
                     },
                 )
             ).get("result", {})
+
+        def undo_state() -> dict[str, Any]:
+            return probe("snapshot", {})
 
         _call(
             mcp_url,
@@ -549,7 +552,182 @@ def run(godot: Path, out: Path) -> dict[str, Any]:
         )
         check("BeforeReject" not in names(), "failed save_scene batch rolls back its earlier step")
 
-        # 8) readback via scene tree as an independent view
+        # 9) delete rollback must restore owner on every descendant. remove_child
+        # clears owner on the whole subtree; restoring only the deleted node
+        # would drop its children when the scene is saved after a rollback.
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "OwnerParent", "parent_path": "."},
+        )
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "OwnedChild", "parent_path": "OwnerParent"},
+        )
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "OwnedGrandchild", "parent_path": "OwnerParent/OwnedChild"},
+        )
+        time.sleep(0.2)
+        owners_before = probe("subtree_owners", {"node_path": "OwnerParent"}).get("owners", {})
+        check(
+            set(owners_before)
+            == {"OwnerParent", "OwnerParent/OwnedChild", "OwnerParent/OwnedChild/OwnedGrandchild"},
+            "owner fixture has a three-level subtree",
+        )
+        check(
+            all(path for path in owners_before.values()),
+            "owner fixture starts with every subtree node owned",
+        )
+        owner_rollback = _context(
+            _call(
+                mcp_url,
+                batch,
+                {
+                    "commands": [
+                        {"command": "delete_node", "params": {"node_path": "OwnerParent"}},
+                        {
+                            "command": "update_property",
+                            "params": {
+                                "node_path": "Alpha",
+                                "property": "missing_property",
+                                "value": 1,
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        check(owner_rollback.get("applied") is False, "owner-delete batch reports failure")
+        check(owner_rollback.get("rolled_back") is True, "owner-delete batch rolls back")
+        owners_after = probe("subtree_owners", {"node_path": "OwnerParent"}).get("owners", {})
+        check(
+            owners_after == owners_before,
+            "delete rollback restores owner for the whole subtree, not just the deleted node",
+        )
+
+        # 10) move rollback must restore the original name when reparenting onto
+        # an existing same-name sibling (Godot auto-renames on collision).
+        _call(mcp_url, add_node, {"type": "Node2D", "name": "NameParent", "parent_path": "."})
+        _call(mcp_url, add_node, {"type": "Node2D", "name": "NameTarget", "parent_path": "."})
+        _call(
+            mcp_url,
+            add_node,
+            {"type": "Node2D", "name": "NameTarget", "parent_path": "NameParent"},
+        )
+        time.sleep(0.2)
+        # The second same-name node was auto-renamed by Godot to NameTarget2.
+        move_name_rollback = _context(
+            _call(
+                mcp_url,
+                batch,
+                {
+                    "commands": [
+                        {
+                            "command": "move_node",
+                            "params": {
+                                "node_path": "NameTarget",
+                                "parent_path": "NameParent",
+                            },
+                        },
+                        {
+                            "command": "update_property",
+                            "params": {
+                                "node_path": "Alpha",
+                                "property": "missing_property",
+                                "value": 1,
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        check(
+            move_name_rollback.get("applied") is False, "name-collision move batch reports failure"
+        )
+        check(move_name_rollback.get("rolled_back") is True, "name-collision move batch rolls back")
+        # Reparenting onto an existing same-name child makes Godot rename the
+        # moved node to an autogenerated @Node@ name. Undo must rename it back
+        # to NameTarget at its original root location; the pre-existing child
+        # under NameParent keeps its name throughout.
+        check(
+            "NameTarget" in children_of("."),
+            "move rollback restores the original name after auto-rename",
+        )
+        check(
+            not any(
+                name.startswith("@Node@") for name in children_of(".") + children_of("NameParent")
+            ),
+            "move rollback removes the autogenerated collision name",
+        )
+        check(
+            children_of("NameParent") == ["NameTarget"],
+            "move rollback leaves the pre-existing same-name sibling intact",
+        )
+
+        # 11) a wrong-typed param (properties=42) must be rejected as a failed
+        # step, not silently reported as applied with an empty result.
+        bad_param = _context(
+            _call(
+                mcp_url,
+                batch,
+                {
+                    "commands": [
+                        {
+                            "command": "add_node",
+                            "params": {
+                                "type": "Node2D",
+                                "name": "NeverAdded",
+                                "properties": 42,
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        check(bad_param.get("applied") is False, "wrong-typed properties is rejected")
+        check(bad_param.get("failed_step") == 0, "wrong-typed param reports the failing step")
+        check(
+            "properties" in str(bad_param.get("failure_reason", "")),
+            "wrong-typed param has an actionable reason",
+        )
+        check("NeverAdded" not in names(), "rejected batch does not touch the scene")
+
+        # 12) successful replay of a batch that deletes its first target must
+        # stay on the scene undo history (not GLOBAL_HISTORY).
+        scene_history_id = probe("history_id_for", {"node_path": "."}).get("history_id")
+        check(scene_history_id is not None, "scene history id is resolvable")
+        replay_state_before = undo_state()
+        committed = _context(
+            _call(
+                mcp_url,
+                batch,
+                {
+                    "commands": [
+                        {"command": "delete_node", "params": {"node_path": "NameParent"}},
+                        {
+                            "command": "rename_node",
+                            "params": {"node_path": "Alpha", "name": "AlphaPrime"},
+                        },
+                    ]
+                },
+            )
+        )
+        check(committed.get("applied") is True, "delete-then-rename batch commits")
+        replay_state_after = undo_state()
+        check(
+            replay_state_after.get("history_id") == scene_history_id,
+            "replayed batch stays on the scene undo history",
+        )
+        check(
+            replay_state_after.get("history_count", -1)
+            > replay_state_before.get("history_count", 0),
+            "successful batch registers one editor action on the scene history",
+        )
+
+        # 13) readback via scene tree as an independent view
         tree = _context(_call(mcp_url, get_tree, {}))
         receipt["tree"] = tree
         receipt["passed"] = True
