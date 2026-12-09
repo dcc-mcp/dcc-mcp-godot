@@ -137,7 +137,18 @@ def _dispatch(action_name: str, params: dict[str, Any]) -> Any:
         )
     elif action_name == "capture_frames":
         result = finalize_screenshot_batch(result)
-    return skill_success(f"Godot action {action_name} completed.", **result)
+    summary = f"Godot action {action_name} completed."
+    # Host results may carry their own ``message`` (for example the
+    # ``unknown_suite`` detail from test_run). ``skill_success`` reserves
+    # ``message`` as its positional argument, so forwarding such a result with
+    # ``**result`` used to raise TypeError and the client never saw the
+    # structured fields. Fold the host text into the summary instead.
+    if isinstance(result, dict) and "message" in result:
+        result = dict(result)
+        host_message = str(result.pop("message"))
+        if host_message:
+            summary = f"{summary} {host_message}"
+    return skill_success(summary, **result)
 
 
 def normalize_script_path_alias(params: dict[str, Any]) -> dict[str, Any]:

@@ -350,6 +350,11 @@ CATEGORIES = {
             "Headlessly run a project's installed GUT or gdUnit4 unit-test suite and "
             "return bounded structured results with failed assertions.",
         ),
+        (
+            "test_run",
+            "Discover and run res://tests/test_*.gd GDScript suites in the open editor "
+            "and return structured per-suite and per-test results.",
+        ),
     ],
     "profiling": [
         ("get_performance_monitors", "Return runtime Performance monitor values."),
@@ -882,6 +887,7 @@ CATEGORY_PROPERTIES = {
         "second": PATH,
         "threshold": {"type": "number", "minimum": 0, "maximum": 1},
         "frames": {"type": "integer", "minimum": 1, "maximum": 120},
+        "suite": {"type": "string", "minLength": 1, "maxLength": 500},
     },
     "profiling": {},
     "export": {
@@ -999,6 +1005,48 @@ RESOURCE_PREVIEW_OUTPUT_SCHEMA = {
     },
     "additionalProperties": False,
 }
+# test_run reports discovery/load errors separately from assertion failures, so
+# a suite that cannot load is never disguised as a passing (or failing) suite.
+TEST_RUN_SUITE_SCHEMA = {
+    "type": "object",
+    "required": ["path", "name", "status", "passed", "failed", "tests", "failures"],
+    "properties": {
+        "path": {"type": "string"},
+        "name": {"type": "string"},
+        "status": {"type": "string", "enum": ["passed", "failed", "load_error"]},
+        "passed": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "duration_ms": {"type": "integer", "minimum": 0},
+        "tests": {"type": "array", "items": {"type": "object"}},
+        "failures": {"type": "array", "items": {"type": "object"}},
+        "error": {"type": "string"},
+    },
+    "additionalProperties": True,
+}
+TEST_RUN_OUTPUT_SCHEMA = {
+    "type": "object",
+    "required": [
+        "success",
+        "suites_run",
+        "passed",
+        "failed",
+        "load_errors",
+        "total_passed",
+        "total_failed",
+        "suites",
+    ],
+    "properties": {
+        "success": {"const": True},
+        "suites_run": {"type": "integer", "minimum": 0},
+        "passed": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "load_errors": {"type": "integer", "minimum": 0},
+        "total_passed": {"type": "integer", "minimum": 0},
+        "total_failed": {"type": "integer", "minimum": 0},
+        "suites": {"type": "array", "items": TEST_RUN_SUITE_SCHEMA},
+    },
+    "additionalProperties": True,
+}
 
 
 SCRIPT = """from dcc_mcp_core.skill import skill_entry
@@ -1031,7 +1079,14 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
     read_only = name.startswith(READ_ONLY_PREFIXES) or name == "run_project_tests"
     destructive = name in DESTRUCTIVE
     affinity = "any" if (category, name) in REMOTE_BRIDGE_ANY_AFFINITY else "main"
-    if name == "assign_ui_texture":
+    if name == "test_run":
+        schema = {
+            "type": "object",
+            "properties": {"suite": CATEGORY_PROPERTIES["testing-qa"]["suite"]},
+            "additionalProperties": False,
+        }
+        output_schema = json.dumps(TEST_RUN_OUTPUT_SCHEMA, separators=(",", ":"))
+    elif name == "assign_ui_texture":
         schema = {
             "type": "object",
             "additionalProperties": False,
@@ -1342,6 +1397,29 @@ def generate() -> None:
                 "`budget_exceeded: true` is an incomplete page and must be resumed with its "
                 "opaque `next_cursor`; never treat it as a complete snapshot."
             )
+        if category == "testing-qa":
+            runtime_guidance = (
+                "\n\n## GDScript test-suite API\n\n"
+                "`test_run` discovers `res://tests/test_*.gd` files, instantiates each suite "
+                "whose script extends `McpTestSuite`, and runs its public `test_*` methods "
+                "in the open editor. Every suite script must be annotated `@tool`: Godot only "
+                "instantiates `@tool` scripts in the editor, so an unannotated suite loads as "
+                "`load_error`. The base class ships at "
+                "`res://addons/dcc_mcp_godot/mcp_test_suite.gd` with `class_name McpTestSuite`; "
+                "extend it by name, or with `extends "
+                '"res://addons/dcc_mcp_godot/mcp_test_suite.gd"'
+                "`. "
+                "Suites can override `before_all()`, `before_each()`, `after_each()` and "
+                "`after_all()` for lifecycle hooks, and call `assert_true`, `assert_false`, "
+                "`assert_equal`, `assert_not_equal`, `assert_null`, `assert_not_null` and "
+                "`assert_between` inside tests. Each assertion records a structured failure "
+                "instead of aborting the run. Pass `suite` to run one suite by its file name "
+                "or `res://tests/...` path; an unknown name is reported, not silently skipped. "
+                "Results report `passed`/`failed` suite counts, per-test details, and a "
+                "separate `load_errors` count: a suite that fails to parse or instantiate is "
+                "reported as `status: load_error` and never counted as a passing test. "
+                "Create one suite per file; do not rely on test execution order."
+            )
         if category == "editor":
             runtime_guidance = (
                 "\n\nScreenshots copy pixels on the Godot thread and finalize PNG encoding in the "
@@ -1358,7 +1436,7 @@ def generate() -> None:
             )
         if category == "testing-qa":
             search_names += " gut gdunit4 headless unit test suite junit failure assertion"
-            runtime_guidance = (
+            runtime_guidance += (
                 "\n\n## Headless unit-test suites\n\n"
                 "`run_project_tests` runs the project's installed GUT or gdUnit4 suite in a "
                 'short-lived headless Godot child. Pass `project_path: "res://"` for the '

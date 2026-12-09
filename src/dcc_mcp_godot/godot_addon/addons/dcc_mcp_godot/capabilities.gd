@@ -5,6 +5,11 @@ const UITexture = preload("res://addons/dcc_mcp_godot/ui_texture.gd")
 
 const MAX_TEXT_BYTES := 1000000
 const MAX_RESULTS := 500
+const TEST_ROOT := "res://tests"
+const TEST_FILE_PREFIX := "test_"
+const TEST_SUITES_MAX := 200
+const TESTS_PER_SUITE_MAX := 200
+const TEST_MAX_FAILURES := 1000
 const DEFAULT_MAIN_THREAD_BUDGET_MS := 40
 const MAX_MAIN_THREAD_BUDGET_MS := 50
 const PREVIEW_DEFAULT_WIDTH := 1280
@@ -84,6 +89,7 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"attach_script": return _attach_script(params)
 		"get_open_scripts": return _get_open_scripts()
 		"validate_script": return _validate_script(params)
+		"test_run": return _test_run(params)
 		"search_in_files": return _search_in_files(params)
 		"get_editor_errors", "get_output_log": return {"messages": _messages.duplicate(true)}
 		"get_editor_screenshot": return _get_editor_screenshot(params)
@@ -558,6 +564,292 @@ func _list_scripts() -> Dictionary:
 	for item in ProjectSettings.get_global_class_list():
 		global_classes.append({"class": item.get("class", ""), "base": item.get("base", ""), "path": item.get("path", "")})
 	return {"scripts": scripts, "global_classes": global_classes}
+
+
+# --- GDScript test-suite API ----------------------------------------------
+
+func _test_run(params: Dictionary) -> Dictionary:
+	var unsupported := _unsupported_params(params, ["suite"])
+	if not unsupported.is_empty():
+		return _error("test_run only accepts suite; unsupported: %s" % ", ".join(unsupported))
+	var requested := str(params.get("suite", ""))
+	var files := _discover_test_suites()
+	var candidates: Array[String] = files
+	if not requested.is_empty():
+		candidates = _filter_test_suites(files, requested)
+		if candidates.is_empty():
+			return {
+				"suites_run": 0, "passed": 0, "failed": 0, "load_errors": 0,
+				"total_passed": 0, "total_failed": 0, "suites": [],
+				"unknown_suite": requested,
+				"message": "No test suite matched: %s" % requested,
+			}
+	var suites: Array[Dictionary] = []
+	var passed_suites := 0
+	var failed_suites := 0
+	var load_errors := 0
+	var total_passed := 0
+	var total_failed := 0
+	for path in candidates:
+		var report := _run_test_suite(path)
+		suites.append(report)
+		if str(report.status) == "load_error":
+			load_errors += 1
+		elif int(report.failed) > 0:
+			failed_suites += 1
+		else:
+			passed_suites += 1
+		total_passed += int(report.passed)
+		total_failed += int(report.failed)
+	return {
+		"suites_run": suites.size(),
+		"passed": passed_suites,
+		"failed": failed_suites,
+		"load_errors": load_errors,
+		"total_passed": total_passed,
+		"total_failed": total_failed,
+		"suites": suites,
+		"test_root": TEST_ROOT,
+	}
+
+
+func _discover_test_suites() -> Array[String]:
+	var all := _collect_files(TEST_ROOT, ["gd"])
+	var suites: Array[String] = []
+	for path in all:
+		var file_name := path.get_file()
+		if not file_name.begins_with(TEST_FILE_PREFIX): continue
+		if file_name == TEST_FILE_PREFIX + ".gd": continue
+		suites.append(path)
+		if suites.size() >= TEST_SUITES_MAX: break
+	suites.sort()
+	return suites
+
+
+func _filter_test_suites(files: Array[String], requested: String) -> Array[String]:
+	var needle := requested.replace("\\", "/")
+	if needle.begins_with("res://"):
+		var normalized := needle.trim_suffix("/")
+		var matches: Array[String] = []
+		for path in files:
+			if path == normalized: matches.append(path)
+		return matches
+	if not needle.ends_with(".gd"): needle += ".gd"
+	if not needle.begins_with(TEST_FILE_PREFIX): needle = TEST_FILE_PREFIX + needle
+	var by_name: Array[String] = []
+	for path in files:
+		if path.get_file() == needle: by_name.append(path)
+	return by_name
+
+
+func _run_test_suite(path: String) -> Dictionary:
+	var started_usec := Time.get_ticks_usec()
+	var report := {
+		"path": path,
+		"name": path.get_file().trim_suffix(".gd"),
+		"status": "passed",
+		"passed": 0,
+		"failed": 0,
+		"duration_ms": 0,
+		"tests": [],
+		"failures": [],
+	}
+	var script = load(path)
+	if not script is Script or not script.can_instantiate():
+		report.status = "load_error"
+		report.error = "Script could not be loaded or instantiated"
+		report.duration_ms = _elapsed_ms_since(started_usec)
+		return report
+	if not _script_extends_test_suite(script):
+		report.status = "load_error"
+		report.error = "Suite does not extend McpTestSuite"
+		report.duration_ms = _elapsed_ms_since(started_usec)
+		return report
+	var instance = script.new()
+	if not instance is Object:
+		report.status = "load_error"
+		report.error = "Suite did not produce an object instance"
+		report.duration_ms = _elapsed_ms_since(started_usec)
+		return report
+	var method_names: Array[String] = []
+	for method in instance.get_method_list():
+		var method_name := str(method.get("name", ""))
+		if method_name.begins_with(TEST_FILE_PREFIX) and method_name != TEST_FILE_PREFIX and not method_name.begins_with(TEST_FILE_PREFIX + "_"):
+			if method_name in ["test_run", "test_all"]: continue
+			method_names.append(method_name)
+		if method_names.size() >= TESTS_PER_SUITE_MAX: break
+	method_names.sort()
+	# A GDScript runtime error aborts only the called method; Object.call() still
+	# returns a default value, so the runner cannot see it from the return. Godot
+	# reports every script error through OS loggers, so capture them in-process
+	# and fold them into the test result. The logger is version-gated and is a
+	# no-op on engines without the matching Logger API.
+	var error_logger = _new_test_error_logger()
+	if error_logger != null:
+		OS.add_logger(error_logger)
+	var hook_error := ""
+	if instance.has_method("before_all"):
+		_clear_test_errors(error_logger)
+		hook_error = _safe_hook(instance, "before_all")
+		var hook_runtime := _drain_test_errors(error_logger)
+		if not hook_runtime.is_empty():
+			hook_error = (hook_error + "; " if not hook_error.is_empty() else "") + _test_error_summary(hook_runtime)
+	if not hook_error.is_empty():
+		report.status = "load_error"
+		report.error = "before_all failed: %s" % hook_error
+		report.duration_ms = _elapsed_ms_since(started_usec)
+		if error_logger != null: OS.remove_logger(error_logger)
+		return report
+	for test_name in method_names:
+		instance.call("_set_current_test", test_name)
+		_clear_test_errors(error_logger)
+		var before_error := _safe_hook(instance, "before_each")
+		var test_error := ""
+		if before_error.is_empty():
+			test_error = _safe_call(instance, test_name)
+		var after_error := _safe_hook(instance, "after_each")
+		# Drain assertions only after cleanup finishes. Assertions recorded by
+		# after_each() belong to the test that just ran; collecting before the
+		# hook silently dropped them and reported a passing test.
+		var failures: Array[Dictionary] = []
+		if instance.has_method("get_failures"):
+			var raw: Array = instance.call("get_failures")
+			for item in raw:
+				if item is Dictionary: failures.append(item)
+			instance.call("clear_failures")
+		var usable_failures := failures.duplicate(true)
+		if not before_error.is_empty():
+			usable_failures.append({"test": test_name, "assertion": "before_each", "message": before_error})
+		if not test_error.is_empty():
+			usable_failures.append({"test": test_name, "assertion": "test", "message": test_error})
+		if not after_error.is_empty():
+			usable_failures.append({"test": test_name, "assertion": "after_each", "message": after_error})
+		# Runtime errors during before_each/test/after_each arrive through the
+		# logger. Without them a method aborted by e.g. an out-of-bounds access
+		# reported as a pass because call() returned null.
+		for runtime_error in _drain_test_errors(error_logger):
+			usable_failures.append({
+				"test": test_name,
+				"assertion": "runtime_error",
+				"message": str(runtime_error.get("message", "GDScript runtime error")),
+				"detail": "GDScript runtime error aborted the test",
+			})
+		var test_report := {
+			"name": test_name,
+			"status": "passed" if usable_failures.is_empty() else "failed",
+			"failures": usable_failures,
+		}
+		report.tests.append(test_report)
+		if usable_failures.is_empty():
+			report.passed += 1
+		else:
+			report.failed += 1
+			var detail_count := mini(usable_failures.size(), MAX_RESULTS - report.failures.size())
+			for index in range(maxi(0, detail_count)):
+				report.failures.append(usable_failures[index])
+	# Teardown runs after every test, so its assertions and runtime errors must
+	# be collected too. Dropping them let a suite with a failing after_all()
+	# report as passed.
+	var teardown_failures: Array[Dictionary] = []
+	if instance.has_method("after_all"):
+		_clear_test_errors(error_logger)
+		var after_all_error := _safe_hook(instance, "after_all")
+		if instance.has_method("get_failures"):
+			var raw: Array = instance.call("get_failures")
+			for item in raw:
+				if item is Dictionary: teardown_failures.append(item)
+			instance.call("clear_failures")
+		for runtime_error in _drain_test_errors(error_logger):
+			teardown_failures.append({
+				"test": "after_all",
+				"assertion": "runtime_error",
+				"message": str(runtime_error.get("message", "GDScript runtime error")),
+				"detail": "GDScript runtime error in after_all",
+			})
+		if not after_all_error.is_empty():
+			teardown_failures.append({
+				"test": "after_all", "assertion": "after_all",
+				"message": after_all_error, "detail": "after_all hook returned an error",
+			})
+	if error_logger != null:
+		OS.remove_logger(error_logger)
+	if not teardown_failures.is_empty():
+		var teardown_report := {
+			"name": "after_all", "status": "failed", "failures": teardown_failures,
+		}
+		report.tests.append(teardown_report)
+		report.failed += 1
+		var detail_count := mini(teardown_failures.size(), MAX_RESULTS - report.failures.size())
+		for index in range(maxi(0, detail_count)):
+			report.failures.append(teardown_failures[index])
+	report.duration_ms = _elapsed_ms_since(started_usec)
+	if report.failed > 0: report.status = "failed"
+	return report
+
+
+func _script_extends_test_suite(script: Script) -> bool:
+	var base = script
+	var visited := 0
+	while base != null and visited < 32:
+		if str(base.resource_path).ends_with("/mcp_test_suite.gd"):
+			return true
+		base = base.get_base_script()
+		visited += 1
+	return false
+
+
+func _safe_call(instance: Object, method_name: String) -> String:
+	var result = instance.call(method_name)
+	return "" if result == null else str(result)
+
+
+func _safe_hook(instance: Object, method_name: String) -> String:
+	if not instance.has_method(method_name): return ""
+	return _safe_call(instance, method_name)
+
+
+# Create the error-capture logger only when the engine exposes the exact
+# Logger._log_error signature the script implements. GDScript validates virtual
+# method overrides at parse time, so loading the script against a mismatched
+# signature would be a hard parse error; gate it on the runtime signature.
+func _new_test_error_logger():
+	if not ClassDB.class_exists("Logger"): return null
+	var expected := [4, 4, 2, 4, 4, 1, 2, 28]
+	for method in ClassDB.class_get_method_list("Logger", true):
+		if str(method.get("name", "")) != "_log_error": continue
+		var types: Array[int] = []
+		for arg in method.get("args", []):
+			types.append(int(arg.get("type", 0)))
+		if types != expected: return null
+	var script = load("res://addons/dcc_mcp_godot/test_error_logger.gd")
+	if not script is Script or not script.can_instantiate(): return null
+	return script.new()
+
+
+func _clear_test_errors(error_logger) -> void:
+	if error_logger != null and error_logger.has_method("clear_errors"):
+		error_logger.call("clear_errors")
+
+
+func _drain_test_errors(error_logger) -> Array[Dictionary]:
+	if error_logger == null or not error_logger.has_method("drain_errors"):
+		return []
+	var result: Array[Dictionary] = []
+	var raw: Array = error_logger.call("drain_errors")
+	for item in raw:
+		if item is Dictionary: result.append(item)
+	return result
+
+
+func _test_error_summary(errors: Array[Dictionary]) -> String:
+	var messages: Array[String] = []
+	for item in errors:
+		messages.append(str(item.get("message", "GDScript runtime error")))
+	return ", ".join(messages)
+
+
+func _elapsed_ms_since(started_usec: int) -> int:
+	return maxi(0, int((Time.get_ticks_usec() - started_usec) / 1000))
 
 
 func _create_script(params: Dictionary) -> Dictionary:
