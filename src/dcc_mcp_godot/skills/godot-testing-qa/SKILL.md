@@ -1,7 +1,7 @@
 ---
 name: godot-testing-qa
 description: >-
-  Domain skill — Run a sequence of runtime actions and assertions. Assert runtime node existence and properties. Assert visible runtime text. Compare two PNGs using bounded pixel sampling. Sample runtime performance for a bounded frame count. Return the latest runtime test report. Gate collision acceptance on saved-scene physics and exploratory playtests.
+  Domain skill — Run a sequence of runtime actions and assertions. Assert runtime node existence and properties. Assert visible runtime text. Compare two PNGs using bounded pixel sampling. Sample runtime performance for a bounded frame count. Return the latest runtime test report. Headlessly run a project's installed GUT or gdUnit4 unit-test suite and return bounded structured results with failed assertions. Gate collision acceptance on saved-scene physics and exploratory playtests.
 license: MIT
 compatibility: "Godot 4.4+; dcc-mcp-core 0.19+"
 allowed-tools: "python"
@@ -10,7 +10,7 @@ metadata:
     dcc: godot
     layer: domain
     version: "0.2.0"
-    search-hint: "Godot testing-qa run_test_scenario assert_node_state assert_screen_text compare_screenshots run_stress_test get_test_report collision intent solid trigger query-only none reachability regression"
+    search-hint: "Godot testing-qa run_test_scenario assert_node_state assert_screen_text compare_screenshots run_stress_test get_test_report run_project_tests collision intent solid trigger query-only none reachability regression gut gdunit4 headless unit test suite junit failure assertion"
     tags: "godot,testing-qa,game-development"
     tools: tools.yaml
 ---
@@ -18,6 +18,10 @@ metadata:
 # Godot Testing Qa
 
 Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+
+## Headless unit-test suites
+
+`run_project_tests` runs the project's installed GUT or gdUnit4 suite in a short-lived headless Godot child. Pass `project_path: "res://"` for the connected project (or a project-relative path to a nested project), optionally set `framework` to `gut`/`gdunit4` or leave it `auto` for addon detection, and optionally narrow with `test_paths` and `timeout_seconds`. The result reports total/passed/failed/skipped counts, failed assertion names and messages from the framework's JUnit XML report, and a bounded console log. A missing framework, invalid path, timeout, or non-zero bootstrap exit is an explicit error, never a silent zero-test success. The tool is read-only: it does not edit tests or project data; the only file it creates is a temporary report outside the project.
 
 ## Collision regression gate
 

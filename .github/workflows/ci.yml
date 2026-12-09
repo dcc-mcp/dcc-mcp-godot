@@ -122,6 +122,10 @@ jobs:
             fi
           done < <(find src -name '*.gd' | sort)
           exit $status
+      - name: Verify headless GUT test runner with a deliberate failing assertion
+        run: >-
+          python tests/gut_fixture_smoke.py
+          --godot "${{ steps.godot.outputs.path }}"
       - name: Exercise native typed animation keys
         run: >-
           python tests/probe_animation_keyframes.py
