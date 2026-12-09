@@ -106,6 +106,7 @@ enable **DCC-MCP Godot** under **Project Settings > Plugins** manually.
 | `tools/` | `generate_capability_skills.py`, `lint_skills.py`, `download_latest_godot.py` |
 | `install.md` | Install / status / repair / upgrade / uninstall, with JSON and exit codes |
 | `docs/playtest-actions.md` | Typed playtest action contract |
+| `docs/client-configuration.md` | In-editor dock and `client_config` tool: supported clients, generated config, and the loopback-only guarantee |
 | `docs/scene-preview.md` | `render_scene_preview` contract: inputs, outputs, per-platform support matrix (measured vs not measured), and how to re-measure a noise floor |
 
 ## Release

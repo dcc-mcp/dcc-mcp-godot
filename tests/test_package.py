@@ -83,6 +83,7 @@ def test_addon_and_roguelike_templates_are_packaged():
     assert (addon / "plugin.cfg").is_file()
     assert (addon / "plugin.gd").is_file()
     assert (addon / "commands.gd").is_file()
+    assert (addon / "client_config.gd").is_file()
     assert (addon / "templates" / "roguelike" / "game.gd").is_file()
     assert (addon / "templates" / "roguelike" / "ci_smoke.gd").is_file()
     assert (addon / "templates" / "vfx" / "stylized_fire.gdshader").is_file()

@@ -2,6 +2,7 @@
 extends EditorPlugin
 
 const Commands = preload("res://addons/dcc_mcp_godot/commands.gd")
+const ClientConfigPanel = preload("res://addons/dcc_mcp_godot/client_config.gd")
 const RUNTIME_AUTOLOAD_NAME := "DccMcpRuntimePeer"
 const RUNTIME_AUTOLOAD_PATH := "res://addons/dcc_mcp_godot/runtime_peer.gd"
 const BOOTSTRAP_STATUS_PATH := "res://.godot/dcc_mcp_godot_bootstrap.json"
@@ -11,6 +12,7 @@ const PREVIEW_REQUEST_TIMEOUT_MS := 20000
 const MENU_PLUGIN_STATUS_ID := 1
 const MENU_BRIDGE_STATUS_ID := 2
 const MENU_RECONNECT_ID := 3
+const MENU_CLIENT_CONFIG_ID := 4
 
 const STATUS_INSTALLED := "Installed"
 const STATUS_CONNECTING := "Connecting"
@@ -65,6 +67,7 @@ var _pending_preview_request: Dictionary = {}
 var _pending_resource_preview_request: Dictionary = {}
 var _menu_button: MenuButton
 var _menu_popup: PopupMenu
+var _client_config_panel: PanelContainer
 var _last_menu_status := ""
 
 
@@ -267,12 +270,17 @@ func _setup_menu() -> void:
 	_menu_popup.set_item_disabled(1, true)
 	_menu_popup.add_separator()
 	_menu_popup.add_item("Reconnect bridge", MENU_RECONNECT_ID)
+	_menu_popup.add_item("Configure MCP client…", MENU_CLIENT_CONFIG_ID)
 	_menu_popup.id_pressed.connect(_on_menu_id_pressed)
 	add_control_to_container(CONTAINER_TOOLBAR, _menu_button)
 	_update_menu_status()
 
 
 func _teardown_menu() -> void:
+	if _client_config_panel != null:
+		remove_control_from_docks(_client_config_panel)
+		_client_config_panel.queue_free()
+		_client_config_panel = null
 	if _menu_popup != null and _menu_popup.id_pressed.is_connected(_on_menu_id_pressed):
 		_menu_popup.id_pressed.disconnect(_on_menu_id_pressed)
 	if _menu_button != null:
@@ -286,6 +294,16 @@ func _teardown_menu() -> void:
 func _on_menu_id_pressed(id: int) -> void:
 	if id == MENU_RECONNECT_ID:
 		_connect_bridge()
+	elif id == MENU_CLIENT_CONFIG_ID:
+		_open_client_config_panel()
+
+
+func _open_client_config_panel() -> void:
+	if _client_config_panel == null:
+		_client_config_panel = ClientConfigPanel.new()
+		_client_config_panel.name = "DccMcpClientConfig"
+		add_control_to_dock(DOCK_SLOT_RIGHT_UL, _client_config_panel)
+	_client_config_panel.show()
 
 
 func _update_menu_status() -> void:
