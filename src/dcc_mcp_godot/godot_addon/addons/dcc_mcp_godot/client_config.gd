@@ -146,21 +146,98 @@ func _on_copy_pressed() -> void:
 
 
 func _is_loopback(endpoint: String) -> bool:
+	# Mirrors validate_loopback_endpoint() in client_config.py: same accepted
+	# schemes, host set and port range, so the panel and the tool agree on what
+	# is a usable loopback endpoint.
 	var parsed := _parse_endpoint(endpoint)
-	if parsed.is_empty() or parsed.has("@"):
+	if parsed.is_empty() or parsed.has("credentials"):
 		return false
-	var scheme := str(parsed.get("scheme", "")).to_lower()
+	var scheme := str(parsed.get("scheme", ""))
 	if scheme != "http" and scheme != "https":
 		return false
-	var host := str(parsed.get("host", "")).to_lower()
+	var port := int(parsed.get("port", -1))
+	if port != -1 and (port < 1 or port > 65535):
+		return false
+	return _is_loopback_host(str(parsed.get("host", "")))
+
+
+func _is_loopback_host(host: String) -> bool:
 	if host == "localhost":
 		return true
-	# Literal IPv4/IPv6 loopback only. Reject trailing-dot and hostname lookalikes.
-	return host == "127.0.0.1" or host == "::1" or host.begins_with("127.")
+	# A "127." prefix alone is not enough: 127.evil.example is not loopback.
+	# Only a numeric 127.0.0.0/8 literal or the IPv6 loopback address pass.
+	return _is_loopback_ipv4(host) or _is_loopback_ipv6(host)
+
+
+func _is_loopback_ipv4(host: String) -> bool:
+	var parts: PackedStringArray = host.split(".")
+	if parts.size() != 4 or parts[0] != "127":
+		return false
+	for part in parts:
+		if part.is_empty() or not part.is_valid_int():
+			return false
+		if part.length() > 1 and part.begins_with("0"):
+			return false  # Python's ipaddress rejects leading zeros too.
+		var octet := int(part)
+		if octet < 0 or octet > 255:
+			return false
+	return true
+
+
+func _is_loopback_ipv6(host: String) -> bool:
+	var expanded := _expand_ipv6(host)
+	if expanded.is_empty():
+		return false
+	var groups: PackedStringArray = expanded.split(":")
+	if groups.size() != 8:
+		return false
+	for i in range(groups.size()):
+		var group: String = groups[i]
+		if not _is_hex_group(group):
+			return false
+		var value := group.hex_to_int()
+		if (i < 7 and value != 0) or (i == 7 and value != 1):
+			return false
+	return true
+
+
+func _expand_ipv6(host: String) -> String:
+	# Expand the single "::" shorthand to eight hextets so ::1 and its fully
+	# written form 0:0:0:0:0:0:0:1 validate identically.
+	if not host.contains("::"):
+		return host
+	var halves: PackedStringArray = host.split("::", true, 2)
+	if halves.size() != 2:
+		return ""
+	var left: PackedStringArray = PackedStringArray()
+	var right: PackedStringArray = PackedStringArray()
+	if not halves[0].is_empty():
+		left = halves[0].split(":")
+	if not halves[1].is_empty():
+		right = halves[1].split(":")
+	var missing := 8 - left.size() - right.size()
+	if missing < 1:
+		return ""
+	var parts: PackedStringArray = PackedStringArray()
+	parts.append_array(left)
+	for i in range(missing):
+		parts.append("0")
+	parts.append_array(right)
+	return ":".join(parts)
+
+
+func _is_hex_group(group: String) -> bool:
+	if group.is_empty() or group.length() > 4:
+		return false
+	for ch in group:
+		if not "0123456789abcdefABCDEF".contains(ch):
+			return false
+	return true
 
 
 func _parse_endpoint(endpoint: String) -> Dictionary:
-	# Godot has no URI parser; resolve a minimal scheme://host[:port]/path form.
+	# Godot has no URI parser; resolve a minimal scheme://host[:port]/path form
+	# into separate host and port fields so host:port and bracketed IPv6 work.
 	var rest := endpoint
 	var scheme := ""
 	if rest.begins_with("http://"):
@@ -176,7 +253,40 @@ func _parse_endpoint(endpoint: String) -> Dictionary:
 	var path := "" if authority_end == -1 else rest.substr(authority_end)
 	if authority.is_empty():
 		return {}
-	return {"scheme": scheme, "host": authority, "path": path}
+	if authority.contains("@"):
+		return {"scheme": scheme, "credentials": true, "path": path}
+	var host := ""
+	var port := -1
+	if authority.begins_with("["):
+		var close := authority.find("]")
+		if close == -1:
+			return {}
+		host = authority.substr(1, close - 1)
+		var tail := authority.substr(close + 1)
+		if not tail.is_empty():
+			if not tail.begins_with(":"):
+				return {}
+			port = _parse_port(tail.substr(1))
+	else:
+		var colon := authority.find(":")
+		if colon == -1:
+			host = authority
+		else:
+			host = authority.substr(0, colon)
+			port = _parse_port(authority.substr(colon + 1))
+	if host.is_empty() or port == -2:
+		return {}
+	return {"scheme": scheme, "host": host.to_lower(), "port": port, "path": path}
+
+
+func _parse_port(raw: String) -> int:
+	# -1 means no port was supplied; -2 marks a malformed value that
+	# _is_loopback rejects. A supplied port is range-checked there as well.
+	if raw.is_empty():
+		return -1
+	if not raw.is_valid_int():
+		return -2
+	return int(raw)
 
 
 func _render_snippet(format: String, endpoint: String) -> String:

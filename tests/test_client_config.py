@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -95,6 +98,38 @@ def test_non_loopback_or_malformed_endpoints_are_rejected(endpoint):
 
 def test_ipv6_loopback_is_accepted():
     assert validate_loopback_endpoint("http://[::1]:9765/mcp").endswith("/mcp")
+    assert validate_loopback_endpoint("http://[0:0:0:0:0:0:0:1]:9765/mcp").endswith("/mcp")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://127.0.0.1:0/mcp",  # port zero cannot be connected to
+        "http://127.0.0.1:65536/mcp",  # one past the valid range
+        "http://127.0.0.1:99999/mcp",
+        "http://[::1]:65536/mcp",
+        "http://[::1/mcp",  # missing ] used to leak ValueError: Invalid IPv6 URL
+        "http://[::1:9765/mcp",
+        "http://127.0.0.1:abc/mcp",
+    ],
+)
+def test_invalid_port_or_malformed_ipv6_is_rejected(endpoint):
+    with pytest.raises(ClientConfigError):
+        validate_loopback_endpoint(endpoint)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://127.0.0.1:0/mcp",
+        "http://[::1/mcp",
+    ],
+)
+def test_tool_returns_invalid_client_config_for_bad_port_or_ipv6(endpoint):
+    # A bad endpoint must never escape as a traceback or a success envelope.
+    result = build_client_config_result("claude-code", endpoint=endpoint)
+    assert result["success"] is False
+    assert result["error"] == "invalid_client_config"
 
 
 def test_gateway_port_override_and_environment_fallback():
@@ -144,8 +179,99 @@ def test_editor_panel_catalog_matches_python_catalog():
 def test_editor_panel_rejects_non_loopback_endpoints():
     source = PANEL_PATH.read_text(encoding="utf-8")
     assert 'host == "localhost"' in source
-    assert 'host == "127.0.0.1"' in source
+    assert "_is_loopback_host(" in source
     assert "_is_loopback(endpoint)" in source
+    # The panel must parse host and port separately to accept both the tool's
+    # host:port endpoints and bracketed IPv6 loopback addresses.
+    assert '"host": host' in source
+    assert '"port": port' in source
+    assert 'host.begins_with("127.")' not in source
+
+
+# Endpoints the panel must accept (the two entries the reviewer flagged are the
+# host:port localhost and the IPv6 loopback address) and reject (the 127. prefix
+# must not accept non-loopback lookalikes).
+PANEL_LOOPBACK_CASES = {
+    "http://localhost:9765/mcp": True,
+    "http://127.0.0.1:9100/mcp": True,
+    "http://[::1]:9765/mcp": True,
+    "http://[0:0:0:0:0:0:0:1]/mcp": True,
+    "http://127.evil.example/mcp": False,
+    "http://localhost.evil.com/mcp": False,
+    "http://127.0.0.1./mcp": False,
+    "http://192.168.1.5/mcp": False,
+    "http://127.0.0.1:99999/mcp": False,
+    "http://user@127.0.0.1/mcp": False,
+}
+
+
+def _godot_binary() -> str | None:
+    explicit = os.environ.get("DCC_MCP_GODOT_BINARY")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    return shutil.which("godot") or shutil.which("godot4")
+
+
+def test_editor_panel_loopback_behaviour_on_real_godot():
+    """Exercise both entry points with a real Godot host when one is available.
+
+    The panel is GDScript, so a string-only contract test cannot catch a wrong
+    host/port split. This probe instantiates the shipped script and checks the
+    validator against the endpoints the tool accepts. CI's ``godot-latest`` job
+    provides the binary; a host without Godot skips rather than claims coverage.
+    """
+    godot = _godot_binary()
+    if not godot:
+        pytest.skip("no Godot binary available for the GDScript behaviour probe")
+    smoke = ROOT / "tests" / "godot_project" / "client_config_loopback_smoke.gd"
+    with tempfile.TemporaryDirectory(prefix="client-config-probe-") as temporary:
+        project = Path(temporary)
+        (project / "project.godot").write_text(
+            'config_version=5\n\n[application]\nconfig/name="client config probe"\n',
+            encoding="utf-8",
+        )
+        shutil.copyfile(PANEL_PATH, project / "client_config.gd")
+        shutil.copyfile(smoke, project / "client_config_loopback_smoke.gd")
+        completed = subprocess.run(
+            [
+                godot,
+                "--headless",
+                "--path",
+                str(project),
+                "--script",
+                str(project / "client_config_loopback_smoke.gd"),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+            check=False,
+        )
+    outcomes: dict[str, bool] = {}
+    for line in completed.stdout.splitlines():
+        if line.startswith("CASE "):
+            _, value, endpoint = line.split(" ", 2)
+            outcomes[endpoint] = value == "true"
+    for endpoint, expected in PANEL_LOOPBACK_CASES.items():
+        assert endpoint in outcomes, (
+            f"GDScript probe produced no result for {endpoint!r}; "
+            f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
+        )
+        assert outcomes[endpoint] is expected, f"wrong loopback decision for {endpoint!r}"
+
+
+def test_preview_fixture_copies_every_preloaded_addon_script():
+    """The resource-preview fixture must copy client_config.gd, which plugin.gd
+    preloads. Omitting it made the whole addon fail to resolve and skipped the
+    windowed preview lane in CI."""
+    addon_dir = PANEL_PATH.parent
+    plugin = (addon_dir / "plugin.gd").read_text(encoding="utf-8")
+    preloaded = re.findall(r'preload\("res://addons/dcc_mcp_godot/([^"]+\.gd)"\)', plugin)
+    assert preloaded, "plugin.gd must declare its preloads"
+    probe = (ROOT / "tests" / "probe_resource_previews.py").read_text(encoding="utf-8")
+    for name in preloaded:
+        assert f'"{name}"' in probe, f"preview fixture must copy preloaded script {name}"
 
 
 def test_supported_clients_returns_copies():

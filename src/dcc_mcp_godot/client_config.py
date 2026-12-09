@@ -98,14 +98,26 @@ def validate_loopback_endpoint(endpoint: str) -> str:
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ClientConfigError("An MCP endpoint is required")
     value = endpoint.strip()
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError as exc:
+        raise ClientConfigError(f"Malformed MCP endpoint: {exc}") from exc
     if parsed.scheme not in {"http", "https"}:
         raise ClientConfigError("The MCP endpoint must use http or https")
     if "@" in parsed.netloc:
         raise ClientConfigError("The MCP endpoint must not contain credentials")
-    host = parsed.hostname
+    try:
+        # Accessing hostname/port re-parses the netloc and raises ValueError for
+        # malformed IPv6 (for example a missing bracket). Normalise that into the
+        # same tool error as every other bad endpoint instead of leaking it.
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ClientConfigError(f"Malformed MCP endpoint: {exc}") from exc
     if not host:
         raise ClientConfigError("The MCP endpoint is missing a host")
+    if port is not None and not 1 <= port <= 65535:
+        raise ClientConfigError("The MCP endpoint port must be between 1 and 65535")
     if not _is_loopback_host(host):
         raise ClientConfigError(
             "Only loopback MCP endpoints are allowed; refusing a non-loopback host"
