@@ -104,8 +104,11 @@ class BatchUndo extends RefCounted:
 	# the node used to derive the context (otherwise the manager falls back to
 	# GLOBAL_HISTORY and clears other scenes' redo stacks).
 	func replay(manager, context: Object = null) -> void:
+		# Godot 4.4 binds create_action with four arguments (name, merge_mode,
+		# custom_context, backward_undo_ops); mark_unsaved is a 4.5+ addition.
+		# Omitting it keeps the 4.5+ default (true) while staying 4.4-compatible.
 		manager.create_action(
-			"DCC-MCP: Batch (%d steps)" % _steps.size(), 0, context, false, true
+			"DCC-MCP: Batch (%d steps)" % _steps.size(), 0, context, false
 		)
 		for step in _steps:
 			for op in step["do"]:

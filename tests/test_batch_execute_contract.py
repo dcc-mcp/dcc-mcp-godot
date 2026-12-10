@@ -222,7 +222,10 @@ def test_host_replays_a_successful_batch_as_one_editor_action() -> None:
     # whole batch, leaving edits made before the batch intact. The context is
     # threaded into create_action to keep the action on the scene history.
     assert "manager.create_action(" in replay
-    assert "context, false, true" in replay
+    # Only four arguments: mark_unsaved is a Godot 4.5+ parameter and would
+    # raise CALL_ERROR_TOO_MANY_ARGUMENTS on the declared-support 4.4 baseline.
+    assert "context, false, true" not in replay
+    assert "_steps.size(), 0, context, false" in replay
     assert "manager.commit_action(false)" in replay
 
 
@@ -256,6 +259,16 @@ def test_batch_undo_uses_no_variadic_gdscript_args() -> None:
     # callv flattens the Array into the real manager's variadic signature.
     helper = _body("_undo_method(", "_batch_suggestions(")
     assert 'undo.callv("add_do_method" if is_do else "add_undo_method"' in helper
+
+
+def test_replay_create_action_is_godot_44_compatible() -> None:
+    """Godot 4.4 binds create_action with at most four arguments."""
+    replay = _body("replay(manager", "_apply(op")
+    # The mark_unsaved argument is 4.5+; passing a fifth arg on 4.4 makes
+    # callv fail with CALL_ERROR_TOO_MANY_ARGUMENTS and skips create_action,
+    # so a successful batch could not be undone with one editor action.
+    assert ", false, true" not in replay
+    assert "_steps.size(), 0, context, false\n" in replay
 
 
 def test_undo_method_helper_routes_both_sinks() -> None:
