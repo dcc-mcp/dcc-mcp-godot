@@ -19,7 +19,7 @@ metadata:
 
 # Godot Vfx
 
-Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+Use these editor-integrated tools after opening the target Godot project. Resource and filesystem paths must remain under `res://`; `node_path` values are scene-tree paths relative to the edited scene.
 
 For reusable game effects, start with [Combat VFX](references/combat-vfx.md). `install_combat_vfx_library` copies native scene presets and a gallery to a new project folder; the game can run them without the adapter. Presets include mesh fire, particle fire, slash, impact, aura and projectile; the gallery exposes both fire techniques alongside the combat effects. `create_combat_vfx` adds an adjustable slash, impact, or magic aura to the edited scene. The aura separates its ground contour, floating rune orbit, and inner seal; their reveals and stop fades remain tied to the effect lifecycle. [Gameplay integration](references/combat-integration.md) defines animation events, local/world anchors, aura start/stop, projectile exclusions, lifecycle checks, and performance budgets. Keep damage and buffs in the game.
 

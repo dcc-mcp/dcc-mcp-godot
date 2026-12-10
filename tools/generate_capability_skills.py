@@ -277,6 +277,43 @@ CATEGORIES = {
         ("set_theme_stylebox", "Create and set a StyleBoxFlat item."),
         ("get_theme_info", "Return Theme item lists for a type."),
     ],
+    "csg": [
+        ("csg_create", "Create a primitive CSG shape node below a scene parent."),
+        ("csg_set_operation", "Set a CSG shape boolean operation."),
+        ("csg_bake", "Bake CSG geometry into a static MeshInstance3D."),
+        ("csg_get_info", "Inspect CSG operation, shape properties and bake state."),
+    ],
+    "gridmap": [
+        ("gridmap_set_item", "Set one GridMap cell item and orientation."),
+        ("gridmap_fill", "Fill bounded GridMap cells with one item."),
+        ("gridmap_clear", "Clear all cells from a GridMap."),
+        ("gridmap_get_cell", "Read one GridMap cell item and orientation."),
+        ("gridmap_get_used_cells", "Return used GridMap cells, optionally filtered by item."),
+        ("gridmap_library_items", "Return mesh-library item ids and names."),
+    ],
+    "camera-2d": [
+        ("camera_2d_configure", "Configure Camera2D limits, damping, follow and offsets."),
+    ],
+    "filesystem": [
+        ("read_project_file", "Read a bounded UTF-8 text file under res://."),
+        ("write_project_file", "Write a bounded UTF-8 text file under res://."),
+        ("search_project_files", "Search project text files for a literal query."),
+        ("move_project_file", "Move a project file under res://."),
+        ("rename_project_file", "Rename a project file under res://."),
+        ("reimport_project_file", "Reimport an existing project asset."),
+        ("scan_project_files", "Scan the project filesystem for external changes."),
+        ("get_class_info", "Introspect a ClassDB class and its properties, methods and signals."),
+    ],
+    "animation-presets": [
+        ("apply_animation_preset", "Apply a deterministic animation curve preset."),
+        ("transition_animation_state", "Add or remove an AnimationTree state-machine transition."),
+    ],
+    "visual-shader": [
+        ("visual_shader_create", "Create a VisualShader resource under res://."),
+        ("visual_shader_add_node", "Add a node to a VisualShader graph."),
+        ("visual_shader_connect", "Connect two VisualShader graph nodes."),
+        ("visual_shader_get_graph", "Inspect a VisualShader graph."),
+    ],
     "vfx": [
         (
             "install_combat_vfx_library",
@@ -425,6 +462,31 @@ DESTRUCTIVE = {
     "export_project",
     "start_export_job",
     "cancel_export_job",
+    # New authoring surface: moves/renames/reimports and destructive fills/clears.
+    "write_project_file",
+    "move_project_file",
+    "rename_project_file",
+    "reimport_project_file",
+    "gridmap_clear",
+    "gridmap_fill",
+    "csg_bake",
+    "apply_animation_preset",
+    # `remove: true` deletes an existing AnimationTree transition, matching
+    # the destructive flag of its sibling `apply_animation_preset`.
+    "transition_animation_state",
+    # Creating a VisualShader writes a new resource and now refuses to
+    # overwrite an existing one, so it is a real filesystem mutation.
+    "visual_shader_create",
+}
+
+# Actions whose names use a domain prefix before `get_` still describe a
+# read-only operation. Publish them as read-only in the manifest too.
+READ_ONLY_EXACT = {
+    "csg_get_info",
+    "gridmap_get_cell",
+    "gridmap_get_used_cells",
+    "gridmap_library_items",
+    "visual_shader_get_graph",
 }
 
 STRING = {"type": "string", "maxLength": 500}
@@ -927,6 +989,92 @@ CATEGORY_PROPERTIES = {
         "path": {"type": "string", "maxLength": 500},
         "debug": {"type": "boolean"},
     },
+    "csg": {
+        "node_path": NODE_PATH,
+        "parent_path": NODE_PATH,
+        "name": STRING,
+        "primitive": STRING,
+        "operation": STRING,
+        "properties": PROPERTIES,
+    },
+    "gridmap": {
+        "node_path": NODE_PATH,
+        "parent_path": NODE_PATH,
+        "name": STRING,
+        "cell": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+        "position": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+        "size": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+        "item": {"type": "integer", "minimum": -1},
+        "orientation": {"type": "integer", "minimum": 0, "maximum": 23},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+    },
+    "camera-2d": {
+        "node_path": NODE_PATH,
+        "parent_path": NODE_PATH,
+        "name": STRING,
+        "limit_left": {"type": "integer"},
+        "limit_top": {"type": "integer"},
+        "limit_right": {"type": "integer"},
+        "limit_bottom": {"type": "integer"},
+        "limits_enabled": {"type": "boolean"},
+        "drag_enabled": {"type": "boolean"},
+        "smoothing_enabled": {"type": "boolean"},
+        "smoothing_speed": {"type": "number", "minimum": 0},
+        "offset": VECTOR,
+        "zoom": VECTOR,
+        "current": {"type": "boolean"},
+        "follow_node_path": NODE_PATH,
+        "properties": PROPERTIES,
+    },
+    "filesystem": {
+        "path": PATH,
+        "from_path": PATH,
+        "to_path": PATH,
+        "new_name": STRING,
+        "content": {"type": "string", "maxLength": 1000000},
+        "query": STRING,
+        "directory": PATH,
+        "extensions": {"type": "array", "items": STRING},
+        "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
+        "class_name": STRING,
+    },
+    "animation-presets": {
+        "node_path": NODE_PATH,
+        "animation": STRING,
+        "track": {"type": "integer", "minimum": 0},
+        "preset": {"type": "string", "enum": ["linear", "ease_in", "ease_out", "ease_in_out"]},
+        "start_value": {"type": "number"},
+        "end_value": {"type": "number"},
+        "steps": {"type": "integer", "minimum": 2, "maximum": 64},
+        "from": STRING,
+        "to": STRING,
+        "remove": {"type": "boolean"},
+    },
+    "visual-shader": {
+        "path": PATH,
+        "shader_type": {"type": "string", "enum": ["spatial", "canvas_item", "particles"]},
+        "graph_stage": {
+            "type": "string",
+            # Particle graphs use the start/process stages; spatial and
+            # canvas-item shaders select vertex/fragment/light graphs.
+            "enum": [
+                "start",
+                "process",
+                "collide",
+                "start_custom",
+                "process_custom",
+                "vertex",
+                "fragment",
+                "light",
+            ],
+        },
+        "node_type": STRING,
+        "position": VECTOR,
+        "from_node": {"type": "integer", "minimum": 0},
+        "from_port": {"type": "integer", "minimum": 0},
+        "to_node": {"type": "integer", "minimum": 0},
+        "to_port": {"type": "integer", "minimum": 0},
+    },
 }
 
 UI_TEXTURE_CONTEXT_SCHEMA = {
@@ -1108,10 +1256,93 @@ REMOTE_BRIDGE_ANY_AFFINITY = {
 
 
 def _tool_yaml(category: str, name: str, description: str) -> str:
-    read_only = name.startswith(READ_ONLY_PREFIXES) or name == "run_project_tests"
+    read_only = (
+        name.startswith(READ_ONLY_PREFIXES)
+        or name in READ_ONLY_EXACT
+        or name == "run_project_tests"
+    )
     destructive = name in DESTRUCTIVE
     affinity = "any" if (category, name) in REMOTE_BRIDGE_ANY_AFFINITY else "main"
-    if name == "test_run":
+    if name == "write_project_file":
+        # Content is mandatory: the host refuses a missing key so an omitted
+        # argument can never silently truncate an existing file. An explicit
+        # empty string remains a valid deliberate truncation.
+        schema = {
+            "type": "object",
+            "properties": dict(CATEGORY_PROPERTIES[category]),
+            "required": ["path", "content"],
+            "additionalProperties": True,
+        }
+        output_schema = "{type: object}"
+    elif name in {"gridmap_set_item", "gridmap_get_cell"}:
+        # These address exactly one cell; publishing `position`/`size` beside
+        # `cell` invites a caller to fill coordinates the host ignores.
+        schema = {
+            "type": "object",
+            "properties": {
+                "node_path": NODE_PATH,
+                "cell": CATEGORY_PROPERTIES["gridmap"]["cell"],
+                **(
+                    {
+                        "item": CATEGORY_PROPERTIES["gridmap"]["item"],
+                        "orientation": CATEGORY_PROPERTIES["gridmap"]["orientation"],
+                    }
+                    if name == "gridmap_set_item"
+                    else {}
+                ),
+            },
+            # `item` is required: omitting it would default to -1, silently
+            # clearing the cell instead of setting it. Explicit -1 stays valid.
+            "required": ["node_path", "cell"] + (["item"] if name == "gridmap_set_item" else []),
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_fill":
+        schema = {
+            "type": "object",
+            "properties": {
+                "node_path": NODE_PATH,
+                "position": CATEGORY_PROPERTIES["gridmap"]["position"],
+                "size": CATEGORY_PROPERTIES["gridmap"]["size"],
+                "item": CATEGORY_PROPERTIES["gridmap"]["item"],
+                "orientation": CATEGORY_PROPERTIES["gridmap"]["orientation"],
+                "limit": CATEGORY_PROPERTIES["gridmap"]["limit"],
+            },
+            # Requiring `item` prevents an accidental clear of the whole region.
+            "required": ["node_path", "position", "size", "item"],
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_clear":
+        # Clears every used cell; cell/position/size/item/limit are not honored.
+        schema = {
+            "type": "object",
+            "properties": {"node_path": NODE_PATH},
+            "required": ["node_path"],
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_get_used_cells":
+        schema = {
+            "type": "object",
+            "properties": {
+                "node_path": NODE_PATH,
+                "item": CATEGORY_PROPERTIES["gridmap"]["item"],
+                "limit": CATEGORY_PROPERTIES["gridmap"]["limit"],
+            },
+            "required": ["node_path"],
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_library_items":
+        schema = {
+            "type": "object",
+            "properties": {"node_path": NODE_PATH},
+            "required": ["node_path"],
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "test_run":
         schema = {
             "type": "object",
             "properties": {"suite": CATEGORY_PROPERTIES["testing-qa"]["suite"]},
@@ -1560,10 +1791,110 @@ def generate() -> None:
         if category in {"shader", "vfx"}:
             reference_metadata = '\n    skill-reference-docs:\n      - "references/*.md"'
             version = "0.2.0"
+        if category == "filesystem":
+            runtime_guidance = (
+                "\n\nAll paths must resolve below `res://` without `..`; symlinks that escape "
+                "the project are refused. `read_project_file` accepts text files up to "
+                "1,000,000 bytes and reports `truncated` when a file is larger; do not write "
+                "a truncated read back, since that would lose the tail of the file. "
+                "`write_project_file` requires `content` (pass an empty string to truncate "
+                "deliberately), creates missing parent directories, and rescans the editor "
+                "filesystem; it overwrites the target, so read it first. "
+                "`move_project_file` and `rename_project_file` "
+                "refuse to overwrite an existing destination. They rename only the file on "
+                "disk and rescan the project: scenes or resources that reference the old "
+                "path are NOT updated, so use these only for unreferenced text/asset files "
+                "or fix references yourself before saving. `reimport_project_file` "
+                "runs a native reimport of an existing asset to completion; it does not "
+                "create files. "
+                "`get_class_info` is read-only ClassDB introspection and reports whether "
+                "the class exists."
+            )
+        if category == "csg":
+            runtime_guidance = (
+                "\n\nCSG tools operate on the edited scene. `csg_create` adds a primitive "
+                "shape with undo; `primitive=cone` maps to a tapered CSGCylinder3D. "
+                "`csg_set_operation` accepts union, intersection, and subtraction. "
+                "`csg_bake` bakes a root CSG shape into a static MeshInstance3D sibling using "
+                "Godot's native bake and is destructive in the scene. Baking hides the source "
+                "shape in the same undoable action so the baked mesh replaces its visible "
+                "geometry without stacking; undo restores both and redo re-applies them. A CSG "
+                "shape that is itself the edited scene root cannot be baked into an owned "
+                "sibling and is refused before any change. Save and reopen the scene to verify "
+                "persistence."
+            )
+        if category == "camera-2d":
+            runtime_guidance = (
+                "\n\n`camera_2d_configure` creates a Camera2D under `parent_path` when "
+                "`node_path` is omitted, or configures the named Camera2D. "
+                "A non-Camera2D target is rejected, never replaced. "
+                "Limits are inclusive edges; set "
+                "`limits_enabled` before relying on them. `drag_enabled` sets both native "
+                "drag axes; `zoom` components must be non-zero. Damping uses Godot's native "
+                "position/rotation smoothing; follow is expressed as `follow_node_path` "
+                "relative to the edited scene root, reparents with local transform preserved, "
+                "and is scoped to the camera's own viewport. `current` activates the camera "
+                "through Godot's `make_current()` rather than a writable property. Creation "
+                "and configuration share one undo action, and all inputs are validated before "
+                "the camera is created, so one undo removes the whole camera and a rejected "
+                "property leaves the scene unchanged. This tool only authors editor properties; "
+                "verify actual follow behaviour in a running game."
+            )
+        if category == "gridmap":
+            runtime_guidance = (
+                "\n\n`node_path` is a scene-tree path resolved relative to the edited scene "
+                "(for example `Grid` or `Level/GridMap`), not a project resource path; reserve "
+                "`res://` for resource and filesystem parameters. "
+                "GridMap cells use integer 3D coordinates. `gridmap_set_item` and "
+                "`gridmap_fill` require an explicit `item`; a non-negative `item` also requires "
+                "a MeshLibrary assigned to the GridMap, while `item: -1` clears cells and needs "
+                "no library. Use `gridmap_library_items` to discover valid item ids. An omitted "
+                "`item` is rejected rather than silently clearing. "
+                "`gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid "
+                "unbounded scene mutation, and `gridmap_clear` removes all cells. Cell coordinates "
+                "must be within +/-1,048,575 (Godot's per-axis limit); a fill whose start or far "
+                "corner exceeds it is rejected before any cell changes. Cell writes, fills and "
+                "clears are recorded in the editor undo history and restore baked meshes on undo. "
+                "Orientation must be in 0..23 (Godot's 6-axis x 4-rotation encoding); an invalid "
+                "orientation is rejected before any cell changes. `gridmap_clear`, "
+                "`gridmap_get_used_cells` and `gridmap_library_items` accept only the parameters "
+                "their handlers use; extra parameters are rejected. Save and reopen the scene to "
+                "verify persistence."
+            )
+        if category == "visual-shader":
+            runtime_guidance = (
+                "\n\n`visual_shader_create` writes a new `.tres`/`.res` and refuses to "
+                "overwrite an existing path; pick a fresh path or manage replacement outside "
+                "this tool. Spatial and canvas-item shaders author the fragment graph by "
+                "default; set `graph_stage` to `vertex` or `light` to edit those graphs. "
+                "Particle shaders have no fragment graph: select the stage with `graph_stage` "
+                "(`start` by default, also `process`, `collide`, `start_custom`, "
+                "`process_custom`). Pass the same `graph_stage` to `visual_shader_get_graph` "
+                "to read the graph you wrote. Read back with `visual_shader_get_graph` to "
+                "verify persistence."
+            )
+        if category == "animation-presets":
+            runtime_guidance = (
+                "\n\n`apply_animation_preset` writes scalar float keys and therefore requires an "
+                "Animation.TYPE_VALUE track; vector and audio tracks are rejected. It overwrites "
+                "keys at the preset's sample times; undo restores each replaced key's original "
+                "value and transition. `transition_animation_state` with `remove: true` removes an "
+                "existing transition and snapshots its settings so undo restores the original "
+                "transition, not a default one; self, End-outgoing and Start-incoming edges are "
+                "rejected because Godot does not allow them. All changes are recorded in the "
+                "editor undo history. Save and reopen the scene to verify persistence."
+            )
         introduction = (
             "Use these editor-integrated tools after opening the target Godot project. "
-            "Paths must remain under `res://`."
+            "Resource and filesystem paths must remain under `res://`; `node_path` values "
+            "are scene-tree paths relative to the edited scene."
         )
+        if category == "runtime":
+            introduction += (
+                " Exception: `execute_typed_action` with `set_property` targets a running "
+                "game node and requires an absolute runtime path such as `/root/Node`; "
+                "scene-relative paths are rejected."
+            )
         guidance = (runtime_guidance + COLLISION_GUIDANCE.get(category, "")).rstrip("\n")
         skill_md = f"""---
 name: {skill_name}

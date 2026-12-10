@@ -17,7 +17,7 @@ metadata:
 
 # Godot Input
 
-Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+Use these editor-integrated tools after opening the target Godot project. Resource and filesystem paths must remain under `res://`; `node_path` values are scene-tree paths relative to the edited scene.
 
 `set_input_action` defaults to `persist: false`: it edits only the editor process InputMap, does not save, and does not rebind a running game. Use `persist: true` to author one `input/<action>` project default. This mode reads the project's existing events, never copies editor shortcuts, and leaves the editor InputMap unchanged. `ProjectSettings.save()` saves the whole current project configuration, including other unsaved settings. Save failures restore the target in-memory setting and return an error; disk rollback is not guaranteed. Start/restart the game to load saved defaults. Use `get_input_actions` with `source: project` to inspect project settings; the default `source: editor` preserves the legacy view (excluding `ui_` actions). Project queries include built-in UI actions. Events are human-readable strings, not round-trip event payloads.
 

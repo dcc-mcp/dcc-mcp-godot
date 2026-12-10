@@ -15,11 +15,38 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from live_godot_smoke import _mcp_post, _tool_context
 
 REQUIRED_SKILLS = ("godot-export", "godot-script", "godot-editor")
+
+# A loopback bridge connection is not a ready backend: the adapter publishes
+# these execution bits from its own monitor, and tools that need the host
+# execution bridge are refused with -32002 until all bits are set. Wait for the
+# strict gate before issuing any tools/call, mirroring the authoring probe.
+READY_BITS = ("dcc", "host_execution_bridge", "main_thread_executor")
+
+
+def wait_for_backend_ready(mcp_url: str, timeout: float = 90.0) -> dict:
+    """Block until /v1/readyz reports every host execution bit ready."""
+    url = f"{mcp_url.rsplit('/mcp', 1)[0]}/v1/readyz"
+    deadline = time.monotonic() + timeout
+    report = {}
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                report = json.loads(response.read().decode("utf-8"))
+            if all(bool(report.get(bit)) for bit in READY_BITS):
+                return report
+        except (urllib.error.URLError, OSError, ValueError):
+            # A 503 or a closed socket while the editor is still attaching is
+            # expected; keep polling until the strict gate is satisfied.
+            report = {}
+        time.sleep(0.1)
+    raise AssertionError(f"backend not ready at {url}: {report}")
 
 
 def sha(path):
@@ -263,6 +290,9 @@ func prepare(arguments: Dictionary) -> Dictionary:
         while not get_bridge().is_connected():
             assert editor.poll() is None and time.monotonic() < deadline
             time.sleep(0.1)
+        # A connected bridge can still refuse tools/call with -32002 until the
+        # adapter publishes all host execution bits; wait for the strict gate.
+        wait_for_backend_ready(server.mcp_url)
         inventory()
         call("load_skill", {"skill_names": list(REQUIRED_SKILLS)})
         inventory()

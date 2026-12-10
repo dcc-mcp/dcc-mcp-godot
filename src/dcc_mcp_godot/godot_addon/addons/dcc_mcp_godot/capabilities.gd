@@ -2487,6 +2487,31 @@ func _execute_authoring(action: String, params: Dictionary) -> Dictionary:
 		"set_theme_stylebox": return _set_theme_item("stylebox", params)
 		"get_theme_info": return _get_theme_info(params)
 		"compare_screenshots": return _compare_screenshots(params)
+		"csg_create": return _csg_create(params)
+		"csg_set_operation": return _csg_set_operation(params)
+		"csg_bake": return _csg_bake(params)
+		"csg_get_info": return _csg_get_info(params)
+		"gridmap_set_item": return _gridmap_set_item(params)
+		"gridmap_fill": return _gridmap_fill(params)
+		"gridmap_clear": return _gridmap_clear(params)
+		"gridmap_get_cell": return _gridmap_get_cell(params)
+		"gridmap_get_used_cells": return _gridmap_get_used_cells(params)
+		"gridmap_library_items": return _gridmap_library_items(params)
+		"camera_2d_configure": return _camera_2d_configure(params)
+		"read_project_file": return _read_project_file(params)
+		"write_project_file": return _write_project_file(params)
+		"search_project_files": return _search_project_files(params)
+		"move_project_file": return _move_project_file(params, false)
+		"rename_project_file": return _move_project_file(params, true)
+		"reimport_project_file": return _reimport_project_file(params)
+		"scan_project_files": return _scan_project_files()
+		"get_class_info": return _get_class_info(params)
+		"apply_animation_preset": return _apply_animation_preset(params)
+		"transition_animation_state": return _transition_animation_state(params)
+		"visual_shader_create": return _visual_shader_create(params)
+		"visual_shader_add_node": return _visual_shader_add_node(params)
+		"visual_shader_connect": return _visual_shader_connect(params)
+		"visual_shader_get_graph": return _visual_shader_get_graph(params)
 		_:
 			return _error("Runtime game peer is required for capability: %s" % action)
 
@@ -3119,6 +3144,844 @@ func _vector2(value) -> Vector2:
 	return Vector2(float(value[0]), float(value[1])) if value is Array and value.size() >= 2 else Vector2.ZERO
 
 
+# --- CSG -------------------------------------------------------------------
+
+# Godot has no CSGCone3D. A cone is a CSGCylinder3D with its `cone` property
+# enabled, so authoring maps it there instead of instantiating a missing class.
+const CSG_PRIMITIVES := {"box": "CSGBox3D", "sphere": "CSGSphere3D", "cylinder": "CSGCylinder3D", "cone": "CSGCylinder3D", "torus": "CSGTorus3D", "polygon": "CSGPolygon3D"}
+const CSG_OPERATIONS := {"union": CSGShape3D.OPERATION_UNION, "intersection": CSGShape3D.OPERATION_INTERSECTION, "subtraction": CSGShape3D.OPERATION_SUBTRACTION}
+
+func _csg_node(params: Dictionary) -> CSGShape3D:
+	return _scene_node(str(params.get("node_path", "."))) as CSGShape3D
+
+
+func _csg_create(params: Dictionary) -> Dictionary:
+	var primitive := str(params.get("primitive", "box"))
+	if not CSG_PRIMITIVES.has(primitive): return _error("Unsupported CSG primitive: %s" % primitive)
+	var node = ClassDB.instantiate(CSG_PRIMITIVES[primitive])
+	if not node is CSGShape3D:
+		if node != null: node.free()
+		return _error("CSG primitive is not a CSGShape3D")
+	node.name = str(params.get("name", CSG_PRIMITIVES[primitive]))
+	var shape_properties := params.get("properties", {}) as Dictionary
+	for key in shape_properties:
+		if _has_property(node, str(key)):
+			node.set(str(key), _coerce_value(node.get(str(key)), shape_properties[key]))
+	if primitive == "cone" and _has_property(node, "cone"):
+		node.set("cone", true)
+	var added := _add_existing_node(node, str(params.get("parent_path", ".")))
+	if added.has("__error__"): return added
+	return {"created": true, "path": added.path, "primitive": primitive, "type": node.get_class()}
+
+
+func _csg_set_operation(params: Dictionary) -> Dictionary:
+	var node := _csg_node(params)
+	if node == null: return _error("node_path must identify a CSGShape3D")
+	var operation_name := str(params.get("operation", ""))
+	if not CSG_OPERATIONS.has(operation_name): return _error("Unsupported CSG operation: %s" % operation_name)
+	var previous := node.operation
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Set CSG operation")
+	undo.add_do_property(node, "operation", CSG_OPERATIONS[operation_name])
+	undo.add_undo_property(node, "operation", previous)
+	undo.commit_action()
+	return {"updated": true, "path": str(node.get_path()), "operation": operation_name, "previous_operation": previous}
+
+
+func _csg_bake(params: Dictionary) -> Dictionary:
+	var node := _csg_node(params)
+	if node == null: return _error("node_path must identify a CSGShape3D")
+	if not node.is_root_shape(): return _error("Only a root CSGShape3D can be baked")
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return _error("Open or create a scene before baking CSG")
+	var parent := node.get_parent()
+	# The baked mesh is added beside the source. If the source is the edited scene
+	# root, the parent is outside the scene and the mesh cannot be owned by the
+	# scene root: saving would silently lose it. Refuse before mutating anything.
+	if node == root or parent == null or not parent.is_inside_tree():
+		return _error("A root CSG shape that is the scene root cannot be baked into an owned sibling")
+	var baked = node.bake_static_mesh()
+	if not baked is Mesh: return _error("CSG bake produced no mesh")
+	var instance := MeshInstance3D.new()
+	instance.name = str(params.get("name", "%sBaked" % node.name))
+	instance.mesh = baked
+	instance.transform = node.transform
+	# Hide the source and add the baked mesh in one undoable action. Both the
+	# forward and reverse operations are registered, so redo re-hides the source
+	# exactly as the original bake did. The fresh mesh is a do-reference (freed
+	# on undo), matching how every other newly created node is registered.
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Bake CSG")
+	undo.add_do_property(node, "visible", false)
+	undo.add_undo_property(node, "visible", node.visible)
+	undo.add_do_method(parent, "add_child", instance)
+	undo.add_do_property(instance, "owner", root)
+	undo.add_undo_method(parent, "remove_child", instance)
+	undo.add_do_reference(instance)
+	undo.commit_action()
+	return {"baked": true, "path": str(instance.get_path()), "source_path": str(node.get_path()), "source_hidden": not node.visible, "surface_count": baked.get_surface_count()}
+
+
+func _csg_get_info(params: Dictionary) -> Dictionary:
+	var node := _csg_node(params)
+	if node == null: return _error("node_path must identify a CSGShape3D")
+	var names := []
+	for key in CSG_OPERATIONS:
+		if CSG_OPERATIONS[key] == node.operation: names.append(str(key))
+	return {
+		"path": str(node.get_path()), "type": node.get_class(),
+		"operation": names[0] if not names.is_empty() else str(node.operation),
+		"root_shape": node.is_root_shape(), "using_collision": node.is_using_collision(),
+		"properties": _stored_properties(node),
+	}
+
+
+# --- GridMap ---------------------------------------------------------------
+
+func _gridmap(params: Dictionary) -> GridMap:
+	return _scene_node(str(params.get("node_path", "."))) as GridMap
+
+
+func _vector3i(value) -> Vector3i:
+	return Vector3i(int(value[0]), int(value[1]), int(value[2])) if value is Array and value.size() >= 3 else Vector3i.ZERO
+
+
+# A Vector3i is 32-bit per component. Coercing a larger JSON number with int()
+# wraps (e.g. 2^32 -> 0), which could turn an out-of-range size or cell into an
+# accepted small value. Validate the numeric magnitude before narrowing.
+func _vector3i_overflows(value, magnitude: int) -> bool:
+	if not (value is Array and value.size() >= 3): return false
+	for component in value:
+		if not (component is int or component is float): return true
+		if absf(float(component)) > float(magnitude): return true
+	return false
+
+
+# Godot rejects a GridMap cell whose absolute coordinate reaches 1 << 20:
+# `set_cell_item` calls ERR_FAIL_INDEX and does nothing, but the editor only
+# prints the error and the tool would otherwise report success. Validate here
+# so every rejected write fails atomically before any mutation is registered.
+const GRIDMAP_AXIS_LIMIT := 1 << 20
+
+
+func _gridmap_invalid_cell(cell: Vector3i) -> String:
+	if absi(cell.x) >= GRIDMAP_AXIS_LIMIT or absi(cell.y) >= GRIDMAP_AXIS_LIMIT or absi(cell.z) >= GRIDMAP_AXIS_LIMIT:
+		return "GridMap cell coordinates must be within +/-%d" % (GRIDMAP_AXIS_LIMIT - 1)
+	return ""
+
+
+func _gridmap_set_item(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	if _vector3i_overflows(params.get("cell", [0, 0, 0]), GRIDMAP_AXIS_LIMIT): return _error("GridMap cell coordinates are out of range")
+	var cell := _vector3i(params.get("cell", [0, 0, 0]))
+	var invalid_cell := _gridmap_invalid_cell(cell)
+	if not invalid_cell.is_empty(): return _error(invalid_cell)
+	# Omitting `item` defaults to -1, which silently clears the cell rather
+	# than setting anything. Require an explicit value; -1 remains a valid
+	# deliberate clear.
+	if not params.has("item"): return _error("item is required; pass -1 to clear a cell explicitly")
+	var item := int(params.item)
+	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
+	if item >= 0:
+		var invalid := _gridmap_invalid_item(grid, item)
+		if not invalid.is_empty(): return _error(invalid)
+	var orientation := int(params.get("orientation", 0))
+	if orientation < 0 or orientation > 23: return _error("orientation must be in 0..23")
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Set GridMap cell")
+	_add_gridmap_cell_undo(undo, grid, cell, item, orientation)
+	undo.commit_action()
+	return {"updated": true, "cell": _json_value(cell), "item": item, "orientation": orientation}
+
+
+func _gridmap_fill(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	if _vector3i_overflows(params.get("position", [0, 0, 0]), GRIDMAP_AXIS_LIMIT) or _vector3i_overflows(params.get("size", [1, 1, 1]), 2000):
+		return _error("GridMap fill position or size is out of range")
+	var rect_position := _vector3i(params.get("position", [0, 0, 0]))
+	var size := _vector3i(params.get("size", [1, 1, 1]))
+	if size.x <= 0 or size.y <= 0 or size.z <= 0: return _error("size components must be positive")
+	var limit := clampi(int(params.get("limit", 200)), 1, 2000)
+	# Bound each axis before multiplying. An oversized axis cannot yield a valid
+	# fill, and checking it first avoids relying on 64-bit overflow semantics.
+	if size.x > limit or size.y > limit or size.z > limit:
+		return _error("Fill axis exceeds limit %d" % limit)
+	var total := size.x * size.y * size.z
+	if total > limit: return _error("Fill of %d cells exceeds limit %d" % [total, limit])
+	# Validate every cell the fill will touch up front. Checking only size lets a
+	# large `position` push cells past Godot's per-axis limit, where set_cell_item
+	# silently fails but the tool still reported `filled: true`.
+	var far_corner := rect_position + size - Vector3i.ONE
+	var invalid_cell := _gridmap_invalid_cell(rect_position)
+	if invalid_cell.is_empty(): invalid_cell = _gridmap_invalid_cell(far_corner)
+	if not invalid_cell.is_empty(): return _error(invalid_cell)
+	if not params.has("item"): return _error("item is required; pass -1 to clear a cell explicitly")
+	var item := int(params.item)
+	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
+	if item >= 0:
+		var invalid := _gridmap_invalid_item(grid, item)
+		if not invalid.is_empty(): return _error(invalid)
+	var orientation := int(params.get("orientation", 0))
+	if orientation < 0 or orientation > 23: return _error("orientation must be in 0..23")
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Fill GridMap cells")
+	# One baked-mesh snapshot and one undo setter for the whole fill: registering
+	# a setter per cell would rebuild the full cell map N times on undo (O(N^2)).
+	var baked_snapshot: Array = grid.baked_meshes.duplicate()
+	for x in range(size.x):
+		for y in range(size.y):
+			for z in range(size.z):
+				_add_gridmap_cell_undo(undo, grid, rect_position + Vector3i(x, y, z), item, orientation, false)
+	undo.add_undo_method(grid, "set", "baked_meshes", baked_snapshot)
+	undo.commit_action()
+	return {"filled": true, "cell_count": total, "item": item, "orientation": orientation}
+
+
+func _gridmap_clear(params: Dictionary) -> Dictionary:
+	var unsupported := _unsupported_params(params, ["node_path"])
+	if not unsupported.is_empty(): return _error("gridmap_clear does not support: %s" % ", ".join(unsupported))
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var cells := grid.get_used_cells()
+	var count := cells.size()
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Clear GridMap")
+	# One baked-mesh snapshot and one undo setter for the whole clear: a per-cell
+	# setter would rebuild the full cell map N times on undo (O(N^2)) and stall
+	# the editor main thread on large maps.
+	var baked_snapshot: Array = grid.baked_meshes.duplicate()
+	for cell in cells:
+		_add_gridmap_cell_undo(undo, grid, cell, -1, 0, false)
+	undo.add_undo_method(grid, "set", "baked_meshes", baked_snapshot)
+	undo.commit_action()
+	return {"cleared": true, "cell_count": count}
+
+
+func _add_gridmap_cell_undo(undo: EditorUndoRedoManager, grid: GridMap, cell: Vector3i, item: int, orientation: int, restore_baked := true) -> void:
+	var previous_item := grid.get_cell_item(cell)
+	var previous_orientation := grid.get_cell_item_orientation(cell)
+	# All operations are registered on `grid` so the action lands in the grid's
+	# editor undo history (an undo driver looks up get_object_history_id(grid)).
+	undo.add_do_method(grid, "set_cell_item", cell, item, orientation)
+	undo.add_undo_method(grid, "set_cell_item", cell, previous_item, previous_orientation)
+	# Godot clears `baked_meshes` on every set_cell_item, both on the write and
+	# on the undo cell restore. Register an undo-only setter on grid, AFTER the
+	# cell restore, so undo reattaches the baked meshes captured before the
+	# write. A duplicate is required: the live Array is emptied when the property
+	# is cleared. Redo needs no extra step because set_cell_item clears them
+	# again, which is the correct post-write state.
+	# Multi-cell callers pass restore_baked = false and register ONE setter after
+	# all cells: Godot's setter rebuilds the entire cell map, so a per-cell
+	# setter makes undo quadratic in the number of cells edited. The single
+	# snapshot still restores the pre-write baked state exactly.
+	if restore_baked:
+		undo.add_undo_method(grid, "set", "baked_meshes", grid.baked_meshes.duplicate())
+
+
+func _gridmap_invalid_item(grid: GridMap, item: int) -> String:
+	var library := grid.mesh_library
+	if library == null: return "GridMap has no MeshLibrary assigned"
+	if item not in library.get_item_list(): return "MeshLibrary has no item with id %d" % item
+	return ""
+
+
+func _gridmap_get_cell(params: Dictionary) -> Dictionary:
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	if _vector3i_overflows(params.get("cell", [0, 0, 0]), GRIDMAP_AXIS_LIMIT): return _error("GridMap cell coordinates are out of range")
+	var cell := _vector3i(params.get("cell", [0, 0, 0]))
+	var invalid_cell := _gridmap_invalid_cell(cell)
+	if not invalid_cell.is_empty(): return _error(invalid_cell)
+	return {"cell": _json_value(cell), "item": grid.get_cell_item(cell), "orientation": grid.get_cell_item_orientation(cell)}
+
+
+func _gridmap_get_used_cells(params: Dictionary) -> Dictionary:
+	var unsupported := _unsupported_params(params, ["node_path", "item", "limit"])
+	if not unsupported.is_empty(): return _error("gridmap_get_used_cells does not support: %s" % ", ".join(unsupported))
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var cells: Array[Dictionary] = []
+	var filter := int(params.get("item", -2147483648))
+	# Resolve the limit once, before the loop, and stop as soon as it is
+	# exceeded. Building every cell dictionary first lets an oversized GridMap
+	# consume unbounded memory just to be rejected at the end.
+	var limit := -1
+	if params.has("limit"): limit = clampi(int(params.limit), 1, 2000)
+	for cell in grid.get_used_cells():
+		if filter != -2147483648 and grid.get_cell_item(cell) != filter: continue
+		if limit > 0 and cells.size() >= limit: return _error("Result exceeds limit %d" % limit)
+		cells.append({"cell": _json_value(cell), "item": grid.get_cell_item(cell), "orientation": grid.get_cell_item_orientation(cell)})
+	return {"cells": cells, "count": cells.size()}
+
+
+func _gridmap_library_items(params: Dictionary) -> Dictionary:
+	var unsupported := _unsupported_params(params, ["node_path"])
+	if not unsupported.is_empty(): return _error("gridmap_library_items does not support: %s" % ", ".join(unsupported))
+	var grid := _gridmap(params)
+	if grid == null: return _error("node_path must identify a GridMap")
+	var library := grid.mesh_library
+	if library == null: return _error("GridMap has no MeshLibrary assigned")
+	var items: Array[Dictionary] = []
+	for id in library.get_item_list(): items.append({"id": int(id), "name": library.get_item_name(id)})
+	return {"node_path": str(grid.get_path()), "library_path": library.resource_path, "items": items, "count": items.size()}
+
+
+# --- Camera2D --------------------------------------------------------------
+
+func _camera_2d_configure(params: Dictionary) -> Dictionary:
+	# Validate every input before mutating the scene. Creating the node first and
+	# rejecting a bad follow target or property afterwards leaves a committed
+	# node behind, so a retry creates a second camera.
+	var explicit_path := str(params.get("node_path", ""))
+	var creating := explicit_path.is_empty()
+	var camera: Camera2D = null
+	var validation_camera: Camera2D = null
+	var parent_node: Node = null
+	if not creating:
+		var node := _scene_node(explicit_path)
+		if node == null: return _error("node_path does not resolve inside the scene: %s" % explicit_path)
+		if not node is Camera2D: return _error("node_path must identify a Camera2D")
+		camera = node as Camera2D
+		validation_camera = camera
+	else:
+		parent_node = _scene_node(str(params.get("parent_path", ".")))
+		if parent_node == null: return _error("parent_path does not resolve inside the scene")
+		var probe = ClassDB.instantiate("Camera2D")
+		validation_camera = probe as Camera2D
+	var followed_ok := true
+	var follow_path := str(params.get("follow_node_path", ""))
+	var follow_node: Node = null
+	if not follow_path.is_empty():
+		follow_node = _scene_node(follow_path)
+		if follow_node == null:
+			followed_ok = false
+		elif not creating and (camera == follow_node or camera.is_ancestor_of(follow_node)):
+			followed_ok = false
+	var applied: Dictionary = {}
+	var limits := {"left": "limit_left", "top": "limit_top", "right": "limit_right", "bottom": "limit_bottom"}
+	for key in limits:
+		if params.has(limits[key]): applied[limits[key]] = int(params[limits[key]])
+	# Friendly parameter names map onto Godot's actual Camera2D properties.
+	var aliases := {
+		"limits_enabled": "limit_enabled",
+		# `drag_enabled` is a two-axis convenience: set both native axes and
+		# report both, never a half-applied alias.
+		"drag_enabled": "drag_axes",
+		"smoothing_enabled": "position_smoothing_enabled",
+		"smoothing_speed": "position_smoothing_speed",
+	}
+	for key in aliases:
+		if params.has(key): applied[aliases[key]] = params[key]
+	# `current` is activation state, not a writable property in Godot 4.
+	var make_current := bool(params.get("current", false))
+	for key in ["offset", "zoom", "limit_enabled", "drag_horizontal_enabled", "drag_vertical_enabled", "position_smoothing_enabled", "position_smoothing_speed"]:
+		if params.has(key): applied[key] = params[key]
+	for key in (params.get("properties", {}) as Dictionary): applied[str(key)] = params.properties[key]
+	# Validate every property on a detached probe before touching the scene.
+	# `drag_axes` is a synthetic alias, so expand it to the two real properties.
+	if applied.has("drag_axes"):
+		var both := bool(applied["drag_axes"])
+		applied.erase("drag_axes")
+		applied["drag_horizontal_enabled"] = both
+		applied["drag_vertical_enabled"] = both
+	for key in applied:
+		if not _has_property(validation_camera, str(key)):
+			if creating: validation_camera.free()
+			return _error("Camera2D property not found: %s" % key)
+	# A zero zoom component is rejected by the engine only after the node has
+	# been committed, so validate the value here against Godot's actual rule.
+	if applied.has("zoom"):
+		var zoom_value = applied["zoom"]
+		if not (zoom_value is Array and zoom_value.size() >= 2) or float(zoom_value[0]) == 0.0 or float(zoom_value[1]) == 0.0:
+			if creating: validation_camera.free()
+			return _error("zoom components must be non-zero")
+	# `make_current()` refuses a disabled camera only after the action has
+	# partially applied properties. Reject the combination up front so the tool
+	# never reports `configured: true` for a camera that is not actually active.
+	if make_current:
+		var effective_enabled := bool(applied["enabled"]) if applied.has("enabled") else (camera.enabled if not creating else true)
+		if not effective_enabled:
+			if creating: validation_camera.free()
+			return _error("current requires an enabled Camera2D")
+	if creating: validation_camera.free()
+	if not followed_ok:
+		return _error("follow_node_path does not resolve inside the scene or would create a cycle")
+	if applied.is_empty() and follow_path.is_empty() and not make_current:
+		return _error("No Camera2D properties or follow_node_path supplied")
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return _error("Open or create a scene before configuring Camera2D")
+	if creating:
+		# Create the camera as part of the same undo action as its configuration,
+		# so a single undo removes the whole camera instead of leaving an
+		# unconfigured node behind. Add it manually here rather than through
+		# _add_node(), which commits its own separate undo action.
+		camera = ClassDB.instantiate("Camera2D") as Camera2D
+		camera.name = str(params.get("name", "Camera2D"))
+	# Current camera lookup must be scoped to the camera's viewport so a camera
+	# in a different SubViewport is not handed undo ownership by mistake. Use the
+	# viewport the camera will belong to after the action (not the detached new
+	# camera's null viewport) and Godot's own get_camera_2d() rather than a tree
+	# walk, which can find a camera in the wrong SubViewport.
+	var target_viewport: Viewport = parent_node.get_viewport() if creating else (follow_node.get_viewport() if follow_node != null else camera.get_viewport())
+	# get_camera_2d() is the engine's own viewport-scoped answer: it works for a
+	# newly created camera with no viewport yet and cannot pick a camera from a
+	# different SubViewport the way a tree walk can.
+	var previous_current: Camera2D = target_viewport.get_camera_2d() if target_viewport != null else null
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Configure Camera2D")
+	if creating:
+		undo.add_do_method(parent_node, "add_child", camera)
+		undo.add_do_property(camera, "owner", root)
+	if follow_node != null:
+		# Reparent with `keep_global_transform=false`: the requested limits and
+		# offsets are local to the follow node, so preserving the old global
+		# transform would shift them by the follow node's transform.
+		var previous_parent: Node = camera.get_parent() if not creating else parent_node
+		undo.add_do_method(camera, "reparent", follow_node, false)
+		if not creating:
+			undo.add_undo_method(camera, "reparent", previous_parent, false)
+	for key in applied:
+		var previous = camera.get(key)
+		undo.add_do_property(camera, key, _coerce_value(previous, applied[str(key)]))
+		undo.add_undo_property(camera, key, previous)
+	if make_current:
+		undo.add_do_method(camera, "make_current")
+		if previous_current != null and previous_current != camera:
+			undo.add_undo_method(previous_current, "make_current")
+	if creating:
+		# Undo methods run in registration order. A newly created camera that is
+		# also reparented onto a follow node must be moved back to its original
+		# parent before remove_child is called; registering remove_child earlier
+		# makes it fail (the camera is no longer a child there) and leaves the
+		# camera in the scene. One compound undo helper handles both cases.
+		undo.add_undo_method(self, "_camera_2d_undo_create", camera, parent_node, follow_node)
+		undo.add_do_reference(camera)
+	undo.commit_action()
+	# Guard the readback too: a host that lacks a property (for example
+	# `limit_enabled` before Godot 4.5) must not crash after the change is
+	# committed. Absent properties are reported as null, never guessed.
+	return {
+		"configured": true, "path": str(camera.get_path()),
+		"limits_enabled": camera.get("limit_enabled") if _has_property(camera, "limit_enabled") else null,
+		"drag_enabled": bool(camera.drag_horizontal_enabled) or bool(camera.drag_vertical_enabled),
+		"smoothing_enabled": camera.position_smoothing_enabled, "follow_node_path": follow_path,
+		"current": camera.is_current(),
+	}
+
+
+# Undo helper for a camera created by `camera_2d_configure`. A followed camera
+# lives under the follow node at undo time, so remove_child(parent_node, camera)
+# would fail there and Godot would leave the camera in the scene. Return it to
+# its original parent first, then detach it from the scene entirely.
+func _camera_2d_undo_create(camera: Camera2D, parent_node: Node, follow_node: Node) -> void:
+	if not is_instance_valid(camera): return
+	if follow_node != null and camera.get_parent() != parent_node and is_instance_valid(parent_node):
+		camera.reparent(parent_node, false)
+	if is_instance_valid(parent_node) and camera.get_parent() == parent_node:
+		parent_node.remove_child(camera)
+
+
+func _current_camera(exclude: Camera2D) -> Camera2D:
+	# The active camera is a viewport-scoped concept. Search only the edited
+	# scene's own viewport (or, for a camera in a SubViewport, that viewport),
+	# so an unrelated SubViewport camera is never made current on undo.
+	var viewport := exclude.get_viewport() if exclude != null else null
+	if viewport == null: return null
+	return _find_current_camera(viewport, exclude)
+
+
+func _find_current_camera(node: Node, exclude: Camera2D) -> Camera2D:
+	if node is Camera2D and node != exclude and (node as Camera2D).is_current(): return node
+	for child in node.get_children():
+		var found := _find_current_camera(child, exclude)
+		if found != null: return found
+	return null
+
+
+# --- Filesystem and ClassDB ------------------------------------------------
+
+func _read_project_file(params: Dictionary) -> Dictionary:
+	var checked := _validated_path(params.get("path", ""), [])
+	if checked.has("error"): return _error(checked.error)
+	var file := FileAccess.open(checked.path, FileAccess.READ)
+	if file == null: return _error("Unable to open file")
+	var length := file.get_length()
+	var truncated := length > MAX_TEXT_BYTES
+	var read_length := mini(int(length), MAX_TEXT_BYTES)
+	var buffer := file.get_buffer(read_length)
+	file.close()
+	# A byte cap can split a multi-byte UTF-8 sequence. Walk back to the lead
+	# byte of the final sequence and drop it entirely if its continuation bytes
+	# were cut short, so the returned text is always valid UTF-8 (a caller doing
+	# read-then-write must not get a U+FFFD replacement written back).
+	if truncated and read_length > 0:
+		var last_index := read_length - 1
+		var lead_index := last_index
+		while lead_index > 0 and (buffer[lead_index] & 0xC0) == 0x80:
+			lead_index -= 1
+		var lead := buffer[lead_index]
+		var expected := 1
+		if (lead & 0xE0) == 0xC0: expected = 2
+		elif (lead & 0xF0) == 0xE0: expected = 3
+		elif (lead & 0xF8) == 0xF0: expected = 4
+		var available := last_index - lead_index + 1
+		if available < expected:
+			buffer = buffer.slice(0, lead_index)
+			read_length = lead_index
+	return {"path": checked.path, "content": buffer.get_string_from_utf8(), "bytes": read_length, "truncated": truncated}
+
+
+func _write_project_file(params: Dictionary) -> Dictionary:
+	var checked := _validated_path(params.get("path", ""), [])
+	if checked.has("error"): return _error(checked.error)
+	# A missing `content` is an error, not an empty string: `FileAccess.WRITE`
+	# truncates the target before writing, so defaulting to "" would silently
+	# destroy an existing file. An explicit `content: ""` is still a valid
+	# deliberate empty write.
+	if not params.has("content"): return _error("content is required; pass an empty string to truncate deliberately")
+	return _write_text(checked.path, str(params.content))
+
+
+func _search_project_files(params: Dictionary) -> Dictionary:
+	var query := str(params.get("query", ""))
+	if query.is_empty(): return _error("A non-empty query is required")
+	var extensions := _string_array(params.get("extensions", []))
+	var limit := clampi(int(params.get("max_results", 100)), 1, 500)
+	var root := "res://"
+	if params.has("directory"):
+		var directory := str(params.directory).replace("\\", "/")
+		# `res://` is the project root, not a directory name to trim. Trimming
+		# its trailing slash produces `res:/`, which the confined validator
+		# rejects; normalise the root form before validation instead.
+		if directory == "res://" or directory.is_empty(): directory = "res://"
+		else: directory = directory.trim_suffix("/")
+		var checked_directory := _validated_directory(directory)
+		if checked_directory.has("error"): return _error(checked_directory.error)
+		root = checked_directory.path
+	var skipped_entries: Array[int] = [0]
+	var candidates := _collect_files(root, extensions, skipped_entries)
+	# Candidate enumeration is capped at MAX_RESULTS before text scanning. When
+	# that cap is hit, more files could contain matches, so `truncated` must be
+	# true even if fewer than `limit` matches were found. Symlinks and folders
+	# we could not open are also uncounted coverage; report them as incomplete.
+	var candidates_truncated := candidates.size() >= MAX_RESULTS or skipped_entries[0] > 0
+	var matches: Array[Dictionary] = []
+	var skipped_files := 0
+	for path in candidates:
+		if matches.size() >= limit: break
+		var file := FileAccess.open(path, FileAccess.READ)
+		if file == null or file.get_length() > MAX_TEXT_BYTES:
+			# A candidate we could not scan may still contain the query. Report
+			# that the result may be incomplete instead of implying full coverage.
+			skipped_files += 1
+			if file != null: file.close()
+			continue
+		var text := file.get_as_text()
+		file.close()
+		var line := 1
+		for text_line in text.split("\n"):
+			var column := text_line.find(query)
+			if column >= 0:
+				matches.append({"path": path, "line": line, "column": column + 1, "text": str(text_line).strip_edges().substr(0, 500)})
+				if matches.size() >= limit: break
+			line += 1
+	return {"query": query, "matches": matches, "count": matches.size(), "truncated": candidates_truncated or skipped_files > 0 or matches.size() >= limit}
+
+
+func _move_project_file(params: Dictionary, rename_only: bool) -> Dictionary:
+	var source_checked := _existing_path(params.get("from_path", ""), [])
+	if source_checked.has("error"): return _error(source_checked.error)
+	var destination_raw := str(params.get("to_path", params.get("new_name", "")))
+	if rename_only and not destination_raw.contains("/"):
+		destination_raw = source_checked.path.get_base_dir().path_join(destination_raw)
+	var destination_checked := _validated_path(destination_raw, [])
+	if destination_checked.has("error"): return _error(destination_checked.error)
+	if destination_checked.path == source_checked.path: return _error("Source and destination are the same file")
+	if FileAccess.file_exists(destination_checked.path): return _error("Destination already exists: %s" % destination_checked.path)
+	var absolute_source := ProjectSettings.globalize_path(source_checked.path)
+	var absolute_destination := ProjectSettings.globalize_path(destination_checked.path)
+	var error := DirAccess.rename_absolute(absolute_source, absolute_destination)
+	if error != OK: return _error("Unable to move file: %s" % error_string(error))
+	EditorInterface.get_resource_filesystem().scan()
+	return {"moved": true, "from": source_checked.path, "to": destination_checked.path}
+
+
+func _reimport_project_file(params: Dictionary) -> Dictionary:
+	var checked := _existing_path(params.get("path", ""), [])
+	if checked.has("error"): return _error(checked.error)
+	var filesystem := EditorInterface.get_resource_filesystem()
+	# In Godot 4.4+ reimport_files() blocks until the reimport completes; it is
+	# not a background queue. Report the completed state, not a misleading
+	# `reimport_queued` flag that suggests callers must poll for the result.
+	filesystem.reimport_files(PackedStringArray([checked.path]))
+	return {"reimported": true, "path": checked.path}
+
+
+func _scan_project_files() -> Dictionary:
+	var filesystem := EditorInterface.get_resource_filesystem()
+	filesystem.scan()
+	return {"scan_queued": true, "scanning": filesystem.is_scanning()}
+
+
+func _get_class_info(params: Dictionary) -> Dictionary:
+	var target_class := str(params.get("class_name", ""))
+	if target_class.is_empty(): return _error("class_name is required")
+	if not ClassDB.class_exists(target_class): return {"exists": false, "class_name": target_class}
+	var methods: Array[String] = []
+	for item in ClassDB.class_get_method_list(target_class, true): methods.append(str(item.get("name", "")))
+	methods.sort()
+	var signals_list: Array[String] = []
+	for item in ClassDB.class_get_signal_list(target_class, true): signals_list.append(str(item.get("name", "")))
+	signals_list.sort()
+	var properties: Array[Dictionary] = []
+	for item in ClassDB.class_get_property_list(target_class, true):
+		properties.append({"name": str(item.get("name", "")), "type": int(item.get("type", 0))})
+	return {
+		"exists": true, "class_name": target_class, "parent": ClassDB.get_parent_class(target_class),
+		"methods": methods, "signals": signals_list, "properties": properties,
+	}
+
+
+# --- Animation presets -----------------------------------------------------
+
+func _apply_animation_preset(params: Dictionary) -> Dictionary:
+	var animation := _animation(params)
+	if animation == null: return _error("Animation not found")
+	var track := int(params.get("track", -1))
+	if track < 0 or track >= animation.get_track_count(): return _error("A valid animation track is required")
+	# A scalar curve only fits a VALUE track. Position/rotation/bezier/audio
+	# tracks require vector or object key values; track_insert_key would coerce
+	# the float and Godot would reject it while the tool still reported success.
+	if animation.track_get_type(track) != Animation.TYPE_VALUE:
+		return _error("apply_animation_preset requires an Animation.TYPE_VALUE track")
+	var preset := str(params.get("preset", "linear"))
+	var easings := {"linear": Animation.INTERPOLATION_LINEAR, "ease_in": Animation.INTERPOLATION_CUBIC, "ease_out": Animation.INTERPOLATION_CUBIC, "ease_in_out": Animation.INTERPOLATION_CUBIC}
+	if not easings.has(preset): return _error("Unsupported animation preset: %s" % preset)
+	var steps := clampi(int(params.get("steps", 5)), 2, 64)
+	var start_value := float(params.get("start_value", 0.0))
+	var end_value := float(params.get("end_value", 1.0))
+	var length := animation.length
+	# A preset can replace an existing key at the same time. Snapshot every
+	# overwritten key's value and transition first so undo restores the original
+	# keyframes rather than deleting a key the caller already had.
+	var overwritten: Array[Dictionary] = []
+	var sample_values: Array[float] = []
+	for step in range(steps):
+		var fraction := float(step) / float(steps - 1)
+		var time := length * fraction
+		# Only a key at the exact sample time is replaced by track_insert_key.
+		var previous_index := animation.track_find_key(track, time, Animation.FIND_MODE_EXACT)
+		if previous_index >= 0:
+			overwritten.append({
+				"time": time,
+				"value": animation.track_get_key_value(track, previous_index),
+				"transition": animation.track_get_key_transition(track, previous_index),
+			})
+		var eased := fraction
+		if preset == "ease_in": eased = fraction * fraction
+		elif preset == "ease_out": eased = 1.0 - (1.0 - fraction) * (1.0 - fraction)
+		elif preset == "ease_in_out": eased = fraction * fraction * (3.0 - 2.0 * fraction)
+		sample_values.append(start_value + (end_value - start_value) * eased)
+	# Compute the preset times once so do/undo/redo share the exact values.
+	var times: Array[float] = []
+	for step in range(steps): times.append(length * float(step) / float(steps - 1))
+	var previous_interpolation := animation.track_get_interpolation_type(track)
+	var undo := _plugin.get_undo_redo()
+	undo.create_action("DCC-MCP: Apply animation preset")
+	# Both directions are registered, so redo reproduces the full preset after
+	# an undo, and undo restores the interpolated type plus replaced keys.
+	undo.add_do_method(animation, "track_set_interpolation_type", track, easings[preset])
+	undo.add_undo_method(animation, "track_set_interpolation_type", track, previous_interpolation)
+	for index in range(steps):
+		undo.add_do_method(animation, "track_insert_key", track, times[index], sample_values[index])
+	# On undo, remove the preset keys by time before restoring any overwritten
+	# key: indices shift as keys are re-inserted, so a positional removal could
+	# delete the wrong key. Godot's native API is track_remove_key(track, key);
+	# there is no track_remove_key_at_index, which the first revision registered.
+	for time in times:
+		undo.add_undo_method(self, "_animation_remove_key_at_time", animation, track, time)
+	for original in overwritten:
+		undo.add_undo_method(animation, "track_insert_key", track, original.time, original.value, original.transition)
+	undo.commit_action()
+	var inserted: Array[Dictionary] = []
+	for index in range(steps):
+		# Report Godot's real key index, not the sample ordinal: an existing key
+		# at an earlier time shifts every later index, so callers acting on
+		# `"key"` must receive track_find_key's answer.
+		var actual_key := animation.track_find_key(track, times[index], Animation.FIND_MODE_EXACT)
+		inserted.append({"time": times[index], "value": sample_values[index], "key": actual_key})
+	return {"applied": true, "preset": preset, "track": track, "keys": inserted, "count": inserted.size()}
+
+
+# Undo helper: remove only the exact preset key at a known time, leaving any
+# other key the caller had at a neighbouring time untouched.
+func _animation_remove_key_at_time(animation: Animation, track: int, time: float) -> void:
+	var index := animation.track_find_key(track, time, Animation.FIND_MODE_EXACT)
+	if index >= 0: animation.track_remove_key(track, index)
+
+
+func _transition_animation_state(params: Dictionary) -> Dictionary:
+	var node := _scene_node(str(params.get("node_path", "."))) as AnimationTree
+	if node == null: return _error("node_path must identify an AnimationTree")
+	var tree_root := node.tree_root
+	if tree_root == null or not tree_root is AnimationNodeStateMachine:
+		return _error("AnimationTree has no state machine root")
+	var machine := tree_root as AnimationNodeStateMachine
+	var from := str(params.get("from", ""))
+	var to := str(params.get("to", ""))
+	if not machine.has_node(from) or not machine.has_node(to): return _error("Both transition states must exist")
+	# Godot reserves Start (no incoming) and End (no outgoing) and rejects a
+	# self-transition; validate these edges before mutating anything so the
+	# tool does not report `added: true` for an edge the engine ignored.
+	if from == to or from == "End" or to == "Start":
+		return _error("Invalid transition: self, End outgoing and Start incoming edges are not allowed")
+	var undo := _plugin.get_undo_redo()
+	if bool(params.get("remove", false)):
+		if not machine.has_transition(from, to): return _error("Transition does not exist")
+		# Snapshot the existing transition before removal; undo must restore its
+		# settings, not a fresh default transition. Register only the undo/redo
+		# callables here: mutating the machine directly below AND registering the
+		# same call in the action applied the remove twice, which can drop a
+		# neighbouring transition at the same index. UndoRedo runs the do call
+		# on commit, so no direct call is needed.
+		var existing := _find_transition(machine, from, to)
+		undo.create_action("DCC-MCP: Remove state transition")
+		undo.add_undo_method(machine, "add_transition", from, to, existing)
+		undo.add_do_method(machine, "remove_transition", from, to)
+		undo.commit_action()
+		return {"removed": true, "from": from, "to": to}
+	if machine.has_transition(from, to): return _error("Transition already exists")
+	var transition := AnimationNodeStateMachineTransition.new()
+	undo.create_action("DCC-MCP: Add state transition")
+	undo.add_do_method(machine, "add_transition", from, to, transition)
+	undo.add_undo_method(machine, "remove_transition", from, to)
+	undo.commit_action()
+	return {"added": true, "from": from, "to": to}
+
+
+# Godot indexes transitions positionally; there is no get_transition(from, to).
+func _find_transition(machine: AnimationNodeStateMachine, from: String, to: String) -> AnimationNodeStateMachineTransition:
+	for index in range(machine.get_transition_count()):
+		if str(machine.get_transition_from(index)) == from and str(machine.get_transition_to(index)) == to:
+			return machine.get_transition(index) as AnimationNodeStateMachineTransition
+	return null
+
+
+# --- VisualShader graph ----------------------------------------------------
+
+func _visual_shader(params: Dictionary) -> VisualShader:
+	var checked := _existing_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return null
+	return ResourceLoader.load(checked.path, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP) as VisualShader
+
+
+# VisualShader needs two distinct enums: `Shader.Mode` selects the rendering
+# domain (spatial/canvas_item/particles), while `VisualShader.Type` selects the
+# graph (vertex/fragment/light). Passing one where the other is expected is a
+# hard GDScript type error, so they are mapped separately here.
+func _visual_shader_graph_type(shader: VisualShader, params: Dictionary = {}) -> VisualShader.Type:
+	# Spatial/canvas_item shaders author the fragment graph; particle shaders
+	# have no fragment graph and must use a particle stage (start by default,
+	# or an explicitly requested stage). Choosing TYPE_FRAGMENT for a particle
+	# shader makes every add_node/connect call fail on an invalid graph type.
+	if shader.get_mode() == Shader.MODE_PARTICLES:
+		var stages := {
+			"start": VisualShader.Type.TYPE_START,
+			"process": VisualShader.Type.TYPE_PROCESS,
+			"collide": VisualShader.Type.TYPE_COLLIDE,
+			"start_custom": VisualShader.Type.TYPE_START_CUSTOM,
+			"process_custom": VisualShader.Type.TYPE_PROCESS_CUSTOM,
+		}
+		var stage := str(params.get("graph_stage", "start"))
+		if not stages.has(stage): return VisualShader.Type.TYPE_MAX
+		return stages[stage]
+	# Non-particle shaders expose vertex/fragment/light graphs. An explicit
+	# `graph_stage` must select one of those rather than being silently ignored
+	# in favour of fragment, which would write nodes to the wrong graph. An
+	# unknown stage returns TYPE_MAX so the caller gets a clear error.
+	if params.has("graph_stage"):
+		var graph_stages := {
+			"vertex": VisualShader.Type.TYPE_VERTEX,
+			"fragment": VisualShader.Type.TYPE_FRAGMENT,
+			"light": VisualShader.Type.TYPE_LIGHT,
+		}
+		var graph_stage := str(params.graph_stage)
+		if not graph_stages.has(graph_stage): return VisualShader.Type.TYPE_MAX
+		return graph_stages[graph_stage]
+	# The fragment graph is the default authoring surface for non-particle
+	# shaders; the domain is chosen separately at creation via `shader_type`.
+	return VisualShader.Type.TYPE_FRAGMENT
+
+
+func _visual_shader_create(params: Dictionary) -> Dictionary:
+	var checked := _validated_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return _error(checked.error)
+	if FileAccess.file_exists(checked.path):
+		return _error("A resource already exists at %s; choose a new path" % checked.path)
+	var shader := VisualShader.new()
+	var shader_type := str(params.get("shader_type", "spatial"))
+	var modes := {"spatial": Shader.MODE_SPATIAL, "canvas_item": Shader.MODE_CANVAS_ITEM, "particles": Shader.MODE_PARTICLES}
+	if not modes.has(shader_type): return _error("Unsupported shader_type: %s" % shader_type)
+	shader.set_mode(modes[shader_type])
+	var error := ResourceSaver.save(shader, checked.path)
+	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
+	return {"created": true, "path": checked.path, "shader_type": shader_type}
+
+
+func _visual_shader_add_node(params: Dictionary) -> Dictionary:
+	var shader := _visual_shader(params)
+	if shader == null: return _error("path must identify a VisualShader resource")
+	var node_type := str(params.get("node_type", ""))
+	if not ClassDB.class_exists(node_type): return _error("Unknown VisualShaderNode class: %s" % node_type)
+	var instance = ClassDB.instantiate(node_type)
+	if not instance is VisualShaderNode:
+		if instance != null: instance.free()
+		return _error("node_type is not a VisualShaderNode: %s" % node_type)
+	var graph_type := _visual_shader_graph_type(shader, params)
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
+	var id := shader.get_valid_node_id(graph_type)
+	shader.add_node(graph_type, instance, _vector2(params.get("position", [0, 0])), id)
+	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
+	return {"added": true, "path": str(params.get("path", "")), "node_id": id, "node_type": node_type, "graph_type": graph_type}
+
+
+func _visual_shader_connect(params: Dictionary) -> Dictionary:
+	var shader := _visual_shader(params)
+	if shader == null: return _error("path must identify a VisualShader resource")
+	var graph_type := _visual_shader_graph_type(shader, params)
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
+	var from_node := int(params.get("from_node", -1))
+	var to_node := int(params.get("to_node", -1))
+	var from_port := int(params.get("from_port", 0))
+	var to_port := int(params.get("to_port", 0))
+	# connect_nodes returns Error (OK == 0). A bool `if not` treats the success
+	# code as false and every nonzero failure code as true: the exact inverse.
+	var connect_error := shader.connect_nodes(graph_type, from_node, from_port, to_node, to_port)
+	if connect_error != OK:
+		return _error("Unable to connect VisualShader nodes: %s" % error_string(connect_error))
+	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
+	return {"connected": true, "from_node": from_node, "from_port": from_port, "to_node": to_node, "to_port": to_port}
+
+
+func _visual_shader_get_graph(params: Dictionary) -> Dictionary:
+	var shader := _visual_shader(params)
+	if shader == null: return _error("path must identify a VisualShader resource")
+	var graph_type := _visual_shader_graph_type(shader, params)
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
+	var nodes: Array[Dictionary] = []
+	for node_id in shader.get_node_list(graph_type):
+		var node := shader.get_node(graph_type, node_id)
+		nodes.append({"id": node_id, "type": node.get_class() if node else "", "position": _json_value(shader.get_node_position(graph_type, node_id))})
+	var connections: Array[Dictionary] = []
+	for connection in shader.get_node_connections(graph_type):
+		connections.append({"from_node": connection.from_node, "from_port": connection.from_port, "to_node": connection.to_node, "to_port": connection.to_port})
+	return {"path": str(params.get("path", "")), "mode": shader.get_mode(), "nodes": nodes, "connections": connections}
+
+
 func _vector2i(value) -> Vector2i:
 	return Vector2i(int(value[0]), int(value[1])) if value is Array and value.size() >= 2 else Vector2i.ZERO
 
@@ -3153,15 +4016,32 @@ func _edit_text(params: Dictionary, extensions: Array) -> Dictionary:
 
 
 func _write_text(path: String, source: String) -> Dictionary:
-	if source.to_utf8_buffer().size() > MAX_TEXT_BYTES: return _error("Text exceeds %d bytes" % MAX_TEXT_BYTES)
+	var expected_bytes := source.to_utf8_buffer()
+	var byte_count := expected_bytes.size()
+	if byte_count > MAX_TEXT_BYTES: return _error("Text exceeds %d bytes" % MAX_TEXT_BYTES)
 	var mkdir_error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
 	if mkdir_error != OK: return _error("Unable to create directory: %s" % error_string(mkdir_error))
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null: return _error("Unable to open file for writing")
-	file.store_string(source)
+	# store_string returns false on a full disk or a failed flush; reporting
+	# `written: true` with the requested byte count would hide data loss.
+	if not file.store_string(source):
+		file.close()
+		return _error("Unable to write file: %s" % path)
 	file.close()
+	# Godot's Unix layer does not record fclose/fflush failures in get_error(),
+	# so a buffered small write can still be lost when the disk is full. Verify
+	# the persisted bytes against the source before reporting success or scanning.
+	# Compare raw bytes, not get_as_text(): Godot's UTF-8 parser strips a leading
+	# BOM, so a correct write starting with U+FEFF would otherwise read back
+	# different and be falsely reported as a failure.
+	var verify := FileAccess.open(path, FileAccess.READ)
+	if verify == null or verify.get_buffer(verify.get_length()) != expected_bytes:
+		if verify != null: verify.close()
+		return _error("Unable to verify written file: %s" % path)
+	verify.close()
 	EditorInterface.get_resource_filesystem().scan()
-	return {"written": true, "path": path, "bytes": source.to_utf8_buffer().size()}
+	return {"written": true, "path": path, "bytes": byte_count}
 
 
 # Names a caller supplied that this action cannot honour. Reporting them beats
@@ -3182,7 +4062,43 @@ func _validated_path(raw_path, extensions: Array) -> Dictionary:
 		return {"error": "Path must be a file below res:// without '..'"}
 	if not extensions.is_empty() and path.get_extension().to_lower() not in extensions:
 		return {"error": "Path extension must be one of: %s" % ", ".join(extensions)}
+	# A text-only res:// check is not a boundary: a symlink inside the project
+	# can point at any host path, and FileAccess follows it. Reject every path
+	# with a symlink component, including ancestors of not-yet-created files.
+	if _path_contains_symlink(path):
+		return {"error": "Path crosses a symlink and is not confined to the project"}
 	return {"path": path}
+
+
+# Walk each component from res:// instead of comparing normalized strings. On
+# Windows a junction or symlink can leave the project while staying syntactically
+# inside it, and Godot has no cross-platform realpath() for res:// paths.
+func _path_contains_symlink(path: String) -> bool:
+	var segments := path.trim_prefix("res://").split("/")
+	var current := "res://"
+	for segment in segments:
+		if segment.is_empty(): continue
+		var directory := DirAccess.open(current)
+		if directory == null: return false
+		if directory.is_link(segment): return true
+		current = current.path_join(segment)
+	return false
+
+
+func _validated_directory(raw_path: String) -> Dictionary:
+	# Directory inputs are validated like files: confined to res://, no '..',
+	# and no symlink component that could escape the project.
+	var path := raw_path.replace("\\", "/")
+	if not path.begins_with("res://") or ".." in path:
+		return {"error": "Directory must be below res:// without '..'"}
+	if _path_contains_symlink(path):
+		return {"error": "Directory crosses a symlink and is not confined to the project"}
+	var directory := DirAccess.open(path)
+	if directory == null: return {"error": "Directory not found: %s" % path}
+	# `res://` is the project root, not a trailing slash to strip. Trimming it
+	# yields `res:/`, which later res://-prefixed file operations reject.
+	if path == "res://": return {"path": path}
+	return {"path": path.trim_suffix("/")}
 
 
 func _existing_path(raw_path, extensions: Array) -> Dictionary:
@@ -3191,23 +4107,32 @@ func _existing_path(raw_path, extensions: Array) -> Dictionary:
 	return checked
 
 
-func _collect_files(path: String, extensions: Array) -> Array[String]:
+func _collect_files(path: String, extensions: Array, skipped: Array[int] = [0]) -> Array[String]:
 	var output: Array[String] = []
-	_collect_files_recursive(path, extensions, output)
+	_collect_files_recursive(path, extensions, output, skipped)
 	return output
 
 
-func _collect_files_recursive(path: String, extensions: Array, output: Array[String]) -> void:
+func _collect_files_recursive(path: String, extensions: Array, output: Array[String], skipped: Array[int]) -> void:
 	if output.size() >= MAX_RESULTS: return
 	var directory := DirAccess.open(path)
-	if directory == null: return
+	if directory == null:
+		skipped[0] += 1
+		return
 	directory.list_dir_begin()
 	var name := directory.get_next()
 	while not name.is_empty() and output.size() < MAX_RESULTS:
 		if name.begins_with("."):
 			name = directory.get_next(); continue
+		# Never follow symlinks out of the project. A link can appear as either
+		# a directory or a file; both would otherwise be opened by file search.
+		# Count skipped entries so search can report an incomplete result rather
+		# than a confident "not found".
+		if directory.is_link(name):
+			skipped[0] += 1
+			name = directory.get_next(); continue
 		var child := path.path_join(name)
-		if directory.current_is_dir(): _collect_files_recursive(child, extensions, output)
+		if directory.current_is_dir(): _collect_files_recursive(child, extensions, output, skipped)
 		elif extensions.is_empty() or child.get_extension().to_lower() in extensions: output.append(child)
 		name = directory.get_next()
 	directory.list_dir_end()

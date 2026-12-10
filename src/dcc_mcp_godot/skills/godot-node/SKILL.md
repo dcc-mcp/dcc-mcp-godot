@@ -17,6 +17,6 @@ metadata:
 
 # Godot Node
 
-Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+Use these editor-integrated tools after opening the target Godot project. Resource and filesystem paths must remain under `res://`; `node_path` values are scene-tree paths relative to the edited scene.
 
 `assign_ui_texture` accepts only `node_path` (relative to the edited scene) and `texture_path` (a contained lowercase `.png` path). Targets must be native TextureRect or Button nodes without attached scripts. PNGs are limited to 16 MiB, 4096 pixels per side and 4,194,304 total pixels. Finish the normal editor Lossless import with mipmaps disabled first; `import_pending` means no assignment. Retry after import completes, including after changing PNG bytes. The tool preserves PNG resource references and existing cached scene references, checks native pixels, and registers undo only for a changed assignment. Save the scene with `save_scene` for persistence. See `docs/ui-texture.md` in the source repository for the full contract.

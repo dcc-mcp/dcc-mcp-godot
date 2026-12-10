@@ -17,7 +17,7 @@ metadata:
 
 # Godot Testing Qa
 
-Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+Use these editor-integrated tools after opening the target Godot project. Resource and filesystem paths must remain under `res://`; `node_path` values are scene-tree paths relative to the edited scene.
 
 ## GDScript test-suite API
 
