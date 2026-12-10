@@ -260,6 +260,37 @@ def test_gridmap_writes_are_undoable() -> None:
     assert fill.index("size.x > limit") < fill.index("size.x * size.y * size.z")
 
 
+def test_gridmap_multi_cell_undo_registers_one_baked_meshes_setter() -> None:
+    """Multi-cell fill/clear must not rebuild the cell map once per cell on undo.
+
+    Godot's `baked_meshes` setter recreates the entire cell map; a per-cell
+    setter makes undo O(N^2) and stalls the editor main thread. Each handler
+    snapshots the baked meshes once and registers a single undo setter after
+    all per-cell undo methods, with `restore_baked=false` on the helper calls.
+    """
+    source = _host_source()
+    for handler in ("_gridmap_fill", "_gridmap_clear"):
+        start = source.index(f"func {handler}(")
+        body = source[start : source.index("\nfunc ", start + 1)]
+        assert "var baked_snapshot: Array = grid.baked_meshes.duplicate()" in body
+        assert "_add_gridmap_cell_undo(" in body and ", false)" in body
+        assert 'undo.add_undo_method(grid, "set", "baked_meshes", baked_snapshot)' in body
+        # The single setter must come after the per-cell loop, so undo restores
+        # the baked meshes only after every cell has been restored.
+        assert body.index("_add_gridmap_cell_undo(") < body.index(
+            'undo.add_undo_method(grid, "set", "baked_meshes", baked_snapshot)'
+        )
+
+
+def test_gridmap_get_cell_validates_coordinates() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _gridmap_get_cell(") : source.index("func _gridmap_get_used_cells(")
+    ]
+    assert "_vector3i_overflows(" in body
+    assert "_gridmap_invalid_cell(cell)" in body
+
+
 def test_animation_and_transition_writes_are_undoable() -> None:
     source = _host_source()
     for handler in ("_apply_animation_preset", "_transition_animation_state"):
@@ -456,9 +487,12 @@ def test_gridmap_undo_restores_baked_meshes() -> None:
     # Operations stay on `grid` so the action lands in the grid's undo history.
     assert 'undo.add_do_method(grid, "set_cell_item"' in helper
     assert 'undo.add_undo_method(grid, "set_cell_item"' in helper
-    # An undo-only setter on grid, registered after the cell restore, reattaches
-    # a duplicate snapshot of the baked meshes (a live Array would be emptied
-    # by Godot's clear-on-set behaviour).
+    # Single-cell writes still get an undo-only baked-mesh setter, registered
+    # after the cell restore, with a duplicate snapshot (Godot clears the live
+    # Array). Multi-cell callers pass restore_baked=false and register one
+    # setter themselves to avoid O(N^2) cell-map rebuilds on undo.
+    assert "restore_baked := true" in helper
+    assert "if restore_baked:" in helper
     assert (
         'undo.add_undo_method(grid, "set", "baked_meshes", grid.baked_meshes.duplicate())' in helper
     )
@@ -664,7 +698,12 @@ def test_write_project_file_verifies_persisted_bytes() -> None:
     source = _host_source()
     body = source[source.index("func _write_text(") : source.index("func _unsupported_params(")]
     assert "FileAccess.open(path, FileAccess.READ)" in body
-    assert "get_as_text() != source" in body
-    assert body.index("get_as_text() != source") < body.index(
+    # Compare raw bytes, not get_as_text(): Godot's UTF-8 parser strips a leading
+    # BOM, so a correct write starting with U+FEFF would otherwise be falsely
+    # reported as a verification failure.
+    assert "var expected_bytes := source.to_utf8_buffer()" in body
+    assert "verify.get_buffer(verify.get_length()) != expected_bytes" in body
+    assert "verify.get_as_text()" not in body
+    assert body.index("get_buffer(verify.get_length()) != expected_bytes") < body.index(
         "EditorInterface.get_resource_filesystem().scan()"
     )

@@ -1846,9 +1846,10 @@ def generate() -> None:
                 "(for example `Grid` or `Level/GridMap`), not a project resource path; reserve "
                 "`res://` for resource and filesystem parameters. "
                 "GridMap cells use integer 3D coordinates. `gridmap_set_item` and "
-                "`gridmap_fill` require an explicit `item` and a MeshLibrary assigned to the "
-                "GridMap; use `gridmap_library_items` to discover valid item ids. Item -1 clears "
-                "a cell, but an omitted `item` is rejected rather than silently clearing. "
+                "`gridmap_fill` require an explicit `item`; a non-negative `item` also requires "
+                "a MeshLibrary assigned to the GridMap, while `item: -1` clears cells and needs "
+                "no library. Use `gridmap_library_items` to discover valid item ids. An omitted "
+                "`item` is rejected rather than silently clearing. "
                 "`gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid "
                 "unbounded scene mutation, and `gridmap_clear` removes all cells. Cell coordinates "
                 "must be within +/-1,048,575 (Godot's per-axis limit); a fill whose start or far "
@@ -1888,6 +1889,12 @@ def generate() -> None:
             "Resource and filesystem paths must remain under `res://`; `node_path` values "
             "are scene-tree paths relative to the edited scene."
         )
+        if category == "runtime":
+            introduction += (
+                " Exception: `execute_typed_action` with `set_property` targets a running "
+                "game node and requires an absolute runtime path such as `/root/Node`; "
+                "scene-relative paths are rejected."
+            )
         guidance = (runtime_guidance + COLLISION_GUIDANCE.get(category, "")).rstrip("\n")
         skill_md = f"""---
 name: {skill_name}

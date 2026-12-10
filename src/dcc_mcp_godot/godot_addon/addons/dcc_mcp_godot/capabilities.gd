@@ -3327,10 +3327,14 @@ func _gridmap_fill(params: Dictionary) -> Dictionary:
 	if orientation < 0 or orientation > 23: return _error("orientation must be in 0..23")
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Fill GridMap cells")
+	# One baked-mesh snapshot and one undo setter for the whole fill: registering
+	# a setter per cell would rebuild the full cell map N times on undo (O(N^2)).
+	var baked_snapshot: Array = grid.baked_meshes.duplicate()
 	for x in range(size.x):
 		for y in range(size.y):
 			for z in range(size.z):
-				_add_gridmap_cell_undo(undo, grid, rect_position + Vector3i(x, y, z), item, orientation)
+				_add_gridmap_cell_undo(undo, grid, rect_position + Vector3i(x, y, z), item, orientation, false)
+	undo.add_undo_method(grid, "set", "baked_meshes", baked_snapshot)
 	undo.commit_action()
 	return {"filled": true, "cell_count": total, "item": item, "orientation": orientation}
 
@@ -3344,13 +3348,18 @@ func _gridmap_clear(params: Dictionary) -> Dictionary:
 	var count := cells.size()
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Clear GridMap")
+	# One baked-mesh snapshot and one undo setter for the whole clear: a per-cell
+	# setter would rebuild the full cell map N times on undo (O(N^2)) and stall
+	# the editor main thread on large maps.
+	var baked_snapshot: Array = grid.baked_meshes.duplicate()
 	for cell in cells:
-		_add_gridmap_cell_undo(undo, grid, cell, -1, 0)
+		_add_gridmap_cell_undo(undo, grid, cell, -1, 0, false)
+	undo.add_undo_method(grid, "set", "baked_meshes", baked_snapshot)
 	undo.commit_action()
 	return {"cleared": true, "cell_count": count}
 
 
-func _add_gridmap_cell_undo(undo: EditorUndoRedoManager, grid: GridMap, cell: Vector3i, item: int, orientation: int) -> void:
+func _add_gridmap_cell_undo(undo: EditorUndoRedoManager, grid: GridMap, cell: Vector3i, item: int, orientation: int, restore_baked := true) -> void:
 	var previous_item := grid.get_cell_item(cell)
 	var previous_orientation := grid.get_cell_item_orientation(cell)
 	# All operations are registered on `grid` so the action lands in the grid's
@@ -3362,9 +3371,13 @@ func _add_gridmap_cell_undo(undo: EditorUndoRedoManager, grid: GridMap, cell: Ve
 	# cell restore, so undo reattaches the baked meshes captured before the
 	# write. A duplicate is required: the live Array is emptied when the property
 	# is cleared. Redo needs no extra step because set_cell_item clears them
-	# again, which is the correct post-write state. The snapshot is taken per
-	# cell so a multi-cell fill still restores the state each cell overwrote.
-	undo.add_undo_method(grid, "set", "baked_meshes", grid.baked_meshes.duplicate())
+	# again, which is the correct post-write state.
+	# Multi-cell callers pass restore_baked = false and register ONE setter after
+	# all cells: Godot's setter rebuilds the entire cell map, so a per-cell
+	# setter makes undo quadratic in the number of cells edited. The single
+	# snapshot still restores the pre-write baked state exactly.
+	if restore_baked:
+		undo.add_undo_method(grid, "set", "baked_meshes", grid.baked_meshes.duplicate())
 
 
 func _gridmap_invalid_item(grid: GridMap, item: int) -> String:
@@ -3377,7 +3390,10 @@ func _gridmap_invalid_item(grid: GridMap, item: int) -> String:
 func _gridmap_get_cell(params: Dictionary) -> Dictionary:
 	var grid := _gridmap(params)
 	if grid == null: return _error("node_path must identify a GridMap")
+	if _vector3i_overflows(params.get("cell", [0, 0, 0]), GRIDMAP_AXIS_LIMIT): return _error("GridMap cell coordinates are out of range")
 	var cell := _vector3i(params.get("cell", [0, 0, 0]))
+	var invalid_cell := _gridmap_invalid_cell(cell)
+	if not invalid_cell.is_empty(): return _error(invalid_cell)
 	return {"cell": _json_value(cell), "item": grid.get_cell_item(cell), "orientation": grid.get_cell_item_orientation(cell)}
 
 
@@ -4000,7 +4016,8 @@ func _edit_text(params: Dictionary, extensions: Array) -> Dictionary:
 
 
 func _write_text(path: String, source: String) -> Dictionary:
-	var byte_count := source.to_utf8_buffer().size()
+	var expected_bytes := source.to_utf8_buffer()
+	var byte_count := expected_bytes.size()
 	if byte_count > MAX_TEXT_BYTES: return _error("Text exceeds %d bytes" % MAX_TEXT_BYTES)
 	var mkdir_error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
 	if mkdir_error != OK: return _error("Unable to create directory: %s" % error_string(mkdir_error))
@@ -4015,8 +4032,11 @@ func _write_text(path: String, source: String) -> Dictionary:
 	# Godot's Unix layer does not record fclose/fflush failures in get_error(),
 	# so a buffered small write can still be lost when the disk is full. Verify
 	# the persisted bytes against the source before reporting success or scanning.
+	# Compare raw bytes, not get_as_text(): Godot's UTF-8 parser strips a leading
+	# BOM, so a correct write starting with U+FEFF would otherwise read back
+	# different and be falsely reported as a failure.
 	var verify := FileAccess.open(path, FileAccess.READ)
-	if verify == null or verify.get_as_text() != source:
+	if verify == null or verify.get_buffer(verify.get_length()) != expected_bytes:
 		if verify != null: verify.close()
 		return _error("Unable to verify written file: %s" % path)
 	verify.close()

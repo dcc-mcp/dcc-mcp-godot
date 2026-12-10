@@ -142,6 +142,11 @@ func baked_count(_arguments: Dictionary) -> Dictionary:
     var grid := root.get_node_or_null("ProbeGridMap") as GridMap
     return {"count": grid.baked_meshes.size()}
 
+func used_count(_arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var grid := root.get_node_or_null("ProbeGridMap") as GridMap
+    return {"count": grid.get_used_cells().size()}
+
 func set_baked(_arguments: Dictionary) -> Dictionary:
     var root := EditorInterface.get_edited_scene_root()
     var grid := root.get_node_or_null("ProbeGridMap") as GridMap
@@ -432,6 +437,18 @@ func transitions(arguments: Dictionary) -> Dictionary:
         )
         call("write_project_file", {"path": "res://empty.txt", "content": ""})
         check((work / "empty.txt").read_text() == "", "explicit empty content truncates")
+        # A leading UTF-8 BOM must round-trip: Godot's get_as_text() strips the
+        # BOM on readback, so byte-based verification is required here.
+        bom_text = "﻿bom-line\n"
+        call("write_project_file", {"path": "res://bom.txt", "content": bom_text})
+        check(
+            (work / "bom.txt").read_bytes() == bom_text.encode("utf-8"),
+            "BOM-prefixed content persists byte-for-byte",
+        )
+        check(
+            call("read_project_file", {"path": "res://bom.txt"})["content"].endswith("bom-line\n"),
+            "BOM-prefixed content reads back",
+        )
         # `res://` is a valid search directory, not a path to be trimmed and
         # then rejected by the confined validator.
         root_search = call(
@@ -614,6 +631,73 @@ func transitions(arguments: Dictionary) -> Dictionary:
         call("execute_editor_script", {"path": helper, "method": "undo"})
         baked_after = call("execute_editor_script", {"path": helper, "method": "baked_count"})
         check(baked_after["result"]["count"] == 1, "grid baked mesh survives undo")
+
+        # Multi-cell fill/clear must undo in one step with a single baked-mesh
+        # setter, not a per-cell setter that rebuilds the cell map each time.
+        # Clear the leftover cell from the single-cell test so counts are exact,
+        # then re-seed baked meshes (clear's DO phase clears them on every cell).
+        call("gridmap_clear", {"node_path": grid_path})
+        call("execute_editor_script", {"path": helper, "method": "set_baked"})
+        check(
+            call("execute_editor_script", {"path": helper, "method": "baked_count"})["result"][
+                "count"
+            ]
+            == 1,
+            "grid baked mesh re-seeded",
+        )
+        call(
+            "gridmap_fill",
+            {
+                "node_path": grid_path,
+                "position": [10, 0, 0],
+                "size": [3, 2, 2],
+                "item": 0,
+            },
+        )
+        filled = call("execute_editor_script", {"path": helper, "method": "used_count"})
+        check(filled["result"]["count"] == 12, "gridmap fill writes all cells")
+        call("execute_editor_script", {"path": helper, "method": "undo"})
+        unfilled = call("execute_editor_script", {"path": helper, "method": "used_count"})
+        check(unfilled["result"]["count"] == 0, "multi-cell fill undone in one step")
+        check(
+            call("execute_editor_script", {"path": helper, "method": "baked_count"})["result"][
+                "count"
+            ]
+            == 1,
+            "baked mesh survives multi-cell fill undo",
+        )
+        # gridmap_clear over multiple cells must also undo cleanly.
+        call("gridmap_clear", {"node_path": grid_path})
+        call(
+            "gridmap_fill",
+            {
+                "node_path": grid_path,
+                "position": [20, 0, 0],
+                "size": [2, 2, 2],
+                "item": 0,
+            },
+        )
+        call("gridmap_clear", {"node_path": grid_path})
+        cleared = call("execute_editor_script", {"path": helper, "method": "used_count"})
+        check(cleared["result"]["count"] == 0, "gridmap clear removes all cells")
+        call("execute_editor_script", {"path": helper, "method": "undo"})
+        restored = call("execute_editor_script", {"path": helper, "method": "used_count"})
+        check(restored["result"]["count"] == 8, "multi-cell clear undone in one step")
+        # Leave the grid clear for the later rejection checks.
+        call("gridmap_clear", {"node_path": grid_path})
+
+        # A read cell whose coordinate overflows a 32-bit component must be
+        # rejected, not narrowed to a small in-range coordinate.
+        call(
+            "gridmap_get_cell",
+            {"node_path": grid_path, "cell": [1 << 32, 0, 0]},
+            error=True,
+        )
+        call(
+            "gridmap_get_cell",
+            {"node_path": grid_path, "cell": [1 << 20, 0, 0]},
+            error=True,
+        )
 
         # Animation preset.
         call("add_node", {"type": "AnimationPlayer", "name": "Player", "parent_path": "."})
