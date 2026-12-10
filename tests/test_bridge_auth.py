@@ -632,7 +632,10 @@ def test_rotation_starts_watchdog_when_bridge_becomes_file_backed(tmp_path, monk
             return object()
 
     running._loop = _Loop()
-    running._shutdown_event = asyncio.Event()
+    # The watchdog coroutine is closed by the fake loop above without running,
+    # so a plain sentinel suffices. asyncio.Event() calls get_event_loop() on
+    # Python 3.9 and raises when this synchronous test has no current loop.
+    running._shutdown_event = object()
     monkeypatch.setattr(bridge, "_bridge", running)
     monkeypatch.setattr(bridge, "default_token_file", lambda: target)
     monkeypatch.delenv(bridge.TOKEN_ENV, raising=False)
