@@ -138,12 +138,10 @@ CATEGORIES = {
         ),
         (
             "render_scene_preview",
-            "Render a scene offscreen to a PNG and report the rendering method and "
-            "unique-color count you judge a frame by. Both are diagnostics, not proof. "
-            "Requires a windowed host. "
-            "The call is refused under --headless instead of returning a blank frame, and "
-            "a requested rendering_method that is not the active one is an error, never a "
-            "silent fallback. See docs/scene-preview.md for the per-platform support matrix.",
+            "Render a scene offscreen to a PNG, reporting rendering method and unique-color "
+            "count. Both are diagnostics, not proof. Needs a windowed host: --headless is "
+            "refused, not blanked, and a mismatched rendering_method is an error. "
+            "See docs/scene-preview.md for platform support.",
         ),
         (
             "get_game_screenshot",
