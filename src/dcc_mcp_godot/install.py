@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Sequence
 
+from . import adopt as _adopt
 from .install_contract import (
     INSTALL_EXIT_INSTALL,
     INSTALL_EXIT_OK,
@@ -66,6 +67,9 @@ from .install_project import (
 )
 from .install_project import (
     remove_empty_owned_directories as _remove_empty_owned_directories,
+)
+from .install_project import (
+    remove_receipt_if_unchanged as _remove_receipt_if_unchanged,
 )
 from .install_project import (
     rollback_addon as _rollback_addon,
@@ -1397,9 +1401,218 @@ def _run_uninstall(project: Path) -> tuple[int, dict[str, Any]]:
     return INSTALL_EXIT_OK, result
 
 
+def _run_adopt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Record a receipt for an addon copied in from AssetLib or a release ZIP.
+
+    Unlike ``install``, this verb never writes addon files: it only accepts a
+    complete tree identical to the packaged addon, then enables the plugin and
+    writes the same ownership receipt. A dry run performs all validation and
+    writes nothing.
+    """
+    project = args.project.resolve()
+    destination = project / "addons" / "dcc_mcp_godot"
+    state = _inspect_install(project)
+    result = _plan_result(project)
+
+    if state["install_state"] == "installed" and state["ownership_valid"]:
+        result.update(status="ok", install_state="installed", install_mode="already_owned")
+        result["steps"] = [{"id": "ownership", "status": "ok"}]
+        result["verify"] = {
+            "directly_usable": False,
+            "failure_stage": "verify",
+            "failure_reason": "not_verified",
+        }
+        return INSTALL_EXIT_OK, result
+    if os.path.lexists(_receipt_path(project)):
+        result.update(status="failed", install_state=state["install_state"])
+        result["steps"] = [
+            {
+                "id": "ownership",
+                "status": "failed",
+                "message": "An existing receipt could not be validated.",
+            }
+        ]
+        result["verify"] = {
+            "directly_usable": False,
+            "failure_stage": "adopt",
+            "failure_reason": "ownership_conflict",
+        }
+        return INSTALL_EXIT_INSTALL, result
+
+    try:
+        _read_project_settings(project / "project.godot")
+        _adopt.verify_copied_addon(destination, project=project)
+    except (OSError, ValueError) as exc:
+        code = exc.code if isinstance(exc, ReceiptError) else "adopt_failed"
+        result.update(status="failed", install_state=state["install_state"])
+        result["steps"] = [
+            {"id": "ownership", "status": "failed", "error_type": type(exc).__name__}
+        ]
+        result["verify"] = {
+            "directly_usable": False,
+            "failure_stage": "adopt",
+            "failure_reason": code,
+        }
+        return INSTALL_EXIT_INSTALL, result
+
+    if args.dry_run:
+        result.update(status="planned", install_state="partial", install_mode="adopt")
+        result["steps"] = [
+            {"id": "ownership", "status": "ok"},
+            {"id": "adopt", "status": "planned"},
+        ]
+        result["verify"] = {
+            "directly_usable": False,
+            "failure_stage": "verify",
+            "failure_reason": "dry_run",
+        }
+        return INSTALL_EXIT_OK, result
+
+    project_file = project / "project.godot"
+    original_snapshot = _capture_project_snapshot(project_file)
+    original_config = original_snapshot["content"].decode("utf-8")
+    updated_config, config_action = _enable_plugin(original_config)
+    # Adoption never mutates addon files, so a missing host must not block it.
+    # Record a probed host when one is available, otherwise use explicit markers
+    # that satisfy the receipt's non-empty host fields without claiming a version.
+    godot = {"path": "unprobed", "version": "unprobed"}
+    discovered = shutil.which("godot4") or shutil.which("godot")
+    candidate = args.dcc_path or (Path(discovered) if discovered else None)
+    if candidate is not None:
+        try:
+            probed = _probe_godot(candidate)
+            godot = {"path": probed["path"], "version": probed["version"]}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    config_backup: Path | None = None
+    applied_snapshot: dict[str, Any] | None = None
+    adopted_receipt_bytes: bytes | None = None
+    try:
+        if updated_config != original_config:
+            config_backup = _stage_config_backup(project_file, original_config, updated_config)
+            applied_snapshot = _write_project_file(project_file, updated_config, original_snapshot)
+            if not _inspect_install(project)["plugin_enabled"]:
+                raise OSError("project settings readback failed")
+        receipt = _adopt.adopt_copied_addon(
+            project,
+            destination,
+            plugin_config_action=config_action,
+            godot=godot,
+            python=args.python,
+        )
+        adopted_receipt_bytes = _read_regular_bytes(receipt, "receipt_not_regular")
+        installed = _inspect_install(project)
+        if installed["install_state"] != "installed" or installed["receipt"] is None:
+            raise ReceiptError("install_readback_failed")
+    except (OSError, ValueError) as exc:
+        rollback_errors: list[str] = []
+        rollback_locked = False
+        if config_backup is not None:
+            try:
+                _restore_config_backup(
+                    project_file, config_backup, applied_snapshot or original_snapshot
+                )
+            except BaseException as rollback_exc:
+                rollback_errors.append(type(rollback_exc).__name__)
+                rollback_locked = rollback_locked or isinstance(rollback_exc, PermissionError)
+        # No receipt existed on entry (checked above). Remove the receipt only
+        # if it still matches the exact bytes this attempt wrote, so a
+        # concurrent writer's receipt is never deleted. When no bytes were
+        # captured the failure happened before our commit and there is nothing
+        # of ours to remove.
+        if adopted_receipt_bytes is not None:
+            try:
+                _remove_receipt_if_unchanged(project, adopted_receipt_bytes)
+            except BaseException as rollback_exc:
+                rollback_errors.append(type(rollback_exc).__name__)
+                rollback_locked = rollback_locked or isinstance(rollback_exc, PermissionError)
+        result.update(
+            status="requires_restart" if rollback_locked else "failed",
+            install_state=state["install_state"],
+        )
+        result["steps"] = [
+            {"id": "ownership", "status": "ok"},
+            {
+                "id": "adopt",
+                "status": "failed",
+                "error_type": type(exc).__name__,
+                "rollback": (
+                    "deferred"
+                    if rollback_locked
+                    else ("incomplete" if rollback_errors else "restored")
+                ),
+            },
+        ]
+        result["verify"] = {
+            "directly_usable": False,
+            "failure_stage": "adopt",
+            "failure_reason": (
+                "rollback_locked"
+                if rollback_locked
+                else (exc.code if isinstance(exc, ReceiptError) else "filesystem_error")
+            ),
+        }
+        return (
+            INSTALL_EXIT_REQUIRES_RESTART if rollback_locked else INSTALL_EXIT_INSTALL,
+            result,
+        )
+
+    if config_backup is not None:
+        try:
+            _remove_config_backup(
+                project_file,
+                config_backup,
+                committed_project=_capture_project_snapshot(project_file),
+            )
+        except OSError:
+            result.update(
+                status="requires_restart", receipt_path=str(receipt), install_state="installed"
+            )
+            result["steps"] = [
+                {"id": "ownership", "status": "ok"},
+                {"id": "adopt", "status": "ok"},
+                {"id": "cleanup_backup", "status": "requires_restart"},
+            ]
+            result["verify"] = {
+                "directly_usable": False,
+                "failure_stage": "adopt_cleanup",
+                "failure_reason": "cleanup_locked",
+            }
+            return INSTALL_EXIT_REQUIRES_RESTART, result
+
+    result.update(status="ok", receipt_path=str(receipt), install_state="installed")
+    result["steps"] = [
+        {"id": "ownership", "status": "ok"},
+        {"id": "enable_plugin", "status": "ok"},
+        {"id": "receipt", "status": "ok"},
+    ]
+    result["next_steps"] = [
+        {
+            "id": "start_adapter",
+            "description": "Start the Godot adapter service.",
+            "command": ["dcc-mcp-godot", "serve"],
+            "why": "The EditorPlugin connects to the adapter's loopback bridge.",
+        },
+        {
+            "id": "verify",
+            "description": "Open this project in Godot, then verify the live adapter connection.",
+            "command": ["dcc-mcp-godot", "verify", str(project)],
+            "why": "A copied addon is not directly usable until a live editor responds.",
+        },
+    ]
+    result["verify"] = {
+        "directly_usable": False,
+        "failure_stage": "verify",
+        "failure_reason": "restart_required",
+    }
+    return INSTALL_EXIT_REQUIRES_RESTART, result
+
+
 def _standard_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("verb", choices=("install", "status", "verify", "uninstall", "upgrade"))
+    parser.add_argument(
+        "verb", choices=("install", "status", "verify", "uninstall", "upgrade", "adopt")
+    )
     parser.add_argument("project", type=Path, help="Directory containing project.godot")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--yes", action="store_true")
@@ -1413,7 +1626,11 @@ def _standard_parser() -> argparse.ArgumentParser:
 def _run_standard(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if args.verb in {"install", "upgrade", "uninstall"} and args.dry_run:
         return _run_dry_run(args)
-    if args.verb in {"install", "upgrade", "uninstall"} and not args.yes:
+    if (
+        args.verb in {"install", "upgrade", "uninstall", "adopt"}
+        and not args.yes
+        and not args.dry_run
+    ):
         return _confirmation_required(args.project)
     if args.verb in {"install", "upgrade"}:
         return _run_install(args)
@@ -1423,6 +1640,8 @@ def _run_standard(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return _run_verify(args.project, args.instance_id)
     if args.verb == "uninstall":
         return _run_uninstall(args.project)
+    if args.verb == "adopt":
+        return _run_adopt(args)
     raise AssertionError("unsupported lifecycle verb")
 
 
@@ -1459,7 +1678,14 @@ def _unexpected_failure(args: argparse.Namespace, exc: Exception) -> tuple[int, 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the standard lifecycle CLI or the legacy addon installer."""
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments and arguments[0] in {"install", "status", "verify", "uninstall", "upgrade"}:
+    if arguments and arguments[0] in {
+        "install",
+        "status",
+        "verify",
+        "uninstall",
+        "upgrade",
+        "adopt",
+    }:
         args = _standard_parser().parse_args(arguments)
         try:
             exit_code, result = _run_standard(args)

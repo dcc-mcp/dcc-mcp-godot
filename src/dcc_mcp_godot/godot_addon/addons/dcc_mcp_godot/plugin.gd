@@ -13,6 +13,10 @@ const MENU_PLUGIN_STATUS_ID := 1
 const MENU_BRIDGE_STATUS_ID := 2
 const MENU_RECONNECT_ID := 3
 const MENU_CLIENT_CONFIG_ID := 4
+const MENU_UPDATE_ID := 5
+# In-editor update is a pointer, not an updater: it opens the documented CLI
+# upgrade path. Live verification stays fail-closed in the Python lifecycle.
+const UPDATE_GUIDE_URL := "https://github.com/dcc-mcp/dcc-mcp-godot/blob/main/install.md#upgrade"
 
 const STATUS_INSTALLED := "Installed"
 const STATUS_CONNECTING := "Connecting"
@@ -271,6 +275,7 @@ func _setup_menu() -> void:
 	_menu_popup.add_separator()
 	_menu_popup.add_item("Reconnect bridge", MENU_RECONNECT_ID)
 	_menu_popup.add_item("Configure MCP client…", MENU_CLIENT_CONFIG_ID)
+	_menu_popup.add_item("How to update...", MENU_UPDATE_ID)
 	_menu_popup.id_pressed.connect(_on_menu_id_pressed)
 	add_control_to_container(CONTAINER_TOOLBAR, _menu_button)
 	_update_menu_status()
@@ -296,6 +301,8 @@ func _on_menu_id_pressed(id: int) -> void:
 		_connect_bridge()
 	elif id == MENU_CLIENT_CONFIG_ID:
 		_open_client_config_panel()
+	elif id == MENU_UPDATE_ID:
+		OS.shell_open(UPDATE_GUIDE_URL)
 
 
 func _open_client_config_panel() -> void:

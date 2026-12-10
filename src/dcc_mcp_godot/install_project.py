@@ -113,6 +113,32 @@ def _ensure_safe_directory_path(root: Path, target: Path) -> None:
             _lstat_directory(current, "directory_not_regular")
 
 
+def ensure_real_path(root: Path, target: Path) -> None:
+    """Reject links on every path component from ``root`` to ``target`` inclusive.
+
+    Callers must run this *before* ``Path.resolve()``: resolving first would
+    silently follow a symlinked addon root to its target, so a linked copy can
+    pass a later tree check while the receipt is written to the resolved
+    location. Every component is required to be a real, non-reparse directory;
+    the final component must exist because adoption never creates addon files.
+    """
+    root = root.resolve()
+    _lstat_directory(root, "project_root_not_regular")
+    try:
+        relative = target.relative_to(root)
+    except ValueError as exc:
+        raise ReceiptError("path_outside_project") from exc
+    current = root
+    for part in relative.parts:
+        current = current / part
+        try:
+            value = os.lstat(current)
+        except OSError as exc:
+            raise ReceiptError("destination_path_unreadable") from exc
+        if _is_reparse(value) or not stat.S_ISDIR(value.st_mode):
+            raise ReceiptError("destination_path_linked")
+
+
 def _ensure_tree_safe(root: Path) -> None:
     _lstat_directory(root, "destination_not_regular")
     try:
@@ -518,6 +544,23 @@ def receipt_path(project: Path) -> Path:
     return project / ".dcc-mcp" / "receipts" / "godot.json"
 
 
+def remove_receipt_if_unchanged(project: Path, expected_bytes: bytes) -> None:
+    """Delete the receipt only while it still matches the exact bytes we wrote.
+
+    A concurrent writer that replaced the receipt between our commit and our
+    rollback must not have its receipt deleted. A missing receipt is treated as
+    already rolled back; a changed one raises ``receipt_changed`` so the caller
+    can report a partial rollback.
+    """
+    target = receipt_path(project)
+    if not os.path.lexists(target):
+        return
+    _lstat_regular_file(target, "receipt_not_regular")
+    if read_regular_bytes(target, "receipt_not_regular") != expected_bytes:
+        raise ReceiptError("receipt_changed")
+    target.unlink()
+
+
 def _owned_relative_path(project: Path, destination: Path, raw: object) -> Path:
     if not isinstance(raw, str) or not raw or "\\" in raw:
         raise ReceiptError("owned_path_invalid")
@@ -541,8 +584,16 @@ def write_receipt(
     plugin_config_action: str,
     godot: dict[str, Any],
     python: Path,
+    expected_digests: dict[str, str] | None = None,
 ) -> Path:
-    """Commit a typed, versioned, content-bound ownership receipt."""
+    """Commit a typed, versioned, content-bound ownership receipt.
+
+    ``expected_digests`` maps each packaged relative path to the SHA-256 already
+    computed by a verification pass. When supplied, a file whose current digest
+    differs is rejected instead of silently recording the changed bytes: this
+    binds the receipt to the exact bytes that passed validation. Callers without
+    a prior verification pass may omit it and let the receipt hash the files.
+    """
     project = project.resolve()
     destination = destination.resolve()
     _ensure_tree_safe(destination)
@@ -552,9 +603,15 @@ def write_receipt(
         if source_path.is_dir():
             continue
         relative = source_path.relative_to(source)
+        relative_posix = relative.as_posix()
         path = destination / relative
         _lstat_regular_file(path, "owned_file_not_regular")
-        owned_files.append({"path": path.relative_to(project).as_posix(), "sha256": _sha256(path)})
+        digest = _sha256(path)
+        if expected_digests is not None:
+            expected = expected_digests.get(relative_posix)
+            if expected is None or digest != expected:
+                raise ReceiptError("owned_file_changed_since_verify")
+        owned_files.append({"path": path.relative_to(project).as_posix(), "sha256": digest})
     if not owned_files:
         raise ReceiptError("owned_files_empty")
     target = receipt_path(project)
@@ -714,6 +771,7 @@ __all__ = [
     "defer_addon_backup",
     "disable_plugin",
     "enable_plugin",
+    "ensure_real_path",
     "inspect_install",
     "install_addon",
     "plugin_enabled",
@@ -722,6 +780,7 @@ __all__ = [
     "read_project_settings",
     "receipt_path",
     "remove_empty_owned_directories",
+    "remove_receipt_if_unchanged",
     "rollback_addon",
     "stage_addon",
     "validate_receipt",

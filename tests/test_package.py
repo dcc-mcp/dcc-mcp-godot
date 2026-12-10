@@ -141,7 +141,7 @@ def test_install_sop_is_public_and_canonical_console_is_packaged():
     guide = (ROOT / "install.md").read_text(encoding="utf-8")
     project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-    for verb in ("install", "status", "verify", "uninstall", "upgrade"):
+    for verb in ("install", "status", "verify", "uninstall", "upgrade", "adopt"):
         assert f"dcc-mcp-godot {verb}" in guide
     for platform in ("Windows", "macOS", "Linux"):
         assert platform in guide
