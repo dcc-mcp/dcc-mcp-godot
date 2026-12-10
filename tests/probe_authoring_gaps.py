@@ -137,6 +137,17 @@ func cell(arguments: Dictionary) -> Dictionary:
     var at := Vector3i(arguments.get("x", 0), arguments.get("y", 0), arguments.get("z", 0))
     return {"item": grid.get_cell_item(at), "orientation": grid.get_cell_item_orientation(at)}
 
+func baked_count(_arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var grid := root.get_node_or_null("ProbeGridMap") as GridMap
+    return {"count": grid.baked_meshes.size()}
+
+func set_baked(_arguments: Dictionary) -> Dictionary:
+    var root := EditorInterface.get_edited_scene_root()
+    var grid := root.get_node_or_null("ProbeGridMap") as GridMap
+    grid.baked_meshes = [PlaneMesh.new()]
+    return {"count": grid.baked_meshes.size()}
+
 func undo(_arguments: Dictionary) -> Dictionary:
     var manager: EditorUndoRedoManager = EditorInterface.get_editor_undo_redo()
     var grid := EditorInterface.get_edited_scene_root().get_node_or_null("ProbeGridMap")
@@ -144,6 +155,15 @@ func undo(_arguments: Dictionary) -> Dictionary:
     var history: UndoRedo = manager.get_history_undo_redo(history_id)
     var before: int = history.get_version()
     history.undo()
+    return {"before": before, "after": history.get_version()}
+
+func redo(_arguments: Dictionary) -> Dictionary:
+    var manager: EditorUndoRedoManager = EditorInterface.get_editor_undo_redo()
+    var grid := EditorInterface.get_edited_scene_root().get_node_or_null("ProbeGridMap")
+    var history_id: int = manager.get_object_history_id(grid)
+    var history: UndoRedo = manager.get_history_undo_redo(history_id)
+    var before: int = history.get_version()
+    history.redo()
     return {"before": before, "after": history.get_version()}
 """,
         encoding="utf-8",
@@ -400,8 +420,24 @@ func transitions(arguments: Dictionary) -> Dictionary:
             {"from_path": "res://moved.txt", "to_path": "res://notes.txt"},
             error=True,
         )
-        call("reimport_project_file", {"path": "res://notes.txt"})
+        reimport = call("reimport_project_file", {"path": "res://notes.txt"})
+        check(reimport["reimported"] is True, "reimport reports completion")
         call("scan_project_files", {})
+        # A missing `content` must never truncate an existing file; an explicit
+        # empty string is still accepted as a deliberate truncation.
+        call("write_project_file", {"path": "res://notes.txt"}, error=True)
+        check(
+            (work / "notes.txt").read_text().replace("\r\n", "\n") == "alpha\nbeta\ngamma\n",
+            "missing content leaves file untouched",
+        )
+        call("write_project_file", {"path": "res://empty.txt", "content": ""})
+        check((work / "empty.txt").read_text() == "", "explicit empty content truncates")
+        # `res://` is a valid search directory, not a path to be trimmed and
+        # then rejected by the confined validator.
+        root_search = call(
+            "search_project_files", {"query": "gamma", "directory": "res://", "extensions": ["txt"]}
+        )
+        check(root_search["count"] >= 1, "search accepts res:// root directory")
 
         # ClassDB introspection is read-only.
         info = call("get_class_info", {"class_name": "Camera2D"})
@@ -473,6 +509,32 @@ func transitions(arguments: Dictionary) -> Dictionary:
             "BadCamera" not in after_snapshot and before_snapshot == after_snapshot,
             "invalid follow leaves scene unchanged",
         )
+        # A newly created camera that follows a node in a different parent must
+        # be fully removed by one undo. The undo helper reparents it back to the
+        # original parent before remove_child; otherwise remove_child fails on
+        # the old parent and the camera remains in the scene.
+        follow_camera = call(
+            "camera_2d_configure",
+            {
+                "parent_path": ".",
+                "name": "UndoFollowCam",
+                "follow_node_path": "Follow",
+                "smoothing_enabled": True,
+            },
+        )
+        check(follow_camera["configured"] is True, "follow camera created")
+        tree_with_camera = json.dumps(call("get_scene_tree", {}))
+        check("UndoFollowCam" in tree_with_camera, "follow camera present before undo")
+        call(
+            "execute_editor_script",
+            {
+                "path": "res://verify_authoring_undo.gd",
+                "method": "step",
+                "arguments": {"history_path": ".", "direction": "undo"},
+            },
+        )
+        tree_after_undo = json.dumps(call("get_scene_tree", {}))
+        check("UndoFollowCam" not in tree_after_undo, "follow camera removed by single undo")
 
         # CSG create/operation/inspect/bake.
         csg = call("csg_create", {"parent_path": ".", "primitive": "box", "name": "Wall"})
@@ -506,6 +568,52 @@ func transitions(arguments: Dictionary) -> Dictionary:
             "execute_editor_script", {"path": helper, "method": "cell", "arguments": cell_args}
         )
         check(undone["result"]["item"] == -1, "grid cell write undone")
+        # Redo must reapply the exact cell state.
+        call("execute_editor_script", {"path": helper, "method": "redo"})
+        redone = call(
+            "execute_editor_script", {"path": helper, "method": "cell", "arguments": cell_args}
+        )
+        check(
+            redone["result"]["item"] == 0 and redone["result"]["orientation"] == 1,
+            "grid cell write redone",
+        )
+
+        # A cell beyond Godot's per-axis limit must be rejected atomically: no
+        # error from set_cell_item hidden behind a `filled/updated: true` reply.
+        call(
+            "gridmap_set_item",
+            {"node_path": grid_path, "cell": [1 << 20, 0, 0], "item": 0},
+            error=True,
+        )
+        call(
+            "gridmap_fill",
+            {
+                "node_path": grid_path,
+                "position": [(1 << 20) - 1, 0, 0],
+                "size": [2, 1, 1],
+                "item": 0,
+            },
+            error=True,
+        )
+        # A numerically wrapped size must not be narrowed into a valid fill.
+        call(
+            "gridmap_fill",
+            {"node_path": grid_path, "size": [1 << 32, 1, 1], "item": 0},
+            error=True,
+        )
+
+        # Baked meshes must survive undo of a cell edit. Godot clears them on
+        # set_cell_item; the undo helper restores a pre-write snapshot.
+        call("execute_editor_script", {"path": helper, "method": "set_baked"})
+        baked_before = call("execute_editor_script", {"path": helper, "method": "baked_count"})
+        check(baked_before["result"]["count"] == 1, "grid baked mesh seeded")
+        call(
+            "gridmap_set_item",
+            {"node_path": grid_path, "cell": [6, 7, 8], "item": 0},
+        )
+        call("execute_editor_script", {"path": helper, "method": "undo"})
+        baked_after = call("execute_editor_script", {"path": helper, "method": "baked_count"})
+        check(baked_after["result"]["count"] == 1, "grid baked mesh survives undo")
 
         # Animation preset.
         call("add_node", {"type": "AnimationPlayer", "name": "Player", "parent_path": "."})
@@ -584,6 +692,18 @@ func transitions(arguments: Dictionary) -> Dictionary:
             len(redone_keys["keys"]) == 3 and redone_keys["keys"][-1]["value"] == 10.0,
             "preset keys restored on redo",
         )
+        # A scalar preset must reject a non-VALUE track instead of coercing
+        # floats into a vector track and reporting success. Added after the
+        # undo/redo checks so it does not shift their history position.
+        call(
+            "add_animation_track",
+            {"node_path": "Player", "animation": "move", "track_type": "position_3d"},
+        )
+        call(
+            "apply_animation_preset",
+            {"node_path": "Player", "animation": "move", "track": 1, "steps": 3},
+            error=True,
+        )
 
         # AnimationTree transition. create_animation_tree creates its own node
         # and returns the path; use that exact path for the state operations.
@@ -621,6 +741,24 @@ func transitions(arguments: Dictionary) -> Dictionary:
         check(
             any(t["from"] == "Idle" and t["to"] == "Run" for t in restored["transitions"]),
             "removed transition restored on undo",
+        )
+        # Godot disallows self, End-outgoing and Start-incoming edges; these
+        # must be refused instead of returning `added: true` for an ignored
+        # add_transition call.
+        call(
+            "transition_animation_state",
+            {"node_path": tree_path, "from": "Idle", "to": "Idle"},
+            error=True,
+        )
+        call(
+            "transition_animation_state",
+            {"node_path": tree_path, "from": "End", "to": "Idle"},
+            error=True,
+        )
+        call(
+            "transition_animation_state",
+            {"node_path": tree_path, "from": "Idle", "to": "Start"},
+            error=True,
         )
 
         # VisualShader graph create/add/connect/read.
@@ -668,6 +806,25 @@ func transitions(arguments: Dictionary) -> Dictionary:
             ),
             "visual shader connection persisted",
         )
+        # An explicit graph_stage must reach the named graph for non-particle
+        # shaders, not be silently ignored in favour of the fragment graph.
+        vertex_node = call(
+            "visual_shader_add_node",
+            {
+                "path": "res://test.vshader.tres",
+                "node_type": "VisualShaderNodeColorConstant",
+                "graph_stage": "vertex",
+            },
+        )
+        check(vertex_node["added"] is True, "visual shader vertex stage node added")
+        vertex_graph = call(
+            "visual_shader_get_graph",
+            {"path": "res://test.vshader.tres", "graph_stage": "vertex"},
+        )
+        check(
+            any(n["id"] == vertex_node["node_id"] for n in vertex_graph["nodes"]),
+            "visual shader vertex stage selected",
+        )
 
         # Rejected values must leave the scene unchanged: GridMap orientation
         # beyond Godot's 6-axis x 4-rotation encoding and zero camera zoom.
@@ -709,10 +866,14 @@ func transitions(arguments: Dictionary) -> Dictionary:
         )
 
         # Baking a CSG shape must leave an owned baked mesh in the scene that
-        # survives save/reopen; the source geometry is hidden in the same step.
+        # survives save; the source geometry is hidden in the same step. Read
+        # the saved .tscn from disk: `get_scene_tree(scene_path)` would return
+        # the in-memory editor tree when the path is the open scene, which does
+        # not prove the mesh was actually serialized.
         call("save_scene", {})
-        reopened = call("get_scene_tree", {"scene_path": "res://scene.tscn"})
-        check("WallBaked" in json.dumps(reopened), "baked CSG mesh saved with the scene")
+        saved_scene = call("read_project_file", {"path": "res://scene.tscn"})
+        check("WallBaked" in saved_scene["content"], "baked CSG mesh serialized to scene file")
+        check("MeshInstance3D" in saved_scene["content"], "baked CSG mesh instance persisted")
         result["passed"] = True
     except Exception as error:
         result["error"] = repr(error)

@@ -13,7 +13,7 @@ tools:
     source_file: scripts/dispatch.py
   - name: write_project_file
     description: "Write a bounded UTF-8 text file under res://. Parameters are validated again by the Godot host."
-    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"from_path":{"type":"string","pattern":"^res://","maxLength":500},"to_path":{"type":"string","pattern":"^res://","maxLength":500},"new_name":{"type":"string","maxLength":500},"content":{"type":"string","maxLength":1000000},"query":{"type":"string","maxLength":500},"directory":{"type":"string","pattern":"^res://","maxLength":500},"extensions":{"type":"array","items":{"type":"string","maxLength":500}},"max_results":{"type":"integer","minimum":1,"maximum":500},"class_name":{"type":"string","maxLength":500}},"additionalProperties":true}
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"from_path":{"type":"string","pattern":"^res://","maxLength":500},"to_path":{"type":"string","pattern":"^res://","maxLength":500},"new_name":{"type":"string","maxLength":500},"content":{"type":"string","maxLength":1000000},"query":{"type":"string","maxLength":500},"directory":{"type":"string","pattern":"^res://","maxLength":500},"extensions":{"type":"array","items":{"type":"string","maxLength":500}},"max_results":{"type":"integer","minimum":1,"maximum":500},"class_name":{"type":"string","maxLength":500}},"required":["path","content"],"additionalProperties":true}
     output_schema: {type: object}
     read_only: false
     destructive: true

@@ -55,7 +55,8 @@ NEW_TOOLS = {
     },
     "animation-presets": {
         "apply_animation_preset": (False, True),
-        "transition_animation_state": (False, False),
+        # `remove: true` deletes an existing transition, matching apply's flag.
+        "transition_animation_state": (False, True),
     },
     "visual-shader": {
         # Creating a resource writes it to disk and refuses to overwrite an
@@ -430,3 +431,170 @@ def test_visual_shader_maps_two_enums_separately() -> None:
     connect = source[source.index("func _visual_shader_connect(") :]
     assert "connect_error != OK" in connect
     assert "if not shader.connect_nodes(" not in connect
+
+
+def test_gridmap_cell_and_fill_bounds_are_validated_before_writes() -> None:
+    source = _host_source()
+    assert "const GRIDMAP_AXIS_LIMIT := 1 << 20" in source
+    assert "func _gridmap_invalid_cell(" in source
+    set_item = source[source.index("func _gridmap_set_item(") : source.index("func _gridmap_fill(")]
+    assert "_vector3i_overflows(" in set_item
+    assert "_gridmap_invalid_cell(cell)" in set_item
+    fill = source[source.index("func _gridmap_fill(") : source.index("func _gridmap_clear(")]
+    assert "_vector3i_overflows(" in fill
+    assert "far_corner := rect_position + size - Vector3i.ONE" in fill
+    # Bounds must be checked before the undo action is committed, otherwise a
+    # rejected cell can still leave a half-applied fill behind.
+    assert fill.index("_gridmap_invalid_cell(rect_position)") < fill.index("undo.create_action(")
+
+
+def test_gridmap_undo_restores_baked_meshes() -> None:
+    source = _host_source()
+    helper = source[
+        source.index("func _add_gridmap_cell_undo(") : source.index("func _gridmap_invalid_item(")
+    ]
+    # Operations stay on `grid` so the action lands in the grid's undo history.
+    assert 'undo.add_do_method(grid, "set_cell_item"' in helper
+    assert 'undo.add_undo_method(grid, "set_cell_item"' in helper
+    # An undo-only setter on grid, registered after the cell restore, reattaches
+    # a duplicate snapshot of the baked meshes (a live Array would be emptied
+    # by Godot's clear-on-set behaviour).
+    assert (
+        'undo.add_undo_method(grid, "set", "baked_meshes", grid.baked_meshes.duplicate())' in helper
+    )
+    assert helper.index('"set_cell_item", cell, previous_item') < helper.index('"baked_meshes"')
+
+
+def test_camera_create_undo_returns_to_original_parent_before_remove() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _camera_2d_configure(") : source.index("func _camera_2d_undo_create(")
+    ]
+    # A created+followed camera must NOT register a bare remove_child on its
+    # original parent; undo runs methods in order and the camera has already
+    # been reparented by then, so the removal silently fails.
+    assert 'undo.add_undo_method(parent_node, "remove_child", camera)' not in body
+    assert 'undo.add_undo_method(self, "_camera_2d_undo_create"' in body
+    helper = source[
+        source.index("func _camera_2d_undo_create(") : source.index("func _current_camera(")
+    ]
+    assert "camera.reparent(parent_node, false)" in helper
+    assert "parent_node.remove_child(camera)" in helper
+    assert helper.index("camera.reparent(") < helper.index("remove_child(")
+
+
+def test_camera_current_uses_viewport_get_camera_2d() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _camera_2d_configure(") : source.index("func _current_camera(")
+    ]
+    # get_camera_2d is viewport scoped and works for a detached new camera;
+    # a tree walk can pick a camera in the wrong SubViewport or return null.
+    assert "target_viewport.get_camera_2d()" in body
+    assert "current requires an enabled Camera2D" in body
+
+
+def test_read_project_file_trims_split_utf8_at_byte_cap() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _read_project_file(") : source.index("func _write_project_file(")
+    ]
+    assert "func _read_project_file(" in body
+    assert "buffer.get_string_from_utf8()" in body
+    # A truncated read must back up to the last complete code point instead of
+    # returning a string with a U+FFFD replacement for a split sequence.
+    assert "if truncated and read_length > 0:" in body
+    assert "if available < expected:" in body
+
+
+def test_write_project_file_requires_content() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _write_project_file(") : source.index("func _search_project_files(")
+    ]
+    assert 'not params.has("content")' in body
+    assert "content is required" in body
+    manifest = _skill_tools("filesystem")
+    write = next(t for t in manifest if t["name"] == "write_project_file")
+    schema = write["input_schema"]
+    props = schema["properties"] if isinstance(schema, dict) else json.loads(schema)["properties"]
+    required = (
+        schema.get("required") if isinstance(schema, dict) else json.loads(schema).get("required")
+    )
+    assert "content" in required
+    assert "content" in props
+
+
+def test_write_text_checks_store_result() -> None:
+    source = _host_source()
+    body = source[source.index("func _write_text(") : source.index("func _unsupported_params(")]
+    assert "if not file.store_string(source):" in body
+    assert "Unable to write file" in body
+
+
+def test_search_directory_accepts_project_root() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _search_project_files(") : source.index("func _move_project_file(")
+    ]
+    assert 'directory == "res://"' in body
+    assert "skipped_files" in body
+    assert '"truncated": candidates_truncated or skipped_files > 0' in body
+
+
+def test_animation_preset_requires_value_track_and_reports_real_key_index() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _apply_animation_preset(") : source.index(
+            "func _animation_remove_key_at_time("
+        )
+    ]
+    assert "animation.track_get_type(track) != Animation.TYPE_VALUE" in body
+    assert "requires an Animation.TYPE_VALUE track" in body
+    assert "track_find_key(track, times[index]" in body
+
+
+def test_transition_rejects_invalid_edges_and_does_not_double_apply() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _transition_animation_state(") : source.index("func _find_transition(")
+    ]
+    assert 'from == "End"' in body
+    assert 'to == "Start"' in body
+    assert "from == to" in body
+    # The remove path must only register undo/do callables; a direct
+    # machine.remove_transition plus a registered do call applies it twice.
+    assert "machine.remove_transition(from, to)\n" not in body.replace(
+        'undo.add_do_method(machine, "remove_transition", from, to)', ""
+    )
+
+
+def test_visual_shader_honours_explicit_graph_stage_for_all_shaders() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _visual_shader_graph_type(") : source.index(
+            "func _visual_shader_create("
+        )
+    ]
+    assert '"vertex": VisualShader.Type.TYPE_VERTEX' in body
+    assert '"fragment": VisualShader.Type.TYPE_FRAGMENT' in body
+    assert '"light": VisualShader.Type.TYPE_LIGHT' in body
+
+
+def test_reimport_reports_completion_not_queue() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _reimport_project_file(") : source.index("func _scan_project_files(")
+    ]
+    assert '"reimported": true' in body
+    assert 'return {"reimport_queued"' not in body
+
+
+def test_gridmap_used_cells_checks_limit_before_build() -> None:
+    source = _host_source()
+    body = source[
+        source.index("func _gridmap_get_used_cells(") : source.index("func _gridmap_library_items(")
+    ]
+    assert "var limit := -1" in body
+    assert "cells.size() >= limit" in body
+    assert body.index("var limit := -1") < body.index("for cell in grid.get_used_cells()")

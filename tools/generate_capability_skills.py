@@ -471,6 +471,9 @@ DESTRUCTIVE = {
     "gridmap_fill",
     "csg_bake",
     "apply_animation_preset",
+    # `remove: true` deletes an existing AnimationTree transition, matching
+    # the destructive flag of its sibling `apply_animation_preset`.
+    "transition_animation_state",
     # Creating a VisualShader writes a new resource and now refuses to
     # overwrite an existing one, so it is a real filesystem mutation.
     "visual_shader_create",
@@ -1052,7 +1055,18 @@ CATEGORY_PROPERTIES = {
         "shader_type": {"type": "string", "enum": ["spatial", "canvas_item", "particles"]},
         "graph_stage": {
             "type": "string",
-            "enum": ["start", "process", "collide", "start_custom", "process_custom"],
+            # Particle graphs use the start/process stages; spatial and
+            # canvas-item shaders select vertex/fragment/light graphs.
+            "enum": [
+                "start",
+                "process",
+                "collide",
+                "start_custom",
+                "process_custom",
+                "vertex",
+                "fragment",
+                "light",
+            ],
         },
         "node_type": STRING,
         "position": VECTOR,
@@ -1249,7 +1263,52 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
     )
     destructive = name in DESTRUCTIVE
     affinity = "any" if (category, name) in REMOTE_BRIDGE_ANY_AFFINITY else "main"
-    if name == "test_run":
+    if name == "write_project_file":
+        # Content is mandatory: the host refuses a missing key so an omitted
+        # argument can never silently truncate an existing file. An explicit
+        # empty string remains a valid deliberate truncation.
+        schema = {
+            "type": "object",
+            "properties": dict(CATEGORY_PROPERTIES[category]),
+            "required": ["path", "content"],
+            "additionalProperties": True,
+        }
+        output_schema = "{type: object}"
+    elif name in {"gridmap_set_item", "gridmap_get_cell"}:
+        # These address exactly one cell; publishing `position`/`size` beside
+        # `cell` invites a caller to fill coordinates the host ignores.
+        schema = {
+            "type": "object",
+            "properties": {
+                "node_path": NODE_PATH,
+                "cell": CATEGORY_PROPERTIES["gridmap"]["cell"],
+                **(
+                    {
+                        "item": CATEGORY_PROPERTIES["gridmap"]["item"],
+                        "orientation": CATEGORY_PROPERTIES["gridmap"]["orientation"],
+                    }
+                    if name == "gridmap_set_item"
+                    else {}
+                ),
+            },
+            "additionalProperties": True,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_fill":
+        schema = {
+            "type": "object",
+            "properties": {
+                "node_path": NODE_PATH,
+                "position": CATEGORY_PROPERTIES["gridmap"]["position"],
+                "size": CATEGORY_PROPERTIES["gridmap"]["size"],
+                "item": CATEGORY_PROPERTIES["gridmap"]["item"],
+                "orientation": CATEGORY_PROPERTIES["gridmap"]["orientation"],
+                "limit": CATEGORY_PROPERTIES["gridmap"]["limit"],
+            },
+            "additionalProperties": True,
+        }
+        output_schema = "{type: object}"
+    elif name == "test_run":
         schema = {
             "type": "object",
             "properties": {"suite": CATEGORY_PROPERTIES["testing-qa"]["suite"]},
@@ -1702,15 +1761,18 @@ def generate() -> None:
             runtime_guidance = (
                 "\n\nAll paths must resolve below `res://` without `..`; symlinks that escape "
                 "the project are refused. `read_project_file` accepts text files up to "
-                "1,000,000 bytes and reports `truncated` when a file is larger; use bounded "
-                "reads instead of widening the limit. `write_project_file` creates missing "
-                "parent directories and rescans the editor filesystem; it overwrites the "
-                "target, so read it first. `move_project_file` and `rename_project_file` "
+                "1,000,000 bytes and reports `truncated` when a file is larger; do not write "
+                "a truncated read back, since that would lose the tail of the file. "
+                "`write_project_file` requires `content` (pass an empty string to truncate "
+                "deliberately), creates missing parent directories, and rescans the editor "
+                "filesystem; it overwrites the target, so read it first. "
+                "`move_project_file` and `rename_project_file` "
                 "refuse to overwrite an existing destination. They rename only the file on "
                 "disk and rescan the project: scenes or resources that reference the old "
                 "path are NOT updated, so use these only for unreferenced text/asset files "
                 "or fix references yourself before saving. `reimport_project_file` "
-                "queues a native reimport of an existing asset; it does not create files. "
+                "runs a native reimport of an existing asset to completion; it does not "
+                "create files. "
                 "`get_class_info` is read-only ClassDB introspection and reports whether "
                 "the class exists."
             )
@@ -1750,29 +1812,36 @@ def generate() -> None:
                 "`gridmap_fill` require a MeshLibrary assigned to the GridMap; use "
                 "`gridmap_library_items` to discover valid item ids. Item -1 clears a cell. "
                 "`gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid "
-                "unbounded scene mutation, and `gridmap_clear` removes all cells. Cell writes, "
-                "fills and clears are recorded in the editor undo history. Orientation must be "
-                "in 0..23 (Godot's 6-axis x 4-rotation encoding); an invalid orientation is "
-                "rejected before any cell changes. Save and reopen the scene to verify persistence."
+                "unbounded scene mutation, and `gridmap_clear` removes all cells. Cell coordinates "
+                "must be within +/-1,048,575 (Godot's per-axis limit); a fill whose start or far "
+                "corner exceeds it is rejected before any cell changes. Cell writes, fills and "
+                "clears are recorded in the editor undo history and restore baked meshes on undo. "
+                "Orientation must be in 0..23 (Godot's 6-axis x 4-rotation encoding); an invalid "
+                "orientation is rejected before any cell changes. Save and reopen the scene to "
+                "verify persistence."
             )
         if category == "visual-shader":
             runtime_guidance = (
                 "\n\n`visual_shader_create` writes a new `.tres`/`.res` and refuses to "
                 "overwrite an existing path; pick a fresh path or manage replacement outside "
-                "this tool. Spatial and canvas-item shaders author the fragment graph. "
+                "this tool. Spatial and canvas-item shaders author the fragment graph by "
+                "default; set `graph_stage` to `vertex` or `light` to edit those graphs. "
                 "Particle shaders have no fragment graph: select the stage with `graph_stage` "
                 "(`start` by default, also `process`, `collide`, `start_custom`, "
-                "`process_custom`) before adding nodes or connections. Read back with "
-                "`visual_shader_get_graph` to verify persistence."
+                "`process_custom`). Pass the same `graph_stage` to `visual_shader_get_graph` "
+                "to read the graph you wrote. Read back with `visual_shader_get_graph` to "
+                "verify persistence."
             )
         if category == "animation-presets":
             runtime_guidance = (
-                "\n\n`apply_animation_preset` overwrites keys at the preset's sample times; "
-                "undo restores each replaced key's original value and transition. "
-                "`transition_animation_state` with `remove: true` removes an existing "
-                "transition and snapshots its settings so undo restores the original "
-                "transition, not a default one. All changes are recorded in the editor undo "
-                "history. Save and reopen the scene to verify persistence."
+                "\n\n`apply_animation_preset` writes scalar float keys and therefore requires an "
+                "Animation.TYPE_VALUE track; vector and audio tracks are rejected. It overwrites "
+                "keys at the preset's sample times; undo restores each replaced key's original "
+                "value and transition. `transition_animation_state` with `remove: true` removes an "
+                "existing transition and snapshots its settings so undo restores the original "
+                "transition, not a default one; self, End-outgoing and Start-incoming edges are "
+                "rejected because Godot does not allow them. All changes are recorded in the "
+                "editor undo history. Save and reopen the scene to verify persistence."
             )
         introduction = (
             "Use these editor-integrated tools after opening the target Godot project. "

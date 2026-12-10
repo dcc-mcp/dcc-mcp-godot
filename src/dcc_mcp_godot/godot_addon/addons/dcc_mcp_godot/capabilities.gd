@@ -3246,10 +3246,37 @@ func _vector3i(value) -> Vector3i:
 	return Vector3i(int(value[0]), int(value[1]), int(value[2])) if value is Array and value.size() >= 3 else Vector3i.ZERO
 
 
+# A Vector3i is 32-bit per component. Coercing a larger JSON number with int()
+# wraps (e.g. 2^32 -> 0), which could turn an out-of-range size or cell into an
+# accepted small value. Validate the numeric magnitude before narrowing.
+func _vector3i_overflows(value, magnitude: int) -> bool:
+	if not (value is Array and value.size() >= 3): return false
+	for component in value:
+		if not (component is int or component is float): return true
+		if absf(float(component)) > float(magnitude): return true
+	return false
+
+
+# Godot rejects a GridMap cell whose absolute coordinate reaches 1 << 20:
+# `set_cell_item` calls ERR_FAIL_INDEX and does nothing, but the editor only
+# prints the error and the tool would otherwise report success. Validate here
+# so every rejected write fails atomically before any mutation is registered.
+const GRIDMAP_AXIS_LIMIT := 1 << 20
+
+
+func _gridmap_invalid_cell(cell: Vector3i) -> String:
+	if absi(cell.x) >= GRIDMAP_AXIS_LIMIT or absi(cell.y) >= GRIDMAP_AXIS_LIMIT or absi(cell.z) >= GRIDMAP_AXIS_LIMIT:
+		return "GridMap cell coordinates must be within +/-%d" % (GRIDMAP_AXIS_LIMIT - 1)
+	return ""
+
+
 func _gridmap_set_item(params: Dictionary) -> Dictionary:
 	var grid := _gridmap(params)
 	if grid == null: return _error("node_path must identify a GridMap")
+	if _vector3i_overflows(params.get("cell", [0, 0, 0]), GRIDMAP_AXIS_LIMIT): return _error("GridMap cell coordinates are out of range")
 	var cell := _vector3i(params.get("cell", [0, 0, 0]))
+	var invalid_cell := _gridmap_invalid_cell(cell)
+	if not invalid_cell.is_empty(): return _error(invalid_cell)
 	var item := int(params.get("item", -1))
 	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
 	if item >= 0:
@@ -3267,6 +3294,8 @@ func _gridmap_set_item(params: Dictionary) -> Dictionary:
 func _gridmap_fill(params: Dictionary) -> Dictionary:
 	var grid := _gridmap(params)
 	if grid == null: return _error("node_path must identify a GridMap")
+	if _vector3i_overflows(params.get("position", [0, 0, 0]), GRIDMAP_AXIS_LIMIT) or _vector3i_overflows(params.get("size", [1, 1, 1]), 2000):
+		return _error("GridMap fill position or size is out of range")
 	var rect_position := _vector3i(params.get("position", [0, 0, 0]))
 	var size := _vector3i(params.get("size", [1, 1, 1]))
 	if size.x <= 0 or size.y <= 0 or size.z <= 0: return _error("size components must be positive")
@@ -3277,6 +3306,13 @@ func _gridmap_fill(params: Dictionary) -> Dictionary:
 		return _error("Fill axis exceeds limit %d" % limit)
 	var total := size.x * size.y * size.z
 	if total > limit: return _error("Fill of %d cells exceeds limit %d" % [total, limit])
+	# Validate every cell the fill will touch up front. Checking only size lets a
+	# large `position` push cells past Godot's per-axis limit, where set_cell_item
+	# silently fails but the tool still reported `filled: true`.
+	var far_corner := rect_position + size - Vector3i.ONE
+	var invalid_cell := _gridmap_invalid_cell(rect_position)
+	if invalid_cell.is_empty(): invalid_cell = _gridmap_invalid_cell(far_corner)
+	if not invalid_cell.is_empty(): return _error(invalid_cell)
 	var item := int(params.get("item", -1))
 	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
 	if item >= 0:
@@ -3310,8 +3346,18 @@ func _gridmap_clear(params: Dictionary) -> Dictionary:
 func _add_gridmap_cell_undo(undo: EditorUndoRedoManager, grid: GridMap, cell: Vector3i, item: int, orientation: int) -> void:
 	var previous_item := grid.get_cell_item(cell)
 	var previous_orientation := grid.get_cell_item_orientation(cell)
+	# All operations are registered on `grid` so the action lands in the grid's
+	# editor undo history (an undo driver looks up get_object_history_id(grid)).
 	undo.add_do_method(grid, "set_cell_item", cell, item, orientation)
 	undo.add_undo_method(grid, "set_cell_item", cell, previous_item, previous_orientation)
+	# Godot clears `baked_meshes` on every set_cell_item, both on the write and
+	# on the undo cell restore. Register an undo-only setter on grid, AFTER the
+	# cell restore, so undo reattaches the baked meshes captured before the
+	# write. A duplicate is required: the live Array is emptied when the property
+	# is cleared. Redo needs no extra step because set_cell_item clears them
+	# again, which is the correct post-write state. The snapshot is taken per
+	# cell so a multi-cell fill still restores the state each cell overwrote.
+	undo.add_undo_method(grid, "set", "baked_meshes", grid.baked_meshes.duplicate())
 
 
 func _gridmap_invalid_item(grid: GridMap, item: int) -> String:
@@ -3333,12 +3379,15 @@ func _gridmap_get_used_cells(params: Dictionary) -> Dictionary:
 	if grid == null: return _error("node_path must identify a GridMap")
 	var cells: Array[Dictionary] = []
 	var filter := int(params.get("item", -2147483648))
+	# Resolve the limit once, before the loop, and stop as soon as it is
+	# exceeded. Building every cell dictionary first lets an oversized GridMap
+	# consume unbounded memory just to be rejected at the end.
+	var limit := -1
+	if params.has("limit"): limit = clampi(int(params.limit), 1, 2000)
 	for cell in grid.get_used_cells():
 		if filter != -2147483648 and grid.get_cell_item(cell) != filter: continue
+		if limit > 0 and cells.size() >= limit: return _error("Result exceeds limit %d" % limit)
 		cells.append({"cell": _json_value(cell), "item": grid.get_cell_item(cell), "orientation": grid.get_cell_item_orientation(cell)})
-	if params.has("limit"):
-		var limit := clampi(int(params.limit), 1, 2000)
-		if cells.size() > limit: return _error("Result exceeds limit %d" % limit)
 	return {"cells": cells, "count": cells.size()}
 
 
@@ -3421,6 +3470,14 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 		if not (zoom_value is Array and zoom_value.size() >= 2) or float(zoom_value[0]) == 0.0 or float(zoom_value[1]) == 0.0:
 			if creating: validation_camera.free()
 			return _error("zoom components must be non-zero")
+	# `make_current()` refuses a disabled camera only after the action has
+	# partially applied properties. Reject the combination up front so the tool
+	# never reports `configured: true` for a camera that is not actually active.
+	if make_current:
+		var effective_enabled := bool(applied["enabled"]) if applied.has("enabled") else (camera.enabled if not creating else true)
+		if not effective_enabled:
+			if creating: validation_camera.free()
+			return _error("current requires an enabled Camera2D")
 	if creating: validation_camera.free()
 	if not followed_ok:
 		return _error("follow_node_path does not resolve inside the scene or would create a cycle")
@@ -3436,30 +3493,44 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 		camera = ClassDB.instantiate("Camera2D") as Camera2D
 		camera.name = str(params.get("name", "Camera2D"))
 	# Current camera lookup must be scoped to the camera's viewport so a camera
-	# in a different SubViewport is not handed undo ownership by mistake.
+	# in a different SubViewport is not handed undo ownership by mistake. Use the
+	# viewport the camera will belong to after the action (not the detached new
+	# camera's null viewport) and Godot's own get_camera_2d() rather than a tree
+	# walk, which can find a camera in the wrong SubViewport.
+	var target_viewport: Viewport = parent_node.get_viewport() if creating else (follow_node.get_viewport() if follow_node != null else camera.get_viewport())
+	# get_camera_2d() is the engine's own viewport-scoped answer: it works for a
+	# newly created camera with no viewport yet and cannot pick a camera from a
+	# different SubViewport the way a tree walk can.
+	var previous_current: Camera2D = target_viewport.get_camera_2d() if target_viewport != null else null
 	var undo := _plugin.get_undo_redo()
 	undo.create_action("DCC-MCP: Configure Camera2D")
 	if creating:
 		undo.add_do_method(parent_node, "add_child", camera)
 		undo.add_do_property(camera, "owner", root)
-		undo.add_undo_method(parent_node, "remove_child", camera)
 	if follow_node != null:
-		var previous_parent: Node = camera.get_parent() if not creating else parent_node
 		# Reparent with `keep_global_transform=false`: the requested limits and
 		# offsets are local to the follow node, so preserving the old global
 		# transform would shift them by the follow node's transform.
+		var previous_parent: Node = camera.get_parent() if not creating else parent_node
 		undo.add_do_method(camera, "reparent", follow_node, false)
-		undo.add_undo_method(camera, "reparent", previous_parent, false)
+		if not creating:
+			undo.add_undo_method(camera, "reparent", previous_parent, false)
 	for key in applied:
 		var previous = camera.get(key)
 		undo.add_do_property(camera, key, _coerce_value(previous, applied[str(key)]))
 		undo.add_undo_property(camera, key, previous)
 	if make_current:
-		var previous_current := _current_camera(camera)
 		undo.add_do_method(camera, "make_current")
 		if previous_current != null and previous_current != camera:
 			undo.add_undo_method(previous_current, "make_current")
-	if creating: undo.add_do_reference(camera)
+	if creating:
+		# Undo methods run in registration order. A newly created camera that is
+		# also reparented onto a follow node must be moved back to its original
+		# parent before remove_child is called; registering remove_child earlier
+		# makes it fail (the camera is no longer a child there) and leaves the
+		# camera in the scene. One compound undo helper handles both cases.
+		undo.add_undo_method(self, "_camera_2d_undo_create", camera, parent_node, follow_node)
+		undo.add_do_reference(camera)
 	undo.commit_action()
 	# Guard the readback too: a host that lacks a property (for example
 	# `limit_enabled` before Godot 4.5) must not crash after the change is
@@ -3471,6 +3542,18 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 		"smoothing_enabled": camera.position_smoothing_enabled, "follow_node_path": follow_path,
 		"current": camera.is_current(),
 	}
+
+
+# Undo helper for a camera created by `camera_2d_configure`. A followed camera
+# lives under the follow node at undo time, so remove_child(parent_node, camera)
+# would fail there and Godot would leave the camera in the scene. Return it to
+# its original parent first, then detach it from the scene entirely.
+func _camera_2d_undo_create(camera: Camera2D, parent_node: Node, follow_node: Node) -> void:
+	if not is_instance_valid(camera): return
+	if follow_node != null and camera.get_parent() != parent_node and is_instance_valid(parent_node):
+		camera.reparent(parent_node, false)
+	if is_instance_valid(parent_node) and camera.get_parent() == parent_node:
+		parent_node.remove_child(camera)
 
 
 func _current_camera(exclude: Camera2D) -> Camera2D:
@@ -3500,16 +3583,38 @@ func _read_project_file(params: Dictionary) -> Dictionary:
 	var length := file.get_length()
 	var truncated := length > MAX_TEXT_BYTES
 	var read_length := mini(int(length), MAX_TEXT_BYTES)
-	var content := file.get_buffer(read_length).get_string_from_utf8()
+	var buffer := file.get_buffer(read_length)
 	file.close()
-	return {"path": checked.path, "content": content, "bytes": read_length, "truncated": truncated}
+	# A byte cap can split a multi-byte UTF-8 sequence. Walk back to the lead
+	# byte of the final sequence and drop it entirely if its continuation bytes
+	# were cut short, so the returned text is always valid UTF-8 (a caller doing
+	# read-then-write must not get a U+FFFD replacement written back).
+	if truncated and read_length > 0:
+		var last_index := read_length - 1
+		var lead_index := last_index
+		while lead_index > 0 and (buffer[lead_index] & 0xC0) == 0x80:
+			lead_index -= 1
+		var lead := buffer[lead_index]
+		var expected := 1
+		if (lead & 0xE0) == 0xC0: expected = 2
+		elif (lead & 0xF0) == 0xE0: expected = 3
+		elif (lead & 0xF8) == 0xF0: expected = 4
+		var available := last_index - lead_index + 1
+		if available < expected:
+			buffer = buffer.slice(0, lead_index)
+			read_length = lead_index
+	return {"path": checked.path, "content": buffer.get_string_from_utf8(), "bytes": read_length, "truncated": truncated}
 
 
 func _write_project_file(params: Dictionary) -> Dictionary:
 	var checked := _validated_path(params.get("path", ""), [])
 	if checked.has("error"): return _error(checked.error)
-	var content := str(params.get("content", ""))
-	return _write_text(checked.path, content)
+	# A missing `content` is an error, not an empty string: `FileAccess.WRITE`
+	# truncates the target before writing, so defaulting to "" would silently
+	# destroy an existing file. An explicit `content: ""` is still a valid
+	# deliberate empty write.
+	if not params.has("content"): return _error("content is required; pass an empty string to truncate deliberately")
+	return _write_text(checked.path, str(params.content))
 
 
 func _search_project_files(params: Dictionary) -> Dictionary:
@@ -3519,8 +3624,12 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 	var limit := clampi(int(params.get("max_results", 100)), 1, 500)
 	var root := "res://"
 	if params.has("directory"):
-		var directory := str(params.directory).replace("\\", "/").trim_suffix("/")
-		if directory.is_empty(): directory = "res://"
+		var directory := str(params.directory).replace("\\", "/")
+		# `res://` is the project root, not a directory name to trim. Trimming
+		# its trailing slash produces `res:/`, which the confined validator
+		# rejects; normalise the root form before validation instead.
+		if directory == "res://" or directory.is_empty(): directory = "res://"
+		else: directory = directory.trim_suffix("/")
 		var checked_directory := _validated_directory(directory)
 		if checked_directory.has("error"): return _error(checked_directory.error)
 		root = checked_directory.path
@@ -3530,10 +3639,14 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 	# true even if fewer than `limit` matches were found.
 	var candidates_truncated := candidates.size() >= MAX_RESULTS
 	var matches: Array[Dictionary] = []
+	var skipped_files := 0
 	for path in candidates:
 		if matches.size() >= limit: break
 		var file := FileAccess.open(path, FileAccess.READ)
 		if file == null or file.get_length() > MAX_TEXT_BYTES:
+			# A candidate we could not scan may still contain the query. Report
+			# that the result may be incomplete instead of implying full coverage.
+			skipped_files += 1
 			if file != null: file.close()
 			continue
 		var text := file.get_as_text()
@@ -3545,7 +3658,7 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 				matches.append({"path": path, "line": line, "column": column + 1, "text": str(text_line).strip_edges().substr(0, 500)})
 				if matches.size() >= limit: break
 			line += 1
-	return {"query": query, "matches": matches, "count": matches.size(), "truncated": candidates_truncated or matches.size() >= limit}
+	return {"query": query, "matches": matches, "count": matches.size(), "truncated": candidates_truncated or skipped_files > 0 or matches.size() >= limit}
 
 
 func _move_project_file(params: Dictionary, rename_only: bool) -> Dictionary:
@@ -3570,8 +3683,11 @@ func _reimport_project_file(params: Dictionary) -> Dictionary:
 	var checked := _existing_path(params.get("path", ""), [])
 	if checked.has("error"): return _error(checked.error)
 	var filesystem := EditorInterface.get_resource_filesystem()
+	# In Godot 4.4+ reimport_files() blocks until the reimport completes; it is
+	# not a background queue. Report the completed state, not a misleading
+	# `reimport_queued` flag that suggests callers must poll for the result.
 	filesystem.reimport_files(PackedStringArray([checked.path]))
-	return {"reimport_queued": true, "path": checked.path}
+	return {"reimported": true, "path": checked.path}
 
 
 func _scan_project_files() -> Dictionary:
@@ -3606,6 +3722,11 @@ func _apply_animation_preset(params: Dictionary) -> Dictionary:
 	if animation == null: return _error("Animation not found")
 	var track := int(params.get("track", -1))
 	if track < 0 or track >= animation.get_track_count(): return _error("A valid animation track is required")
+	# A scalar curve only fits a VALUE track. Position/rotation/bezier/audio
+	# tracks require vector or object key values; track_insert_key would coerce
+	# the float and Godot would reject it while the tool still reported success.
+	if animation.track_get_type(track) != Animation.TYPE_VALUE:
+		return _error("apply_animation_preset requires an Animation.TYPE_VALUE track")
 	var preset := str(params.get("preset", "linear"))
 	var easings := {"linear": Animation.INTERPOLATION_LINEAR, "ease_in": Animation.INTERPOLATION_CUBIC, "ease_out": Animation.INTERPOLATION_CUBIC, "ease_in_out": Animation.INTERPOLATION_CUBIC}
 	if not easings.has(preset): return _error("Unsupported animation preset: %s" % preset)
@@ -3657,7 +3778,11 @@ func _apply_animation_preset(params: Dictionary) -> Dictionary:
 	undo.commit_action()
 	var inserted: Array[Dictionary] = []
 	for index in range(steps):
-		inserted.append({"time": times[index], "value": sample_values[index], "key": index})
+		# Report Godot's real key index, not the sample ordinal: an existing key
+		# at an earlier time shifts every later index, so callers acting on
+		# `"key"` must receive track_find_key's answer.
+		var actual_key := animation.track_find_key(track, times[index], Animation.FIND_MODE_EXACT)
+		inserted.append({"time": times[index], "value": sample_values[index], "key": actual_key})
 	return {"applied": true, "preset": preset, "track": track, "keys": inserted, "count": inserted.size()}
 
 
@@ -3678,17 +3803,24 @@ func _transition_animation_state(params: Dictionary) -> Dictionary:
 	var from := str(params.get("from", ""))
 	var to := str(params.get("to", ""))
 	if not machine.has_node(from) or not machine.has_node(to): return _error("Both transition states must exist")
+	# Godot reserves Start (no incoming) and End (no outgoing) and rejects a
+	# self-transition; validate these edges before mutating anything so the
+	# tool does not report `added: true` for an edge the engine ignored.
+	if from == to or from == "End" or to == "Start":
+		return _error("Invalid transition: self, End outgoing and Start incoming edges are not allowed")
 	var undo := _plugin.get_undo_redo()
 	if bool(params.get("remove", false)):
 		if not machine.has_transition(from, to): return _error("Transition does not exist")
 		# Snapshot the existing transition before removal; undo must restore its
-		# settings, not a fresh default transition. Both directions are registered
-		# so redo removes it again.
+		# settings, not a fresh default transition. Register only the undo/redo
+		# callables here: mutating the machine directly below AND registering the
+		# same call in the action applied the remove twice, which can drop a
+		# neighbouring transition at the same index. UndoRedo runs the do call
+		# on commit, so no direct call is needed.
 		var existing := _find_transition(machine, from, to)
 		undo.create_action("DCC-MCP: Remove state transition")
 		undo.add_undo_method(machine, "add_transition", from, to, existing)
 		undo.add_do_method(machine, "remove_transition", from, to)
-		machine.remove_transition(from, to)
 		undo.commit_action()
 		return {"removed": true, "from": from, "to": to}
 	if machine.has_transition(from, to): return _error("Transition already exists")
@@ -3696,7 +3828,6 @@ func _transition_animation_state(params: Dictionary) -> Dictionary:
 	undo.create_action("DCC-MCP: Add state transition")
 	undo.add_do_method(machine, "add_transition", from, to, transition)
 	undo.add_undo_method(machine, "remove_transition", from, to)
-	machine.add_transition(from, to, transition)
 	undo.commit_action()
 	return {"added": true, "from": from, "to": to}
 
@@ -3737,8 +3868,21 @@ func _visual_shader_graph_type(shader: VisualShader, params: Dictionary = {}) ->
 		var stage := str(params.get("graph_stage", "start"))
 		if not stages.has(stage): return VisualShader.Type.TYPE_MAX
 		return stages[stage]
-	# The fragment graph is the authoring surface for non-particle shaders; the
-	# rendering domain is chosen separately at creation through `shader_type`.
+	# Non-particle shaders expose vertex/fragment/light graphs. An explicit
+	# `graph_stage` must select one of those rather than being silently ignored
+	# in favour of fragment, which would write nodes to the wrong graph. An
+	# unknown stage returns TYPE_MAX so the caller gets a clear error.
+	if params.has("graph_stage"):
+		var graph_stages := {
+			"vertex": VisualShader.Type.TYPE_VERTEX,
+			"fragment": VisualShader.Type.TYPE_FRAGMENT,
+			"light": VisualShader.Type.TYPE_LIGHT,
+		}
+		var graph_stage := str(params.graph_stage)
+		if not graph_stages.has(graph_stage): return VisualShader.Type.TYPE_MAX
+		return graph_stages[graph_stage]
+	# The fragment graph is the default authoring surface for non-particle
+	# shaders; the domain is chosen separately at creation via `shader_type`.
 	return VisualShader.Type.TYPE_FRAGMENT
 
 
@@ -3767,7 +3911,7 @@ func _visual_shader_add_node(params: Dictionary) -> Dictionary:
 		if instance != null: instance.free()
 		return _error("node_type is not a VisualShaderNode: %s" % node_type)
 	var graph_type := _visual_shader_graph_type(shader, params)
-	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for particle VisualShader")
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
 	var id := shader.get_valid_node_id(graph_type)
 	shader.add_node(graph_type, instance, _vector2(params.get("position", [0, 0])), id)
 	var error := ResourceSaver.save(shader, str(params.get("path", "")))
@@ -3779,7 +3923,7 @@ func _visual_shader_connect(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
 	var graph_type := _visual_shader_graph_type(shader, params)
-	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for particle VisualShader")
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
 	var from_node := int(params.get("from_node", -1))
 	var to_node := int(params.get("to_node", -1))
 	var from_port := int(params.get("from_port", 0))
@@ -3798,7 +3942,7 @@ func _visual_shader_get_graph(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
 	var graph_type := _visual_shader_graph_type(shader, params)
-	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for particle VisualShader")
+	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
 	var nodes: Array[Dictionary] = []
 	for node_id in shader.get_node_list(graph_type):
 		var node := shader.get_node(graph_type, node_id)
@@ -3843,15 +3987,20 @@ func _edit_text(params: Dictionary, extensions: Array) -> Dictionary:
 
 
 func _write_text(path: String, source: String) -> Dictionary:
-	if source.to_utf8_buffer().size() > MAX_TEXT_BYTES: return _error("Text exceeds %d bytes" % MAX_TEXT_BYTES)
+	var byte_count := source.to_utf8_buffer().size()
+	if byte_count > MAX_TEXT_BYTES: return _error("Text exceeds %d bytes" % MAX_TEXT_BYTES)
 	var mkdir_error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
 	if mkdir_error != OK: return _error("Unable to create directory: %s" % error_string(mkdir_error))
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null: return _error("Unable to open file for writing")
-	file.store_string(source)
+	# store_string returns false on a full disk or a failed flush; reporting
+	# `written: true` with the requested byte count would hide data loss.
+	if not file.store_string(source):
+		file.close()
+		return _error("Unable to write file: %s" % path)
 	file.close()
 	EditorInterface.get_resource_filesystem().scan()
-	return {"written": true, "path": path, "bytes": source.to_utf8_buffer().size()}
+	return {"written": true, "path": path, "bytes": byte_count}
 
 
 # Names a caller supplied that this action cannot honour. Reporting them beats
@@ -3905,6 +4054,9 @@ func _validated_directory(raw_path: String) -> Dictionary:
 		return {"error": "Directory crosses a symlink and is not confined to the project"}
 	var directory := DirAccess.open(path)
 	if directory == null: return {"error": "Directory not found: %s" % path}
+	# `res://` is the project root, not a trailing slash to strip. Trimming it
+	# yields `res:/`, which later res://-prefixed file operations reject.
+	if path == "res://": return {"path": path}
 	return {"path": path.trim_suffix("/")}
 
 

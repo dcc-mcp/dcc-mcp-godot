@@ -19,4 +19,4 @@ metadata:
 
 Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
 
-`apply_animation_preset` overwrites keys at the preset's sample times; undo restores each replaced key's original value and transition. `transition_animation_state` with `remove: true` removes an existing transition and snapshots its settings so undo restores the original transition, not a default one. All changes are recorded in the editor undo history. Save and reopen the scene to verify persistence.
+`apply_animation_preset` writes scalar float keys and therefore requires an Animation.TYPE_VALUE track; vector and audio tracks are rejected. It overwrites keys at the preset's sample times; undo restores each replaced key's original value and transition. `transition_animation_state` with `remove: true` removes an existing transition and snapshots its settings so undo restores the original transition, not a default one; self, End-outgoing and Start-incoming edges are rejected because Godot does not allow them. All changes are recorded in the editor undo history. Save and reopen the scene to verify persistence.
