@@ -1,7 +1,7 @@
 ---
 name: godot-batch-refactor
 description: >-
-  Domain skill — Find edited-scene nodes by class. Return scene signal connections. Set a property on matching edited-scene nodes. Search project text for a node path or name. Return dependencies for a scene resource. Update matching nodes across project scenes. Find project references to a script or resource. Detect circular PackedScene dependencies.
+  Domain skill — Find edited-scene nodes by class. Return scene signal connections. Set a property on matching edited-scene nodes. Run an ordered list of scene commands atomically and roll back every applied step when one fails. Supported commands are add_node, delete_node, duplicate_node, move_node, update_property and rename_node. Returns per-step results and the index and reason of the first failure. Only undo-backed editor commands are allowed; script, asset, project and runtime commands are not part of a batch. Search project text for a node path or name. Return dependencies for a scene resource. Update matching nodes across project scenes. Find project references to a script or resource. Detect circular PackedScene dependencies.
 license: MIT
 compatibility: "Godot 4.4+; dcc-mcp-core 0.19+"
 allowed-tools: "python"
@@ -10,7 +10,7 @@ metadata:
     dcc: godot
     layer: domain
     version: "0.1.0"
-    search-hint: "Godot batch-refactor find_nodes_by_type find_signal_connections batch_set_property find_node_references get_scene_dependencies cross_scene_set_property find_script_references detect_circular_dependencies"
+    search-hint: "Godot batch-refactor find_nodes_by_type find_signal_connections batch_set_property batch_execute find_node_references get_scene_dependencies cross_scene_set_property find_script_references detect_circular_dependencies"
     tags: "godot,batch-refactor,game-development"
     tools: tools.yaml
 ---

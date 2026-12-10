@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import secrets
 import threading
 from contextvars import ContextVar, copy_context
@@ -30,6 +31,18 @@ current_action_name: ContextVar[str] = ContextVar("godot_capability_action", def
 # OK, which reported a successful check for no script at all. Resolving the
 # alias here keeps the deprecated name working without a host round trip.
 SCRIPT_PATH_ALIAS_ACTIONS = frozenset({"validate_script"})
+
+# Keep in sync with BATCH_COMMANDS in capabilities.gd. Only commands that commit
+# exactly one editor undo action may be composed into an atomic batch.
+BATCH_COMMANDS = (
+    "add_node",
+    "delete_node",
+    "duplicate_node",
+    "move_node",
+    "update_property",
+    "rename_node",
+)
+MAX_BATCH_COMMANDS = 100
 
 
 class _TypedActionCommitGuard:
@@ -118,6 +131,8 @@ def _dispatch(action_name: str, params: dict[str, Any]) -> Any:
         return skill_success(
             f"Godot UI texture status: {result.get('status', 'unknown')}.", **result
         )
+    elif action_name == "batch_execute":
+        return _dispatch_batch_execute(params)
     elif action_name == "execute_typed_action":
         result = _dispatch_typed_action(params)
     else:
@@ -149,6 +164,69 @@ def _dispatch(action_name: str, params: dict[str, Any]) -> Any:
         if host_message:
             summary = f"{summary} {host_message}"
     return skill_success(summary, **result)
+
+
+def _dispatch_batch_execute(params: dict[str, Any]) -> Any:
+    """Validate a command list, then run it as one rollback-backed transaction.
+
+    The editor performs the atomicity; this layer rejects malformed input before
+    a wire call and turns a reported mid-batch failure into a structured error
+    that keeps the successful-step results.
+    """
+    commands = params.get("commands")
+    if not isinstance(commands, list) or not commands:
+        return skill_error(
+            "batch_execute requires a non-empty commands array.",
+            "invalid_batch",
+            prompt="Pass commands as an ordered array of {command, params} objects.",
+        )
+    if len(commands) > MAX_BATCH_COMMANDS:
+        return skill_error(
+            f"batch_execute accepts at most {MAX_BATCH_COMMANDS} commands.",
+            "invalid_batch",
+            prompt="Split the work into smaller batches.",
+        )
+    for index, entry in enumerate(commands):
+        if not isinstance(entry, dict):
+            return skill_error(
+                f"Command at index {index} must be an object.",
+                "invalid_batch",
+                prompt="Each entry needs a command name and a params object.",
+                failed_step=index,
+            )
+        command = entry.get("command", "")
+        if command not in BATCH_COMMANDS:
+            suggestions = difflib.get_close_matches(str(command), BATCH_COMMANDS, n=3, cutoff=0.6)
+            possible = [f"Use one of: {', '.join(BATCH_COMMANDS)}."]
+            if suggestions:
+                possible.insert(0, f"Did you mean {', '.join(suggestions)}?")
+            return skill_error(
+                f"Unknown batch command at index {index}: {command!r}.",
+                "unknown_batch_command",
+                prompt="Only undo-backed scene commands are allowed in a batch.",
+                possible_solutions=possible,
+                failed_step=index,
+            )
+        if not isinstance(entry.get("params"), dict):
+            return skill_error(
+                f"Command at index {index} must supply a params object.",
+                "invalid_batch",
+                prompt="Pass an object even when the command needs no arguments.",
+                failed_step=index,
+            )
+    result = call_host("capability.batch_execute", {"commands": commands})
+    if result.get("applied"):
+        return skill_success(
+            f"Godot batch applied {result.get('executed', len(commands))} commands.",
+            **result,
+        )
+    return skill_error(
+        f"Godot batch failed at step {result.get('failed_step')}: "
+        f"{result.get('failure_reason', 'unknown reason')}.",
+        "batch_failed",
+        prompt="The editor rolled back all successfully applied steps; inspect the failing step.",
+        **result,
+    )
 
 
 def normalize_script_path_alias(params: dict[str, Any]) -> dict[str, Any]:
