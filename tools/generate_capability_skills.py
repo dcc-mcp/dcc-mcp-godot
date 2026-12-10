@@ -1291,7 +1291,10 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
                     else {}
                 ),
             },
-            "additionalProperties": True,
+            # `item` is required: omitting it would default to -1, silently
+            # clearing the cell instead of setting it. Explicit -1 stays valid.
+            "required": ["node_path", "cell"] + (["item"] if name == "gridmap_set_item" else []),
+            "additionalProperties": False,
         }
         output_schema = "{type: object}"
     elif name == "gridmap_fill":
@@ -1305,7 +1308,38 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
                 "orientation": CATEGORY_PROPERTIES["gridmap"]["orientation"],
                 "limit": CATEGORY_PROPERTIES["gridmap"]["limit"],
             },
-            "additionalProperties": True,
+            # Requiring `item` prevents an accidental clear of the whole region.
+            "required": ["node_path", "position", "size", "item"],
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_clear":
+        # Clears every used cell; cell/position/size/item/limit are not honored.
+        schema = {
+            "type": "object",
+            "properties": {"node_path": NODE_PATH},
+            "required": ["node_path"],
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_get_used_cells":
+        schema = {
+            "type": "object",
+            "properties": {
+                "node_path": NODE_PATH,
+                "item": CATEGORY_PROPERTIES["gridmap"]["item"],
+                "limit": CATEGORY_PROPERTIES["gridmap"]["limit"],
+            },
+            "required": ["node_path"],
+            "additionalProperties": False,
+        }
+        output_schema = "{type: object}"
+    elif name == "gridmap_library_items":
+        schema = {
+            "type": "object",
+            "properties": {"node_path": NODE_PATH},
+            "required": ["node_path"],
+            "additionalProperties": False,
         }
         output_schema = "{type: object}"
     elif name == "test_run":
@@ -1808,16 +1842,22 @@ def generate() -> None:
             )
         if category == "gridmap":
             runtime_guidance = (
-                "\n\nGridMap cells use integer 3D coordinates. `gridmap_set_item` and "
-                "`gridmap_fill` require a MeshLibrary assigned to the GridMap; use "
-                "`gridmap_library_items` to discover valid item ids. Item -1 clears a cell. "
+                "\n\n`node_path` is a scene-tree path resolved relative to the edited scene "
+                "(for example `Grid` or `Level/GridMap`), not a project resource path; reserve "
+                "`res://` for resource and filesystem parameters. "
+                "GridMap cells use integer 3D coordinates. `gridmap_set_item` and "
+                "`gridmap_fill` require an explicit `item` and a MeshLibrary assigned to the "
+                "GridMap; use `gridmap_library_items` to discover valid item ids. Item -1 clears "
+                "a cell, but an omitted `item` is rejected rather than silently clearing. "
                 "`gridmap_fill` is bounded by `limit` (default 200, max 2000 cells) to avoid "
                 "unbounded scene mutation, and `gridmap_clear` removes all cells. Cell coordinates "
                 "must be within +/-1,048,575 (Godot's per-axis limit); a fill whose start or far "
                 "corner exceeds it is rejected before any cell changes. Cell writes, fills and "
                 "clears are recorded in the editor undo history and restore baked meshes on undo. "
                 "Orientation must be in 0..23 (Godot's 6-axis x 4-rotation encoding); an invalid "
-                "orientation is rejected before any cell changes. Save and reopen the scene to "
+                "orientation is rejected before any cell changes. `gridmap_clear`, "
+                "`gridmap_get_used_cells` and `gridmap_library_items` accept only the parameters "
+                "their handlers use; extra parameters are rejected. Save and reopen the scene to "
                 "verify persistence."
             )
         if category == "visual-shader":
@@ -1845,7 +1885,8 @@ def generate() -> None:
             )
         introduction = (
             "Use these editor-integrated tools after opening the target Godot project. "
-            "Paths must remain under `res://`."
+            "Resource and filesystem paths must remain under `res://`; `node_path` values "
+            "are scene-tree paths relative to the edited scene."
         )
         guidance = (runtime_guidance + COLLISION_GUIDANCE.get(category, "")).rstrip("\n")
         skill_md = f"""---

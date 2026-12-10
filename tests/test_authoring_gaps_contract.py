@@ -598,3 +598,73 @@ def test_gridmap_used_cells_checks_limit_before_build() -> None:
     assert "var limit := -1" in body
     assert "cells.size() >= limit" in body
     assert body.index("var limit := -1") < body.index("for cell in grid.get_used_cells()")
+
+
+def test_gridmap_set_item_and_fill_require_item() -> None:
+    """Omitting `item` must be rejected instead of silently clearing cells."""
+    source = _host_source()
+    for handler in ("_gridmap_set_item", "_gridmap_fill"):
+        start = source.index(f"func {handler}(")
+        body = source[start : source.index("\nfunc ", start + 1)]
+        assert 'not params.has("item")' in body
+        assert "item is required" in body
+        assert body.index('not params.has("item")') < body.index("undo.create_action(")
+    manifest = _skill_tools("gridmap")
+    expected = {
+        "gridmap_set_item": {"node_path", "cell", "item"},
+        "gridmap_fill": {"node_path", "position", "size", "item"},
+    }
+    for name, required in expected.items():
+        tool = next(t for t in manifest if t["name"] == name)
+        schema = tool["input_schema"]
+        if not isinstance(schema, dict):
+            schema = json.loads(schema)
+        assert set(schema["required"]) == required
+        assert schema["additionalProperties"] is False
+
+
+def test_gridmap_read_and_clear_schemas_publish_only_used_params() -> None:
+    manifest = _skill_tools("gridmap")
+    expected = {
+        "gridmap_clear": {"node_path"},
+        "gridmap_get_used_cells": {"node_path", "item", "limit"},
+        "gridmap_library_items": {"node_path"},
+    }
+    for name, props in expected.items():
+        tool = next(t for t in manifest if t["name"] == name)
+        schema = tool["input_schema"]
+        if not isinstance(schema, dict):
+            schema = json.loads(schema)
+        assert set(schema["properties"]) == props
+        assert schema["additionalProperties"] is False
+    # The host rejects the same unsupported keys so generated schema and
+    # runtime behavior do not drift apart.
+    source = _host_source()
+    clear_start = source.index("func _gridmap_clear(")
+    clear_body = source[clear_start : source.index("\nfunc ", clear_start + 1)]
+    assert '_unsupported_params(params, ["node_path"])' in clear_body
+    used_start = source.index("func _gridmap_get_used_cells(")
+    used_body = source[used_start : source.index("\nfunc ", used_start + 1)]
+    assert '"node_path", "item", "limit"' in used_body
+
+
+def test_filesystem_search_reports_skipped_entries_as_incomplete() -> None:
+    source = _host_source()
+    search = source[
+        source.index("func _search_project_files(") : source.index("func _move_project_file(")
+    ]
+    assert "skipped_entries" in search
+    assert "skipped_entries[0] > 0" in search
+    collect = source[source.index("func _collect_files(") : source.index("func _scene_node(")]
+    assert "skipped[0] += 1" in collect
+    assert "directory.is_link(name)" in collect
+
+
+def test_write_project_file_verifies_persisted_bytes() -> None:
+    source = _host_source()
+    body = source[source.index("func _write_text(") : source.index("func _unsupported_params(")]
+    assert "FileAccess.open(path, FileAccess.READ)" in body
+    assert "get_as_text() != source" in body
+    assert body.index("get_as_text() != source") < body.index(
+        "EditorInterface.get_resource_filesystem().scan()"
+    )

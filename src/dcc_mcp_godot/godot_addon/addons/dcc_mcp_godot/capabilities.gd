@@ -3277,7 +3277,11 @@ func _gridmap_set_item(params: Dictionary) -> Dictionary:
 	var cell := _vector3i(params.get("cell", [0, 0, 0]))
 	var invalid_cell := _gridmap_invalid_cell(cell)
 	if not invalid_cell.is_empty(): return _error(invalid_cell)
-	var item := int(params.get("item", -1))
+	# Omitting `item` defaults to -1, which silently clears the cell rather
+	# than setting anything. Require an explicit value; -1 remains a valid
+	# deliberate clear.
+	if not params.has("item"): return _error("item is required; pass -1 to clear a cell explicitly")
+	var item := int(params.item)
 	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
 	if item >= 0:
 		var invalid := _gridmap_invalid_item(grid, item)
@@ -3313,7 +3317,8 @@ func _gridmap_fill(params: Dictionary) -> Dictionary:
 	var invalid_cell := _gridmap_invalid_cell(rect_position)
 	if invalid_cell.is_empty(): invalid_cell = _gridmap_invalid_cell(far_corner)
 	if not invalid_cell.is_empty(): return _error(invalid_cell)
-	var item := int(params.get("item", -1))
+	if not params.has("item"): return _error("item is required; pass -1 to clear a cell explicitly")
+	var item := int(params.item)
 	if item < -1: return _error("item must be -1 (clear) or a non-negative MeshLibrary id")
 	if item >= 0:
 		var invalid := _gridmap_invalid_item(grid, item)
@@ -3331,6 +3336,8 @@ func _gridmap_fill(params: Dictionary) -> Dictionary:
 
 
 func _gridmap_clear(params: Dictionary) -> Dictionary:
+	var unsupported := _unsupported_params(params, ["node_path"])
+	if not unsupported.is_empty(): return _error("gridmap_clear does not support: %s" % ", ".join(unsupported))
 	var grid := _gridmap(params)
 	if grid == null: return _error("node_path must identify a GridMap")
 	var cells := grid.get_used_cells()
@@ -3375,6 +3382,8 @@ func _gridmap_get_cell(params: Dictionary) -> Dictionary:
 
 
 func _gridmap_get_used_cells(params: Dictionary) -> Dictionary:
+	var unsupported := _unsupported_params(params, ["node_path", "item", "limit"])
+	if not unsupported.is_empty(): return _error("gridmap_get_used_cells does not support: %s" % ", ".join(unsupported))
 	var grid := _gridmap(params)
 	if grid == null: return _error("node_path must identify a GridMap")
 	var cells: Array[Dictionary] = []
@@ -3392,6 +3401,8 @@ func _gridmap_get_used_cells(params: Dictionary) -> Dictionary:
 
 
 func _gridmap_library_items(params: Dictionary) -> Dictionary:
+	var unsupported := _unsupported_params(params, ["node_path"])
+	if not unsupported.is_empty(): return _error("gridmap_library_items does not support: %s" % ", ".join(unsupported))
 	var grid := _gridmap(params)
 	if grid == null: return _error("node_path must identify a GridMap")
 	var library := grid.mesh_library
@@ -3633,11 +3644,13 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 		var checked_directory := _validated_directory(directory)
 		if checked_directory.has("error"): return _error(checked_directory.error)
 		root = checked_directory.path
-	var candidates := _collect_files(root, extensions)
+	var skipped_entries: Array[int] = [0]
+	var candidates := _collect_files(root, extensions, skipped_entries)
 	# Candidate enumeration is capped at MAX_RESULTS before text scanning. When
 	# that cap is hit, more files could contain matches, so `truncated` must be
-	# true even if fewer than `limit` matches were found.
-	var candidates_truncated := candidates.size() >= MAX_RESULTS
+	# true even if fewer than `limit` matches were found. Symlinks and folders
+	# we could not open are also uncounted coverage; report them as incomplete.
+	var candidates_truncated := candidates.size() >= MAX_RESULTS or skipped_entries[0] > 0
 	var matches: Array[Dictionary] = []
 	var skipped_files := 0
 	for path in candidates:
@@ -3999,6 +4012,14 @@ func _write_text(path: String, source: String) -> Dictionary:
 		file.close()
 		return _error("Unable to write file: %s" % path)
 	file.close()
+	# Godot's Unix layer does not record fclose/fflush failures in get_error(),
+	# so a buffered small write can still be lost when the disk is full. Verify
+	# the persisted bytes against the source before reporting success or scanning.
+	var verify := FileAccess.open(path, FileAccess.READ)
+	if verify == null or verify.get_as_text() != source:
+		if verify != null: verify.close()
+		return _error("Unable to verify written file: %s" % path)
+	verify.close()
 	EditorInterface.get_resource_filesystem().scan()
 	return {"written": true, "path": path, "bytes": byte_count}
 
@@ -4066,16 +4087,18 @@ func _existing_path(raw_path, extensions: Array) -> Dictionary:
 	return checked
 
 
-func _collect_files(path: String, extensions: Array) -> Array[String]:
+func _collect_files(path: String, extensions: Array, skipped: Array[int] = [0]) -> Array[String]:
 	var output: Array[String] = []
-	_collect_files_recursive(path, extensions, output)
+	_collect_files_recursive(path, extensions, output, skipped)
 	return output
 
 
-func _collect_files_recursive(path: String, extensions: Array, output: Array[String]) -> void:
+func _collect_files_recursive(path: String, extensions: Array, output: Array[String], skipped: Array[int]) -> void:
 	if output.size() >= MAX_RESULTS: return
 	var directory := DirAccess.open(path)
-	if directory == null: return
+	if directory == null:
+		skipped[0] += 1
+		return
 	directory.list_dir_begin()
 	var name := directory.get_next()
 	while not name.is_empty() and output.size() < MAX_RESULTS:
@@ -4083,10 +4106,13 @@ func _collect_files_recursive(path: String, extensions: Array, output: Array[Str
 			name = directory.get_next(); continue
 		# Never follow symlinks out of the project. A link can appear as either
 		# a directory or a file; both would otherwise be opened by file search.
+		# Count skipped entries so search can report an incomplete result rather
+		# than a confident "not found".
 		if directory.is_link(name):
+			skipped[0] += 1
 			name = directory.get_next(); continue
 		var child := path.path_join(name)
-		if directory.current_is_dir(): _collect_files_recursive(child, extensions, output)
+		if directory.current_is_dir(): _collect_files_recursive(child, extensions, output, skipped)
 		elif extensions.is_empty() or child.get_extension().to_lower() in extensions: output.append(child)
 		name = directory.get_next()
 	directory.list_dir_end()

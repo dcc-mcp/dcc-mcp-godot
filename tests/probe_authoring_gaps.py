@@ -808,6 +808,14 @@ func transitions(arguments: Dictionary) -> Dictionary:
         )
         # An explicit graph_stage must reach the named graph for non-particle
         # shaders, not be silently ignored in favour of the fragment graph.
+        # Snapshot the fragment graph before the vertex edit: node ids are
+        # per-graph, so comparing against the new node's id alone can collide
+        # with an existing fragment node and give a false failure.
+        fragment_before = call(
+            "visual_shader_get_graph",
+            {"path": "res://test.vshader.tres", "graph_stage": "fragment"},
+        )
+        fragment_ids_before = {n["id"] for n in fragment_before["nodes"]}
         vertex_node = call(
             "visual_shader_add_node",
             {
@@ -817,6 +825,14 @@ func transitions(arguments: Dictionary) -> Dictionary:
             },
         )
         check(vertex_node["added"] is True, "visual shader vertex stage node added")
+        # Assert the reported graph type is the vertex graph (TYPE_VERTEX = 0),
+        # not just that a node with this id appears somewhere. Both add_node and
+        # get_graph use the same stage helper, so a node-presence check alone
+        # would still pass if "vertex" were silently mapped to the fragment graph.
+        check(
+            vertex_node["graph_type"] == 0,
+            "visual shader vertex stage reports TYPE_VERTEX",
+        )
         vertex_graph = call(
             "visual_shader_get_graph",
             {"path": "res://test.vshader.tres", "graph_stage": "vertex"},
@@ -824,6 +840,16 @@ func transitions(arguments: Dictionary) -> Dictionary:
         check(
             any(n["id"] == vertex_node["node_id"] for n in vertex_graph["nodes"]),
             "visual shader vertex stage selected",
+        )
+        # The fragment graph must not gain or lose nodes when writing to the
+        # vertex graph. Compare the full id set against the pre-edit snapshot.
+        fragment_after = call(
+            "visual_shader_get_graph",
+            {"path": "res://test.vshader.tres", "graph_stage": "fragment"},
+        )
+        check(
+            {n["id"] for n in fragment_after["nodes"]} == fragment_ids_before,
+            "visual shader vertex edit did not touch fragment graph",
         )
 
         # Rejected values must leave the scene unchanged: GridMap orientation
@@ -879,21 +905,28 @@ func transitions(arguments: Dictionary) -> Dictionary:
         result["error"] = repr(error)
         raise
     finally:
-        out.joinpath("probe.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-        for handle in logs:
-            handle.close()
-        if process and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        if server is not None:
-            try:
-                server.stop()
-            except Exception:
-                pass
+        # Always release the editor and server even if writing the receipt
+        # fails (for example a full disk). Keep a receipt failure visible rather
+        # than letting cleanup swallow it.
+        try:
+            out.joinpath("probe.json").write_text(
+                json.dumps(result, indent=2) + "\n", encoding="utf-8"
+            )
+        finally:
+            for handle in logs:
+                handle.close()
+            if process and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            if server is not None:
+                try:
+                    server.stop()
+                except Exception:
+                    pass
     return result
 
 

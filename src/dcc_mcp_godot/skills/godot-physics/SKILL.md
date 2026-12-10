@@ -19,7 +19,7 @@ metadata:
 
 # Godot Physics
 
-Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+Use these editor-integrated tools after opening the target Godot project. Resource and filesystem paths must remain under `res://`; `node_path` values are scene-tree paths relative to the edited scene.
 
 ## Collision intent and acceptance
 

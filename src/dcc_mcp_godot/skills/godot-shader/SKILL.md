@@ -19,6 +19,6 @@ metadata:
 
 # Godot Shader
 
-Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+Use these editor-integrated tools after opening the target Godot project. Resource and filesystem paths must remain under `res://`; `node_path` values are scene-tree paths relative to the edited scene.
 
 Use `create_fire_vfx` below a Node3D for a complete original 3D fire: subdivided cylinder, two scrolling noise textures, gradient, vertex motion, and dissolve. Tune it with `set_shader_param`; uniform names and types are validated by the host. Read [Shader VFX](references/shader-vfx.md) for the recipe, typed values, renderer limits, and validation workflow.

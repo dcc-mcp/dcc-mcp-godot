@@ -17,6 +17,6 @@ metadata:
 
 # Godot Editor
 
-Use these editor-integrated tools after opening the target Godot project. Paths must remain under `res://`.
+Use these editor-integrated tools after opening the target Godot project. Resource and filesystem paths must remain under `res://`; `node_path` values are scene-tree paths relative to the edited scene.
 
 Screenshots copy pixels on the Godot thread and finalize PNG encoding in the adapter. Responses include measured `elapsed_ms`, `budget_ms`, and `budget_exceeded`; the budget is fail-closed for traversal work but cannot preempt user GDScript. Use `chunked=true` and caller-provided cursors for long editor scripts. `render_scene_preview` renders a `.tscn`/`.scn` offscreen and returns `rendering_method` and `unique_colors` with every frame: it needs a windowed host (`--headless` degrades to `rendering/dummy` and is refused, not silently blanked), and it errors instead of rendering when a requested `rendering_method` is not the one actually active. Platform coverage is per launch path and is measured or explicitly not measured, so see `docs/scene-preview.md` before promising headless or unattended rendering.
