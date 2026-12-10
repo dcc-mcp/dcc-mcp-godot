@@ -46,6 +46,7 @@ def _wait_for_ready(mcp_url: str) -> dict[str, object]:
         time.sleep(0.1)
     raise RuntimeError(f"backend not ready: {report!r}")
 
+
 # A loopback bridge connection is not a ready backend: the adapter publishes
 # these execution bits from its own monitor, and tools that need the host
 # execution bridge are refused with -32002 until all bits are set. Wait for the
@@ -324,6 +325,9 @@ func prepare(arguments: Dictionary) -> Dictionary:
         inventory()
         call("load_skill", {"skill_names": list(REQUIRED_SKILLS)})
         inventory()
+        # The connection deadline also covered readiness; restart it so a
+        # healthy editor is not rejected on the first idle sample.
+        deadline = time.monotonic() + 90
         previous = None
         while True:
             sample = call(

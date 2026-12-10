@@ -186,10 +186,13 @@ def test_path_has_symlink_detects_leaf_and_ancestor_links(tmp_path: Path) -> Non
 
     assert not write_confinement.path_has_symlink(project / "real.gd", project)
     assert write_confinement.path_has_symlink(project / "absent.gd", project) is False
-    if _link(str(outside), project / "linked"):
-        assert write_confinement.path_has_symlink(project / "linked" / "file.gd", project)
-    if _link(str(outside / "file.gd"), project / "leaf_link.gd"):
-        assert write_confinement.path_has_symlink(project / "leaf_link.gd", project)
+    # Skip rather than silently pass: if links cannot be created the positive
+    # assertions never run, so an always-False detector would look correct.
+    if not _link(str(outside), project / "linked"):
+        pytest.skip("symlink creation is not permitted")
+    assert write_confinement.path_has_symlink(project / "linked" / "file.gd", project)
+    assert _link(str(outside / "file.gd"), project / "leaf_link.gd")
+    assert write_confinement.path_has_symlink(project / "leaf_link.gd", project)
 
 
 def test_host_rejects_symlink_traversal() -> None:

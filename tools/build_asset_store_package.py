@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
+import json
+import os
 import re
 import sys
 import zipfile
@@ -41,11 +44,31 @@ def iter_files(addon_root: Path) -> list[Path]:
     )
 
 
+def _addon_manifest_document(addon_root: Path) -> dict:
+    """Build a checksum manifest for the exact bytes shipped in the archive.
+
+    The in-editor verifier and the standalone install flow fail closed when a
+    release addon has no manifest, so the ZIP must carry one. Load the stdlib
+    manifest module by path (the builder runs from tools/, not as a package)
+    and reuse its exact algorithm with the wheel build hook.
+    """
+    module_path = ROOT / "src" / "dcc_mcp_godot" / "addon_manifest.py"
+    spec = importlib.util.spec_from_file_location("_store_addon_manifest", module_path)
+    if spec is None or spec.loader is None:  # pragma: no cover - defensive
+        raise RuntimeError("Unable to load the addon manifest module")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    key = os.environ.get("DCC_MCP_ADDON_SIGNING_KEY")
+    return module.build_manifest(addon_root, signing_key=key.encode("utf-8") if key else None)
+
+
 def build_package(addon_root: Path, output: Path) -> tuple[str, int, str]:
     """Create a reproducible addon archive plus its SHA-256 sidecar.
 
     Returns the archive name, file count and digest. The sidecar is named
     ``<output>.sha256`` so consumers can validate the exact bytes downloaded.
+    A build-time checksum manifest is included so in-editor verification works
+    for manual ZIP installs too.
     """
     addon_root = addon_root.resolve()
     output = output.resolve()
@@ -57,6 +80,9 @@ def build_package(addon_root: Path, output: Path) -> tuple[str, int, str]:
     if not files:
         raise ValueError(f"Addon root is empty: {addon_root}")
 
+    document = _addon_manifest_document(addon_root)
+    manifest_bytes = (json.dumps(document, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in files:
@@ -66,12 +92,17 @@ def build_package(addon_root: Path, output: Path) -> tuple[str, int, str]:
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             archive.writestr(info, path.read_bytes())
+        info = zipfile.ZipInfo(ARCHIVE_PREFIX + ".dcc-mcp-manifest.json", date_time=FIXED_TIMESTAMP)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 3
+        info.external_attr = 0o100644 << 16
+        archive.writestr(info, manifest_bytes)
 
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     output.with_name(output.name + ".sha256").write_text(
         f"{digest}  {output.name}\n", encoding="ascii"
     )
-    return output.name, len(files), digest
+    return output.name, len(files) + 1, digest
 
 
 def parse_args() -> argparse.Namespace:

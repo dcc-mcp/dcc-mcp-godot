@@ -169,3 +169,22 @@ def test_signature_verified_requires_a_successful_hmac(addon_dir: Path, monkeypa
     report = addon_manifest.verify_manifest(addon_dir, document, require_signature=True)
     assert report["signature_verified"] is True
     assert report["ok"] is True
+
+
+def test_non_ascii_digest_and_signature_are_reported_not_raised(tmp_path) -> None:
+    """Malformed hex must yield a structured failure, not a traceback."""
+    from dcc_mcp_godot import addon_manifest
+
+    (tmp_path / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    clean = addon_manifest.build_manifest(tmp_path)
+
+    bad_digest = dict(clean)
+    bad_digest["files"] = {"plugin.cfg": f"{addon_manifest._ALGORITHM}:é"}
+    report = addon_manifest.verify_manifest(tmp_path, bad_digest)
+    assert report["ok"] is False
+    assert "invalid_digest:plugin.cfg" in report["problems"]
+
+    signed = dict(clean)
+    signed["signed"] = True
+    signed["signature"] = "é" * 64
+    assert addon_manifest.signature_is_valid(signed, b"a-key") is False

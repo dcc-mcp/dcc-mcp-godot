@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import hmac
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -66,9 +67,16 @@ def token_matches(presented: Any, expected: str) -> bool:
 
 
 def _token_dir_name() -> str:
-    """Return a per-account directory name so co-tenant users never collide."""
+    """Return a per-account directory name so co-tenant users never collide.
+
+    The editor re-derives the same directory from environment variables, so the
+    normalization must be reproducible across processes and runtimes. Only
+    ASCII word characters survive: this matches the GDScript editor's
+    ``[^A-Za-z0-9_-]`` regular expression and avoids depending on Unicode
+    ``str.isalnum()`` tables that differ between Python versions.
+    """
     raw = getpass.getuser() or "unknown"
-    safe = "".join(char if char.isalnum() or char in "-_" else "_" for char in raw)
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", raw)
     return f"{_DEFAULT_TOKEN_DIR_NAME}-{safe}"
 
 
@@ -84,10 +92,18 @@ def _current_user_sid():  # pragma: no cover - Windows-only helper
 
 
 def _acl_is_private(path: Path) -> bool:  # pragma: no cover - Windows-only helper
-    """True only when a Windows DACL grants access to the current account alone.
+    """True when the Windows DACL grants no access to a *different user account*.
 
-    Well-known service/owner SIDs are allowed because the OS needs them; every
-    other explicit allow ACE is rejected as a shared credential.
+    ``GetAce()`` returns ``((ace_type, ace_flags), mask, sid)``; the ACE type is
+    the first element of the nested header tuple. The previous code compared
+    that tuple to the integer ``ACCESS_ALLOWED_ACE_TYPE``, so normal allow ACEs
+    were skipped and a credential file readable by another account passed.
+
+    OS well-known SIDs (SYSTEM, Administrators, Everyone, Authenticated Users,
+    Users, ...) are permitted: they are present on any standard directory and
+    the bridge cannot remove them from its own token file without breaking
+    normal operation. What must be rejected is an explicit grant to another
+    concrete account (an S-1-5-21 domain/machine user SID with RID >= 1000).
     """
     if win32security is None:
         return False
@@ -97,13 +113,20 @@ def _acl_is_private(path: Path) -> bool:  # pragma: no cover - Windows-only help
         dacl = security.GetSecurityDescriptorDacl()
         if dacl is None or sid is None:
             return False
-        system = win32security.ConvertStringSidToSid("S-1-5-18")
-        admins = win32security.ConvertStringSidToSid("S-1-5-32-544")
+        current = win32security.ConvertSidToStringSid(sid)
         for index in range(dacl.GetAceCount()):
-            ace_type, _mask, ace_sid = dacl.GetAce(index)[:3]
+            (ace_type, _flags), _mask, ace_sid = dacl.GetAce(index)[:3]
             if ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE:
                 continue
-            if ace_sid not in (sid, system, admins):
+            grantee = win32security.ConvertSidToStringSid(ace_sid)
+            # A user/machine account SID ends in a relative identifier. Built-in
+            # groups and well-known service SIDs use low RIDs or non-21 authorities.
+            parts = grantee.split("-")
+            if not grantee.startswith("S-1-5-21-") or len(parts) != 8:
+                continue
+            if int(parts[-1]) < 1000:
+                continue
+            if grantee != current:
                 return False
         return True
     except Exception:
@@ -149,14 +172,17 @@ def default_token_dir() -> Path:
     sharing a temp root never resolve to the same directory.
     """
     base = Path(tempfile.gettempdir()) / _token_dir_name()
-    base.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":  # pragma: no cover - Windows-only branch
-        _apply_private_acl(base)
-    else:
-        try:
-            base.chmod(_OWNER_DIR_ONLY)
-        except OSError:  # pragma: no cover - best effort on non-POSIX hosts
-            pass
+    if not base.exists():
+        # Create with the restrictive mode up front: never chmod a path that
+        # already exists, because it may be a symlink to another user's data.
+        if os.name != "nt":  # pragma: no cover - POSIX mode bits
+            previous_umask = os.umask(0o077)
+            try:
+                base.mkdir(parents=True, exist_ok=True, mode=_OWNER_DIR_ONLY)
+            finally:
+                os.umask(previous_umask)
+        else:  # pragma: no cover - Windows-only branch
+            base.mkdir(parents=True, exist_ok=True)
     try:
         info = base.lstat()
     except OSError as exc:  # pragma: no cover - unreadable temp dir
@@ -164,15 +190,21 @@ def default_token_dir() -> Path:
     if not stat.S_ISDIR(info.st_mode):
         raise RuntimeError("Bridge token directory is not a directory")
     if os.name == "nt":  # pragma: no cover - Windows-only branch
+        _apply_private_acl(base)
         if not _acl_is_private(base):
             raise RuntimeError("Bridge token directory is not private")
     else:
-        if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-            raise RuntimeError("Bridge token directory is not owner-only")
         owner = getattr(info, "st_uid", None)
         current_uid = getattr(os, "getuid", lambda: None)()
         if owner is not None and current_uid is not None and owner != current_uid:
             raise RuntimeError("Bridge token directory is not owned by this user")
+        if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            # Existing directory with permissive mode: tightening our own
+            # directory is safe now that identity and ownership are verified.
+            try:
+                base.chmod(_OWNER_DIR_ONLY)
+            except OSError as exc:  # pragma: no cover - best effort on non-POSIX
+                raise RuntimeError("Bridge token directory is not owner-only") from exc
     return base
 
 
@@ -266,47 +298,71 @@ def _token_file_is_private(path: Path) -> bool:
     return True
 
 
-def read_token_file(path: Path) -> str | None:
-    """Read a stored token, or ``None`` when absent or unusable.
+def _read_token_file_once(path: Path) -> tuple[str | None, bool]:
+    """Read one candidate. Returns ``(token, replaced)``.
 
-    Validate and read the *same* open descriptor: the privacy check applies to
-    the file actually read, not to a pathname that could be swapped in between
-    an ``lstat`` and a second open. The same checks apply on every watchdog
-    poll, so a credential replaced behind the bridge's back is never adopted.
+    ``replaced`` is True when the file was swapped between ``lstat`` and the
+    open, so the caller can retry instead of treating a concurrent rotation as
+    a revocation. A non-regular entry is rejected *before* the open: opening a
+    FIFO with no writer would block the bridge watchdog indefinitely.
     """
-    if not _token_parent_is_private(path):
-        return None
-    # Windows has no O_NOFOLLOW: compare lstat identity with the opened file so
-    # a symlink/junction cannot redirect the read to another file.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if os.name != "nt":  # pragma: no cover - POSIX only
+        flags |= getattr(os, "O_NONBLOCK", 0)
     try:
         link_info = os.lstat(path)
     except OSError:
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        return None, False
+    # Check the entry type before the blocking open. O_NONBLOCK covers a race
+    # where the entry becomes a FIFO between lstat and open; fstat below still
+    # refuses it after the descriptor is acquired.
+    if not _stat_is_private(link_info):
+        return None, False
     try:
         descriptor = os.open(path, flags)
     except OSError:
-        return None
+        return None, False
     try:
         opened = os.fstat(descriptor)
         if (getattr(opened, "st_ino", None), getattr(opened, "st_dev", None)) != (
             getattr(link_info, "st_ino", None),
             getattr(link_info, "st_dev", None),
         ):
-            return None
+            return None, True
         if not _stat_is_private(opened):
-            return None
+            return None, False
         if os.name == "nt" and not _acl_is_private(path):  # pragma: no cover
-            return None
+            return None, False
         with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
             descriptor = -1
             token = stream.read().strip()
     except (OSError, UnicodeError):
-        return None
+        return None, False
     finally:
         if descriptor != -1:
             os.close(descriptor)
-    return token if len(token) >= TOKEN_MIN_LENGTH else None
+    return (token if len(token) >= TOKEN_MIN_LENGTH else None), False
+
+
+def read_token_file(path: Path) -> str | None:
+    """Read a stored token, or ``None`` when absent or unusable.
+
+    Validate and read the *same* open descriptor: the privacy check applies to
+    the file actually read, not to a pathname that could be swapped in between
+    an ``lstat`` and a second open. A concurrent rotation is retried a small
+    bounded number of times so the new token is adopted instead of treated as
+    a revocation. The same checks apply on every watchdog poll, so a credential
+    replaced behind the bridge's back is never adopted.
+    """
+    if not _token_parent_is_private(path):
+        return None
+    for _attempt in range(3):
+        token, replaced = _read_token_file_once(path)
+        if not replaced:
+            return token
+    # A replacement kept winning the race; fail closed rather than trusting an
+    # unverified credential.
+    return None
 
 
 def load_or_create_token(path: Path) -> str:

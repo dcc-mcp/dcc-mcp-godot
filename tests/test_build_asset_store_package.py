@@ -1,6 +1,7 @@
 """The standalone addon archive is reproducible and store-ready."""
 
 import hashlib
+import json
 import zipfile
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def test_build_package_produces_store_layout_and_sha256_sidecar(tmp_path: Path):
     name, count, digest = builder.build_package(addon, output)
 
     assert name == "dcc-mcp-godot-1.2.3.zip"
-    assert count == 3
+    assert count == 4  # three source files plus the generated integrity manifest
     assert digest == hashlib.sha256(output.read_bytes()).hexdigest()
     with zipfile.ZipFile(output) as archive:
         names = archive.namelist()
@@ -50,10 +51,13 @@ def test_build_package_produces_store_layout_and_sha256_sidecar(tmp_path: Path):
             "addons/dcc_mcp_godot/plugin.cfg",
             "addons/dcc_mcp_godot/plugin.gd",
             "addons/dcc_mcp_godot/templates/demo.tscn",
+            "addons/dcc_mcp_godot/.dcc-mcp-manifest.json",
         ]
         assert archive.read("addons/dcc_mcp_godot/plugin.gd").decode().strip() == (
             "extends EditorPlugin"
         )
+        manifest = json.loads(archive.read("addons/dcc_mcp_godot/.dcc-mcp-manifest.json"))
+        assert manifest["files"]["plugin.gd"].startswith("sha256:")
     sidecar = output.with_name(output.name + ".sha256")
     assert sidecar.read_text(encoding="ascii") == f"{digest}  {output.name}\n"
 

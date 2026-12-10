@@ -720,6 +720,26 @@ class GodotDccBridge(DccBridge):
         if pending is not None and not pending.done():
             pending.set_exception(exc)
 
+    def _ensure_token_watchdog(self) -> None:
+        """Start token-file polling when the credential becomes file-backed.
+
+        A bridge started with authentication disabled has no watchdog. An
+        in-process rotation installs a file-backed credential later; without
+        this transition an external revocation would never drop an idle peer.
+        """
+        if self._token_file is None:
+            return
+        watchdog = self._token_watchdog
+        if watchdog is not None and not watchdog.done():
+            return
+        shutdown_event = self._shutdown_event
+        if shutdown_event is None:
+            return
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+        self._token_watchdog = loop.create_task(self._token_file_watchdog(shutdown_event))
+
     async def _token_file_watchdog(self, shutdown_event: asyncio.Event) -> None:
         """Poll the shared token file so cross-process changes drop idle peers.
 
@@ -769,10 +789,7 @@ class GodotDccBridge(DccBridge):
                 self._ws_server = server
                 self._server_ready.set()
                 logger.debug("Godot DccBridge listening on %s", self.endpoint)
-                if self._token_file is not None:
-                    self._token_watchdog = asyncio.create_task(
-                        self._token_file_watchdog(shutdown_event)
-                    )
+                self._ensure_token_watchdog()
                 await shutdown_event.wait()
         finally:
             watchdog = self._token_watchdog
@@ -809,8 +826,10 @@ def get_bridge() -> DccBridge:
                 # Publish the exact path so an editor launched as a child process
                 # reads the same file without re-deriving a platform temp dir.
                 os.environ[TOKEN_FILE_ENV] = str(token_file)
-            elif configured:
-                token = configured
+            elif configured.strip():
+                # The editor uses the raw explicit value after stripping it;
+                # use the same normalization here so both processes agree.
+                token = configured.strip()
                 # The credential lives in the environment, not the token file.
                 # Rotate/revoke must refuse rather than report success while this
                 # active credential stays valid.
@@ -871,6 +890,7 @@ def rotate_bridge_token(path: Path | None = None) -> str:
     if isinstance(running, GodotDccBridge):
         running._token_file = target
         running.set_auth_token(token)
+        running._ensure_token_watchdog()
     return token
 
 

@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from . import addon_manifest, bridge, install, install_project, server, unattended
-from .bridge_auth import default_token_file
+from .bridge_auth import BridgeAuthError, default_token_file
 from .domain_policy import ENV_EXCLUDE_DOMAINS, parse_domains
 
 LIFECYCLE_VERBS = {"install", "status", "verify", "uninstall", "upgrade", "adopt"}
@@ -89,6 +89,11 @@ def _security_main(verb: str, rest: list[str]) -> int:
             # env token this process cannot see; the guard rejects that case.
             print(json.dumps({"status": "error", "reason": "explicit_token", "message": str(exc)}))
             return 2
+        except (BridgeAuthError, OSError, RuntimeError, ValueError) as exc:
+            # Credential-file policy (private directory, symlink target) and
+            # filesystem failures must be machine-readable, not a traceback.
+            print(json.dumps({"status": "error", "reason": "token_file", "message": str(exc)}))
+            return 1
         return 0
     if verb == "verify-addon":
         # ``addon_source`` belongs to install_project, not addon_manifest. Use

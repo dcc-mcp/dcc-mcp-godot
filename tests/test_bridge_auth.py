@@ -88,6 +88,9 @@ def test_non_ascii_token_is_compared_as_utf8_bytes() -> None:
 def test_rotate_changes_active_token(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(bridge, "_bridge", None)
     monkeypatch.delenv(bridge.TOKEN_ENV, raising=False)
+    # get_bridge() publishes the resolved path via TOKEN_FILE_ENV; this test's
+    # monkeypatch must own the variable so teardown restores it (or removes it).
+    monkeypatch.delenv(bridge.TOKEN_FILE_ENV, raising=False)
     monkeypatch.setattr(bridge, "default_token_file", lambda: tmp_path / "token")
     initial = generate_token()
     write_token_file(tmp_path / "token", initial)
@@ -106,6 +109,7 @@ def test_rotate_changes_active_token(tmp_path, monkeypatch) -> None:
 def test_revoke_refuses_all_connections_until_rotated(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(bridge, "_bridge", None)
     monkeypatch.delenv(bridge.TOKEN_ENV, raising=False)
+    monkeypatch.delenv(bridge.TOKEN_FILE_ENV, raising=False)
     monkeypatch.setattr(bridge, "default_token_file", lambda: tmp_path / "token")
     write_token_file(tmp_path / "token", generate_token())
     started = bridge.get_bridge()
@@ -145,6 +149,10 @@ def test_external_token_file_rotation_invalidates_live_bridge(tmp_path) -> None:
     port = _free_port()
     running = bridge.GodotDccBridge(host="127.0.0.1", port=port)
     running._token_file = path
+    # This test drives the sync manually; keep the watchdog from applying the
+    # rotation first, which would make sync_token_file() correctly return False
+    # because no change remains. Watchdog-only rotation has its own test.
+    running._token_poll_interval = 60.0
     running.set_auth_token(first)
     running.connect(wait_for_dcc=False)
 
@@ -501,3 +509,135 @@ def test_read_token_file_rejects_acl_without_current_user(monkeypatch, tmp_path)
     monkeypatch.setattr(bridge_auth, "_token_parent_is_private", lambda _p: True)
     monkeypatch.setattr(bridge_auth, "_acl_is_private", lambda _p: False)
     assert bridge_auth.read_token_file(path) is None
+
+
+def test_acl_is_private_decodes_getace_header(monkeypatch, tmp_path) -> None:
+    """GetAce returns ((type, flags), mask, sid); a shared grant must be refused."""
+    from dcc_mcp_godot import bridge_auth
+
+    class _FakeDacl:
+        def __init__(self, entries):
+            self.entries = entries
+
+        def GetAceCount(self):
+            return len(self.entries)
+
+        def GetAce(self, index):
+            return self.entries[index]
+
+    class _FakeSecurity:
+        def __init__(self, dacl):
+            self.dacl = dacl
+
+        def GetSecurityDescriptorDacl(self):
+            return self.dacl
+
+    fake = bridge_auth.win32security
+    if fake is None:
+        pytest.skip("pywin32 not installed")
+    current = fake.LookupAccountName(None, bridge_auth.getpass.getuser())[0]
+    other = fake.ConvertStringSidToSid("S-1-5-21-111-222-333-1001")
+    system = fake.ConvertStringSidToSid("S-1-5-18")
+    allow = fake.ACCESS_ALLOWED_ACE_TYPE
+
+    private = _FakeSecurity(
+        _FakeDacl([((allow, 0), 0x1F01FF, current), ((allow, 0), 0x1F01FF, system)])
+    )
+    shared = _FakeSecurity(
+        _FakeDacl([((allow, 0), 0x1F01FF, current), ((allow, 0), 0x1F01FF, other)])
+    )
+    monkeypatch.setattr(fake, "GetFileSecurity", lambda _p, _i: private)
+    assert bridge_auth._acl_is_private(tmp_path) is True
+    monkeypatch.setattr(fake, "GetFileSecurity", lambda _p, _i: shared)
+    assert bridge_auth._acl_is_private(tmp_path) is False
+
+
+def test_token_dir_name_matches_gdscript_normalization(monkeypatch) -> None:
+    """Python and the editor must derive the same per-account directory name."""
+    from dcc_mcp_godot import bridge_auth
+
+    monkeypatch.setattr(bridge_auth.getpass, "getuser", lambda: "René")
+    name = bridge_auth._token_dir_name()
+    # Non-ASCII letters are replaced with '_' just like [^A-Za-z0-9_-] in GDScript.
+    assert name == "dcc-mcp-godot-Ren_"
+    assert name.isascii()
+
+
+def test_read_token_file_rejects_fifo_without_opening(monkeypatch, tmp_path) -> None:
+    """A non-regular credential must be rejected before a blocking open."""
+    from dcc_mcp_godot import bridge_auth
+
+    if os.name == "nt":
+        pytest.skip("FIFO test is POSIX-only")
+    path = tmp_path / "bridge.token"
+    os.mkfifo(path)
+    monkeypatch.setattr(bridge_auth, "_token_parent_is_private", lambda _p: True)
+
+    def _forbid_open(*_args, **_kwargs):
+        raise AssertionError("blocking open on a non-regular credential")
+
+    monkeypatch.setattr(bridge_auth.os, "open", _forbid_open)
+    assert bridge_auth._read_token_file_once(path) == (None, False)
+
+
+def test_read_token_file_retries_after_concurrent_rotation(monkeypatch, tmp_path) -> None:
+    """A rotation landing between lstat and open must be retried, not revoked."""
+    from dcc_mcp_godot import bridge_auth
+
+    path = tmp_path / "bridge.token"
+    token = bridge_auth.generate_token()
+    bridge_auth.write_token_file(path, token)
+    monkeypatch.setattr(bridge_auth, "_token_parent_is_private", lambda _p: True)
+
+    real_read = bridge_auth._read_token_file_once
+    calls = {"n": 0}
+
+    def flaky(_path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None, True  # simulate a swap
+        return real_read(_path)
+
+    monkeypatch.setattr(bridge_auth, "_read_token_file_once", flaky)
+    assert bridge_auth.read_token_file(path) == token
+    assert calls["n"] == 2
+
+
+def test_read_token_file_fails_closed_when_rotation_never_settles(monkeypatch, tmp_path) -> None:
+    """A path that keeps swapping returns None instead of an unverified token."""
+    from dcc_mcp_godot import bridge_auth
+
+    monkeypatch.setattr(bridge_auth, "_token_parent_is_private", lambda _p: True)
+    monkeypatch.setattr(bridge_auth, "_read_token_file_once", lambda _p: (None, True))
+    assert bridge_auth.read_token_file(tmp_path / "bridge.token") is None
+
+
+def test_rotation_starts_watchdog_when_bridge_becomes_file_backed(tmp_path, monkeypatch) -> None:
+    """In-process rotation must start polling on a bridge that began disabled."""
+    port = _free_port()
+    running = bridge.GodotDccBridge(host="127.0.0.1", port=port)
+    # Started without a token file and without a watchdog (auth disabled).
+    assert running._token_file is None
+    assert running._token_watchdog is None
+
+    target = tmp_path / "token"
+    written = generate_token()
+
+    class _Loop:
+        def is_closed(self):
+            return False
+
+        def create_task(self, coro):
+            coro.close()  # avoid an un-awaited coroutine warning
+            return object()
+
+    running._loop = _Loop()
+    running._shutdown_event = asyncio.Event()
+    monkeypatch.setattr(bridge, "_bridge", running)
+    monkeypatch.setattr(bridge, "default_token_file", lambda: target)
+    monkeypatch.delenv(bridge.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(bridge, "generate_token", lambda: written)
+
+    bridge.rotate_bridge_token()
+    assert running._token_file == target
+    assert running._token_watchdog is not None

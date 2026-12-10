@@ -620,12 +620,20 @@ def stage_addon(
 
 
 def _merge_late_unowned_files(destination: Path, backup: Path) -> None:
+    from .addon_manifest import MANIFEST_NAME
+
     source = addon_source()
     packaged = {path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file()}
     _ensure_tree_safe(destination)
     _ensure_tree_safe(backup)
     for path in sorted(destination.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         if path.is_dir() or path.relative_to(destination).as_posix() in packaged:
+            continue
+        # The integrity manifest is installer-generated, not a user file. The
+        # staged copy may be minted from a dev tree and absent from addon_source;
+        # moving it over the backup would pair old scripts with a new manifest
+        # and fail validation with owned_file_tampered after rollback.
+        if path.name == MANIFEST_NAME:
             continue
         relative = path.relative_to(destination)
         target = backup / relative

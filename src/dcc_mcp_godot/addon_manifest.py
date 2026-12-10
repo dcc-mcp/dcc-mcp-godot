@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,10 @@ def signature_is_valid(document: dict[str, Any], key: bytes | None) -> bool:
     signature = document.get(_SIGNATURE_FIELD)
     if not isinstance(signature, str) or len(signature) != 64 or key is None:
         return False
+    # compare_digest raises TypeError on non-ASCII str. Validate the hex form
+    # first so a malformed manifest yields False, not a traceback.
+    if not re.fullmatch(r"[0-9a-f]{64}", signature):
+        return False
     return hmac.compare_digest(signature, _signature(_canonical(document), key))
 
 
@@ -174,10 +179,17 @@ def verify_manifest(
             problems.append(f"unexpected:{name}")
             continue
         expected = declared[name]
-        if not isinstance(expected, str) or not expected.startswith(f"{_ALGORITHM}:"):
+        prefix = f"{_ALGORITHM}:"
+        # Validate the digest's hex shape before compare_digest: a non-ASCII
+        # value would otherwise raise TypeError and break the JSON report.
+        if (
+            not isinstance(expected, str)
+            or not expected.startswith(prefix)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected[len(prefix) :])
+        ):
             problems.append(f"invalid_digest:{name}")
             continue
-        actual = f"{_ALGORITHM}:{_digest(current[name].read_bytes())}"
+        actual = f"{prefix}{_digest(current[name].read_bytes())}"
         if not hmac.compare_digest(actual, expected):
             problems.append(f"digest_mismatch:{name}")
         else:

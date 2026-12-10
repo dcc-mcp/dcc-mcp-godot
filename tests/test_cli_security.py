@@ -99,3 +99,20 @@ def test_rotate_token_refuses_explicit_env_token(capsys, monkeypatch) -> None:
     assert code == 2
     assert payload["status"] == "error"
     assert payload["reason"] == "explicit_token"
+
+
+def test_rotate_token_reports_policy_failure_as_json(capsys, monkeypatch, tmp_path) -> None:
+    """Credential-file policy failures must be JSON, not a traceback."""
+    monkeypatch.setattr(cli, "default_token_file", lambda: tmp_path / "token")
+
+    def _raise(_path=None):
+        from dcc_mcp_godot.bridge_auth import BridgeAuthError
+
+        raise BridgeAuthError("bridge token directory is not private")
+
+    monkeypatch.setattr(cli.bridge, "rotate_bridge_token", _raise)
+    code = cli.main(["rotate-token"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["status"] == "error"
+    assert payload["reason"] == "token_file"

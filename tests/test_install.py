@@ -567,6 +567,10 @@ def test_release_install_refuses_to_regenerate_a_missing_or_invalid_manifest(
     """
     from dcc_mcp_godot import addon_manifest, install_project
 
+    # This fixture builds an unsigned manifest; a configured signing key would
+    # make the verification under test fail for an unrelated reason.
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
     (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
     destination = tmp_path / "addons" / "dcc_mcp_godot"
     destination.mkdir(parents=True)
@@ -613,6 +617,8 @@ def test_receipt_records_shipped_manifest_once(tmp_path: Path, monkeypatch) -> N
     """
     from dcc_mcp_godot import addon_manifest, install_project
 
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
     project = tmp_path / "project"
     project.mkdir()
     (project / "project.godot").write_text("[application]\n", encoding="utf-8")
@@ -652,6 +658,8 @@ def test_receipt_records_shipped_manifest_once(tmp_path: Path, monkeypatch) -> N
 def test_unowned_files_survive_a_release_upgrade(tmp_path: Path, monkeypatch) -> None:
     """An upgrade preserves unowned files and still verifies the release manifest."""
     from dcc_mcp_godot import addon_manifest, install_project
+
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
 
     project = tmp_path / "project"
     project.mkdir()

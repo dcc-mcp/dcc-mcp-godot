@@ -4238,7 +4238,7 @@ func _validated_path(raw_path, extensions: Array, for_write: bool = true) -> Dic
 	# can point at any host path, and FileAccess follows it. Reject every path
 	# with a symlink component, including ancestors of not-yet-created files.
 	if _path_contains_symlink(path):
-		return {"error": "Path crosses a symlink and is not confined to the project"}
+		return {"error": "Path must not traverse a symbolic link out of the project"}
 	return {"path": path}
 
 
@@ -4264,7 +4264,7 @@ func _validated_directory(raw_path: String) -> Dictionary:
 	if not path.begins_with("res://") or ".." in path:
 		return {"error": "Directory must be below res:// without '..'"}
 	if _path_contains_symlink(path):
-		return {"error": "Directory crosses a symlink and is not confined to the project"}
+		return {"error": "Directory must not traverse a symbolic link out of the project"}
 	var directory := DirAccess.open(path)
 	if directory == null: return {"error": "Directory not found: %s" % path}
 	# `res://` is the project root, not a trailing slash to strip. Trimming it
