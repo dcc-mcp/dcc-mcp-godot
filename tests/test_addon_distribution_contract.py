@@ -37,3 +37,21 @@ def test_manual_install_docs_cover_receipt_validity_and_telemetry():
     assert "sha256" in guide.lower()
     assert "receipt-owned" in guide
     assert "DCC_MCP_DISABLE_TELEMETRY" in guide
+
+
+def test_manual_install_docs_match_byte_identical_adoption():
+    """Docs must not tell users to open Godot or enable the plugin before adopt.
+
+    Godot 4.4+ generates ``.gd.uid`` sidecars for ``class_name`` scripts, which
+    the byte-identical verifier rejects; docs must describe the editor-closed
+    path and make clear that adopt enables the plugin itself.
+    """
+    guide = (ROOT / "install.md").read_text(encoding="utf-8")
+    manual = guide.split("## Manual install from a release archive", 1)[1].split(
+        "## Status and repair", 1
+    )[0]
+    assert "Close the Godot editor" in manual
+    assert "Do not open the project between extraction and adoption" in manual
+    assert ".gd.uid" in manual
+    assert "enables the plugin" in manual
+    assert "you do not need to enable the plugin" in manual

@@ -194,3 +194,130 @@ def test_adopt_rolls_back_new_receipt_after_readback_failure_and_allows_retry(
     assert code == 50
     assert payload["install_state"] == "installed"
     assert receipt.is_file()
+
+
+def test_verify_returns_exact_byte_digests(tmp_path: Path):
+    """The verifier hands the receipt writer the digest of the bytes it checked."""
+    import hashlib
+
+    destination = _copy_addon(tmp_path)
+    result = adopt_module.verify_copied_addon(destination)
+    digests = result["digests"]
+    assert digests
+    for relative in result["matched_files"]:
+        assert (
+            digests[relative] == hashlib.sha256((destination / relative).read_bytes()).hexdigest()
+        )
+
+
+def test_adopt_receipt_is_bound_to_verified_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A file changed between verification and receipt commit fails closed."""
+    import hashlib
+
+    (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
+    destination = _copy_addon(tmp_path)
+    tampered = b"tampered by a concurrent writer\n"
+    real_write_receipt = adopt_module.install_project.write_receipt
+
+    def mutate_before_commit(*args, **kwargs):
+        # The tree has already passed verification; a concurrent edit now
+        # changes plugin.gd before write_receipt hashes it. The recorded digest
+        # must reject the changed bytes instead of accepting them as valid.
+        (destination / "plugin.gd").write_bytes(tampered)
+        return real_write_receipt(*args, **kwargs)
+
+    monkeypatch.setattr(adopt_module.install_project, "write_receipt", mutate_before_commit)
+    with pytest.raises(ReceiptError, match="owned_file_changed_since_verify"):
+        adopt_module.adopt_copied_addon(
+            tmp_path,
+            destination,
+            plugin_config_action="preexisting",
+            godot={"path": "godot4", "version": "4.4.1"},
+            python=Path("python"),
+        )
+
+    assert (destination / "plugin.gd").read_bytes() == tampered
+    assert (
+        hashlib.sha256(tampered).hexdigest()
+        != hashlib.sha256((addon_source() / "plugin.gd").read_bytes()).hexdigest()
+    )
+    assert not (tmp_path / ".dcc-mcp" / "receipts" / "godot.json").exists()
+
+
+def test_verify_rejects_symlinked_addon_root_before_resolving(tmp_path: Path):
+    """A symlinked addon root fails closed even though its target is a valid copy."""
+    external = tmp_path / "external_addon"
+    shutil.copytree(addon_source(), external)
+    addons = tmp_path / "addons"
+    addons.mkdir()
+    (addons / "dcc_mcp_godot").symlink_to(external, target_is_directory=True)
+
+    with pytest.raises(ReceiptError, match="destination_path_linked"):
+        adopt_module.verify_copied_addon(addons / "dcc_mcp_godot", project=tmp_path)
+
+
+def test_adopt_cli_rejects_symlinked_addon_root_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """The CLI adopt path surfaces a linked addon as a fail-closed verification error."""
+    (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
+    external = tmp_path / "external_addon"
+    shutil.copytree(addon_source(), external)
+    addons = tmp_path / "addons"
+    addons.mkdir()
+    (addons / "dcc_mcp_godot").symlink_to(external, target_is_directory=True)
+
+    code = install_module.main(["adopt", str(tmp_path), "--dry-run", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 30
+    assert payload["verify"]["failure_reason"] == "destination_path_linked"
+    assert not (tmp_path / ".dcc-mcp" / "receipts" / "godot.json").exists()
+
+
+def test_adopt_rollback_preserves_a_concurrently_replaced_receipt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """Identity-bound rollback must not delete a receipt written by someone else."""
+    (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
+    _copy_addon(tmp_path)
+    receipt = tmp_path / ".dcc-mcp" / "receipts" / "godot.json"
+    foreign_bytes = b'{"receipt_type": "foreign-owner"}\n'
+
+    real_inspect = install_module._inspect_install
+    replaced = {"done": False}
+
+    def fail_after_receipt_with_foreign_writer(project: Path):
+        state = real_inspect(project)
+        if state["receipt"] is not None and not replaced["done"]:
+            replaced["done"] = True
+            # A concurrent writer replaces our receipt just before rollback.
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            receipt.write_bytes(foreign_bytes)
+            state["install_state"] = "partial"
+        return state
+
+    monkeypatch.setattr(install_module, "_inspect_install", fail_after_receipt_with_foreign_writer)
+
+    code = install_module.main(["adopt", str(tmp_path), "--yes", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 30
+    assert payload["status"] == "failed"
+    assert payload["steps"][1]["rollback"] == "incomplete"
+    assert receipt.read_bytes() == foreign_bytes
+
+
+def test_remove_receipt_if_unchanged_rejects_changed_content(tmp_path: Path):
+    """The receipt-removal helper refuses to delete a changed receipt."""
+    from dcc_mcp_godot.install_project import remove_receipt_if_unchanged
+
+    receipt = tmp_path / ".dcc-mcp" / "receipts" / "godot.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_bytes(b'{"owner": "us"}\n')
+    with pytest.raises(ReceiptError, match="receipt_changed"):
+        remove_receipt_if_unchanged(tmp_path, b'{"owner": "someone-else"}\n')
+    assert receipt.exists()
+
+    remove_receipt_if_unchanged(tmp_path, b'{"owner": "us"}\n')
+    assert not receipt.exists()

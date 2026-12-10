@@ -73,9 +73,11 @@ yet available.
 1. Download the archive from the GitHub Release's Assets section. Verify it
    against the sidecar, for example
    `sha256sum -c dcc-mcp-godot-<version>.zip.sha256`.
-2. Extract it into the project so the tree lands at
-   `<project>/addons/dcc_mcp_godot` (the ZIP root already contains `addons/`).
-   Enable **DCC-MCP Godot** under **Project Settings > Plugins**.
+2. Close the Godot editor, then extract the archive into the project so the tree
+   lands at `<project>/addons/dcc_mcp_godot` (the ZIP root already contains
+   `addons/`). Do not open the project between extraction and adoption: opening
+   it makes Godot 4.4+ generate `.gd.uid` sidecars for `class_name` scripts such
+   as `mcp_test_suite.gd`, and `adopt` accepts only a byte-identical copy.
 3. Adopt the copied addon into the receipt-owned lifecycle, then start the
    adapter and verify:
 
@@ -87,9 +89,11 @@ yet available.
    ```
 
 `adopt` never writes addon files. It accepts only a complete, byte-identical
-copy of the addon shipped by this adapter version, then enables the plugin and
-writes the same SHA-256-backed receipt as `install`. A missing file, an extra
-file, a modified file, or an invalid existing receipt fails closed. After
+copy of the addon shipped by this adapter version, then enables the plugin
+itself (via the `[editor_plugins]` entry in `project.godot`) and writes the same
+SHA-256-backed receipt as `install`; you do not need to enable the plugin under
+**Project Settings > Plugins** first. A missing file, an extra file, a modified
+file, or an invalid existing receipt fails closed. After
 adoption the install is indistinguishable from a CLI install for `status`,
 `upgrade`, `uninstall` and `verify`; exit 50 is expected until the editor has
 restarted and a live bridge responds. Without adoption, a copied addon has no

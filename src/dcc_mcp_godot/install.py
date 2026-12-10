@@ -69,6 +69,9 @@ from .install_project import (
     remove_empty_owned_directories as _remove_empty_owned_directories,
 )
 from .install_project import (
+    remove_receipt_if_unchanged as _remove_receipt_if_unchanged,
+)
+from .install_project import (
     rollback_addon as _rollback_addon,
 )
 from .install_project import (
@@ -1438,7 +1441,7 @@ def _run_adopt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     try:
         _read_project_settings(project / "project.godot")
-        _adopt.verify_copied_addon(destination)
+        _adopt.verify_copied_addon(destination, project=project)
     except (OSError, ValueError) as exc:
         code = exc.code if isinstance(exc, ReceiptError) else "adopt_failed"
         result.update(status="failed", install_state=state["install_state"])
@@ -1483,6 +1486,7 @@ def _run_adopt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             pass
     config_backup: Path | None = None
     applied_snapshot: dict[str, Any] | None = None
+    adopted_receipt_bytes: bytes | None = None
     try:
         if updated_config != original_config:
             config_backup = _stage_config_backup(project_file, original_config, updated_config)
@@ -1496,6 +1500,7 @@ def _run_adopt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             godot=godot,
             python=args.python,
         )
+        adopted_receipt_bytes = _read_regular_bytes(receipt, "receipt_not_regular")
         installed = _inspect_install(project)
         if installed["install_state"] != "installed" or installed["receipt"] is None:
             raise ReceiptError("install_readback_failed")
@@ -1510,14 +1515,17 @@ def _run_adopt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             except BaseException as rollback_exc:
                 rollback_errors.append(type(rollback_exc).__name__)
                 rollback_locked = rollback_locked or isinstance(rollback_exc, PermissionError)
-        # No receipt existed on entry (checked above), so the receipt at this
-        # path can only be the one this adopt attempt created. Remove it so a
-        # normal retry is not blocked by ownership_conflict.
-        try:
-            _receipt_path(project).unlink(missing_ok=True)
-        except BaseException as rollback_exc:
-            rollback_errors.append(type(rollback_exc).__name__)
-            rollback_locked = rollback_locked or isinstance(rollback_exc, PermissionError)
+        # No receipt existed on entry (checked above). Remove the receipt only
+        # if it still matches the exact bytes this attempt wrote, so a
+        # concurrent writer's receipt is never deleted. When no bytes were
+        # captured the failure happened before our commit and there is nothing
+        # of ours to remove.
+        if adopted_receipt_bytes is not None:
+            try:
+                _remove_receipt_if_unchanged(project, adopted_receipt_bytes)
+            except BaseException as rollback_exc:
+                rollback_errors.append(type(rollback_exc).__name__)
+                rollback_locked = rollback_locked or isinstance(rollback_exc, PermissionError)
         result.update(
             status="requires_restart" if rollback_locked else "failed",
             install_state=state["install_state"],
