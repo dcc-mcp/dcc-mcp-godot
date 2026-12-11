@@ -230,3 +230,23 @@ def test_integrity_traversal_includes_hidden_entries() -> None:
     body = source[start : source.index("func _get_export_info(", start)]
     assert "directory.set_include_hidden(true)" in body
     assert "directory.list_dir_begin()" in body
+
+
+def test_move_and_rename_check_source_path_confinement() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    move = source[
+        source.index("func _move_project_file(") : source.index("func _reimport_project_file(")
+    ]
+    source_check = move.index("_write_is_confined(source_checked.path)")
+    rename = move.index("DirAccess.rename_absolute(")
+    assert source_check < rename
+
+
+def test_visual_shader_saves_use_write_confined_path() -> None:
+    source = CAPABILITIES.read_text(encoding="utf-8")
+    for func_name in ("_visual_shader_add_node", "_visual_shader_connect"):
+        start = source.index("func %s(" % func_name)
+        end = source.index("\nfunc ", start + 1)
+        body = source[start:end]
+        assert "_validated_path(" in body
+        assert "ResourceSaver.save(shader, checked.path)" in body

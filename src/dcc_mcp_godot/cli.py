@@ -63,6 +63,10 @@ def _run_serve(arguments: Sequence[str]) -> int:
 def _security_main(verb: str, rest: list[str]) -> int:
     """Handle the security-maintenance subcommands with machine-readable output."""
     if verb in {"rotate-token", "revoke-token"}:
+        # Parse before touching the credential file: --help must not rotate or
+        # revoke, and unknown arguments must fail instead of being ignored.
+        parser = argparse.ArgumentParser(prog=f"dcc-mcp-godot {verb}")
+        parser.parse_args(rest)
         try:
             if verb == "rotate-token":
                 import hashlib

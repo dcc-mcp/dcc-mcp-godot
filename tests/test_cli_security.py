@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+
+import pytest
 
 from dcc_mcp_godot import cli
 
@@ -116,3 +119,39 @@ def test_rotate_token_reports_policy_failure_as_json(capsys, monkeypatch, tmp_pa
     assert code == 1
     assert payload["status"] == "error"
     assert payload["reason"] == "token_file"
+
+
+def test_revoke_token_help_does_not_delete_credential(capsys, monkeypatch, tmp_path) -> None:
+    """--help must be parsed before any credential-changing side effect."""
+
+    called = []
+    monkeypatch.setattr(cli.bridge, "revoke_bridge_token", lambda: called.append(True) or True)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["revoke-token", "--help"])
+    assert exc.value.code == 0
+    assert called == []
+    assert "usage" in capsys.readouterr().out.lower()
+
+
+def test_verify_addon_rejects_unreadable_declared_file(capsys, monkeypatch, tmp_path) -> None:
+    """An unreadable declared file must be a JSON failure, not a traceback."""
+    from dcc_mcp_godot import addon_manifest
+
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    (addon / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    doc = addon_manifest.build_manifest(addon)
+    (addon / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(doc, sort_keys=True), encoding="utf-8"
+    )
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    def _raise(*_a, **_k):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_bytes", _raise)
+    code = cli.main(["verify-addon", str(addon)])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["ok"] is False
+    assert any(p.startswith("unreadable:") for p in payload["problems"])

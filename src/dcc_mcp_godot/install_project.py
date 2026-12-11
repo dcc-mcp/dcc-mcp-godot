@@ -456,8 +456,14 @@ def _source_is_release() -> bool:
     # its files live: user-site installs sit outside the default purelib path.
     # distribution.files ties the running package to the recorded wheel.
     package = Path(__file__).resolve()
+    files = distribution.files
+    if files is None:
+        # A non-editable install whose file index (RECORD) is missing or
+        # unreadable is release uncertainty, not a dev checkout. Fail closed in
+        # the manifest path rather than silently re-minting a self-certified
+        # digest from the staged bytes. Explicit dev mode is checked above.
+        return True
     try:
-        files = distribution.files or []
         locate = getattr(distribution, "locate_file", lambda entry: Path(entry))
         return any(
             package == locate(entry).resolve()
@@ -465,8 +471,7 @@ def _source_is_release() -> bool:
             if str(entry).replace("\\", "/").endswith("install_project.py")
         )
     except (OSError, ValueError, TypeError):
-        # Without a usable file index, fall back to metadata presence: a
-        # non-editable distribution is still a release, never a dev tree.
+        # A corrupt index is also uncertainty; never downgrade to dev.
         return True
 
 
@@ -629,11 +634,13 @@ def _merge_late_unowned_files(destination: Path, backup: Path) -> None:
     for path in sorted(destination.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         if path.is_dir() or path.relative_to(destination).as_posix() in packaged:
             continue
-        # The integrity manifest is installer-generated, not a user file. The
-        # staged copy may be minted from a dev tree and absent from addon_source;
-        # moving it over the backup would pair old scripts with a new manifest
-        # and fail validation with owned_file_tampered after rollback.
-        if path.name == MANIFEST_NAME:
+        # The root integrity manifest is installer-generated, not a user file.
+        # The staged copy may be minted from a dev tree and absent from
+        # addon_source; moving it over the backup would pair old scripts with a
+        # new manifest and fail validation with owned_file_tampered. Only the
+        # root manifest is special: a nested same-named file is unowned content
+        # and must still be preserved.
+        if path == destination / MANIFEST_NAME:
             continue
         relative = path.relative_to(destination)
         target = backup / relative

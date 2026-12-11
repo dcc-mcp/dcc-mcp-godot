@@ -188,3 +188,37 @@ def test_non_ascii_digest_and_signature_are_reported_not_raised(tmp_path) -> Non
     signed["signed"] = True
     signed["signature"] = "é" * 64
     assert addon_manifest.signature_is_valid(signed, b"a-key") is False
+
+
+def test_directory_symlink_is_rejected(tmp_path) -> None:
+    """A linked subtree must fail verification instead of being skipped."""
+    from dcc_mcp_godot import addon_manifest
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "extra.gd").write_text("x", encoding="utf-8")
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    (addon / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    try:
+        (addon / "linked").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is not permitted")
+    with pytest.raises(addon_manifest.ManifestError, match="directory symlink"):
+        addon_manifest.build_manifest(addon)
+
+
+def test_nested_manifest_is_not_excluded(tmp_path) -> None:
+    """Only the root manifest is derived; nested same-named files are content."""
+    from dcc_mcp_godot import addon_manifest
+
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    (addon / "plugin.cfg").write_text("[plugin]\n", encoding="utf-8")
+    sub = addon / "sub"
+    sub.mkdir()
+    (sub / addon_manifest.MANIFEST_NAME).write_text("content\n", encoding="utf-8")
+    document = addon_manifest.build_manifest(addon)
+    names = set(document["files"])
+    assert f"sub/{addon_manifest.MANIFEST_NAME}" in names
+    assert addon_manifest.MANIFEST_NAME not in names

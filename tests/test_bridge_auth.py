@@ -627,6 +627,9 @@ def test_rotation_starts_watchdog_when_bridge_becomes_file_backed(tmp_path, monk
         def is_closed(self):
             return False
 
+        def call_soon_threadsafe(self, callback, *args):
+            callback(*args)  # rotation runs on the test thread; apply in place
+
         def create_task(self, coro):
             coro.close()  # avoid an un-awaited coroutine warning
             return object()
@@ -644,3 +647,36 @@ def test_rotation_starts_watchdog_when_bridge_becomes_file_backed(tmp_path, monk
     bridge.rotate_bridge_token()
     assert running._token_file == target
     assert running._token_watchdog is not None
+
+
+def test_token_matches_rejects_unencodable_presented() -> None:
+    """An unpaired surrogate must return False, not raise UnicodeEncodeError."""
+    from dcc_mcp_godot import bridge_auth
+
+    surrogate = "\ud800" + "x" * 40
+    assert bridge_auth.token_matches(surrogate, "a" * 40) is False
+
+
+def test_read_token_file_rejects_oversized_credential(tmp_path) -> None:
+    """An oversized owner-only file must be rejected without full decode."""
+    from dcc_mcp_godot import bridge_auth
+
+    path = tmp_path / "bridge.token"
+    path.write_bytes(b"x" * (bridge_auth.TOKEN_MAX_BYTES + 1))
+    os.chmod(path, 0o600)
+    assert bridge_auth.read_token_file(path) is None
+
+
+def test_revocation_persists_across_restart(tmp_path, monkeypatch) -> None:
+    """A revoked token file must not be silently reissued on restart."""
+    from dcc_mcp_godot import bridge_auth
+
+    path = tmp_path / "bridge.token"
+    bridge_auth.write_token_file(path, bridge_auth.generate_token())
+    assert bridge_auth.revoke_token_file(path) is True
+    with pytest.raises(bridge_auth.BridgeAuthError):
+        bridge_auth.load_or_create_token(path)
+    # Rotation clears the marker, so a new token can be issued.
+    token = bridge_auth.generate_token()
+    bridge_auth.write_token_file(path, token)
+    assert bridge_auth.load_or_create_token(path) == token

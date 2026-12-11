@@ -257,6 +257,17 @@ class GodotDccBridge(DccBridge):
                     session.connected = False
                     session.ready = False
                     session.websocket = None
+        # Core selects outbound requests via ``_ws`` while ``_connected`` is
+        # true. Clearing only the Godot session set leaves a retired socket
+        # selectable until its async handler exits, so a new request can be
+        # sent to a peer whose credential was just revoked. Detach those
+        # fields immediately; the async close below only frees the socket.
+        if getattr(self, "_ws", None) in peers:
+            self._ws = None
+            self._connected = False
+        connections = getattr(self, "_dcc_connections", None)
+        if connections is not None:
+            self._dcc_connections = [ws for ws in connections if ws not in peers]
         with self._pending_lock:
             by_ws = getattr(self, "_pending_websockets", None)
             stale_ids = {
@@ -294,11 +305,18 @@ class GodotDccBridge(DccBridge):
         owner-only file is what makes those commands invalidate an already
         connected editor. Returns ``True`` when the active credential changed.
         """
-        path = self._token_file
-        if path is None:
-            return False
+        with self._auth_lock:
+            path = self._token_file
+            if path is None:
+                return False
+            generation = self._auth_generation
         observed = read_token_file(path)
         with self._auth_lock:
+            # An in-process rotation/revocation may have completed while the
+            # file was being read. A token sampled before that change must not
+            # restore an old credential over the new state.
+            if self._auth_generation != generation or self._token_file != path:
+                return False
             current = self._auth_token
             if observed is None:
                 if current is self._AUTH_REVOKED or current is self._AUTH_DISABLED:
@@ -726,11 +744,12 @@ class GodotDccBridge(DccBridge):
         A bridge started with authentication disabled has no watchdog. An
         in-process rotation installs a file-backed credential later; without
         this transition an external revocation would never drop an idle peer.
+
+        Core runs the bridge loop on a dedicated thread. Scheduling must go
+        through ``call_soon_threadsafe`` when called from another thread so the
+        idle loop wakes up and no task is created from the wrong thread.
         """
         if self._token_file is None:
-            return
-        watchdog = self._token_watchdog
-        if watchdog is not None and not watchdog.done():
             return
         shutdown_event = self._shutdown_event
         if shutdown_event is None:
@@ -738,7 +757,24 @@ class GodotDccBridge(DccBridge):
         loop = getattr(self, "_loop", None)
         if loop is None or loop.is_closed():
             return
-        self._token_watchdog = loop.create_task(self._token_file_watchdog(shutdown_event))
+
+        def start() -> None:
+            watchdog = self._token_watchdog
+            if self._token_file is None or watchdog is not None and not watchdog.done():
+                return
+            self._token_watchdog = loop.create_task(self._token_file_watchdog(shutdown_event))
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            start()
+        else:
+            try:
+                loop.call_soon_threadsafe(start)
+            except RuntimeError:  # pragma: no cover - loop stopped mid-transition
+                pass
 
     async def _token_file_watchdog(self, shutdown_event: asyncio.Event) -> None:
         """Poll the shared token file so cross-process changes drop idle peers.
@@ -865,7 +901,9 @@ def _assert_token_file_backed(running: DccBridge | None) -> None:
     token is externally configured and must be rotated by updating that source.
     """
     configured = os.environ.get(TOKEN_ENV)
-    if (configured is not None and bool(configured)) or (
+    # Startup treats a blank/whitespace-only value as disabled. Use the same
+    # normalization here so a non-credential does not block maintenance.
+    if (configured is not None and bool(configured.strip())) or (
         isinstance(running, GodotDccBridge) and running._explicit_token
     ):
         raise BridgeTokenConfigurationError(
@@ -907,6 +945,9 @@ def revoke_bridge_token(path: Path | None = None) -> bool:
     if isinstance(running, GodotDccBridge):
         running._token_file = target
         running.set_auth_token(None)
+        # Revocation makes a previously disabled bridge file-backed too: start
+        # polling so a later external rotation/revocation reaches idle peers.
+        running._ensure_token_watchdog()
     return removed
 
 

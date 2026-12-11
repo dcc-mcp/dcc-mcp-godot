@@ -1976,10 +1976,12 @@ func _verify_addon_integrity(params: Dictionary) -> Dictionary:
 	var manifest_path := addon_dir + "/" + manifest_name
 	var manifest_file := FileAccess.open(manifest_path, FileAccess.READ)
 	if manifest_file == null: return _error("Addon integrity manifest is missing")
-	var manifest_text := manifest_file.get_as_text()
+	# Check the length before reading: get_as_text() would otherwise allocate and
+	# decode the entire oversized file on the editor thread before we reject it.
 	if manifest_file.get_length() > 1048576:
 		manifest_file.close()
 		return _error("Addon integrity manifest exceeds bounded size")
+	var manifest_text := manifest_file.get_as_text()
 	manifest_file.close()
 	var parsed = JSON.parse_string(manifest_text)
 	if not parsed is Dictionary: return _error("Addon integrity manifest is malformed")
@@ -3862,6 +3864,11 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 func _move_project_file(params: Dictionary, rename_only: bool) -> Dictionary:
 	var source_checked := _existing_path(params.get("from_path", ""), [])
 	if source_checked.has("error"): return _error(source_checked.error)
+	# _existing_path validates the source as a read target and therefore exempts
+	# it from the write denylist. Moving or renaming mutates that path too, so
+	# a protected file must never be relocated out from under the editor.
+	if not _write_is_confined(source_checked.path):
+		return _error(_write_confinement_error(source_checked.path))
 	var destination_raw := str(params.get("to_path", params.get("new_name", "")))
 	if rename_only and not destination_raw.contains("/"):
 		destination_raw = source_checked.path.get_base_dir().path_join(destination_raw)
@@ -4102,6 +4109,8 @@ func _visual_shader_create(params: Dictionary) -> Dictionary:
 func _visual_shader_add_node(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
+	var checked := _validated_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return _error(checked.error)
 	var node_type := str(params.get("node_type", ""))
 	if not ClassDB.class_exists(node_type): return _error("Unknown VisualShaderNode class: %s" % node_type)
 	var instance = ClassDB.instantiate(node_type)
@@ -4112,14 +4121,16 @@ func _visual_shader_add_node(params: Dictionary) -> Dictionary:
 	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
 	var id := shader.get_valid_node_id(graph_type)
 	shader.add_node(graph_type, instance, _vector2(params.get("position", [0, 0])), id)
-	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	var error := ResourceSaver.save(shader, checked.path)
 	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
-	return {"added": true, "path": str(params.get("path", "")), "node_id": id, "node_type": node_type, "graph_type": graph_type}
+	return {"added": true, "path": checked.path, "node_id": id, "node_type": node_type, "graph_type": graph_type}
 
 
 func _visual_shader_connect(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
+	var checked := _validated_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return _error(checked.error)
 	var graph_type := _visual_shader_graph_type(shader, params)
 	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
 	var from_node := int(params.get("from_node", -1))
@@ -4131,7 +4142,7 @@ func _visual_shader_connect(params: Dictionary) -> Dictionary:
 	var connect_error := shader.connect_nodes(graph_type, from_node, from_port, to_node, to_port)
 	if connect_error != OK:
 		return _error("Unable to connect VisualShader nodes: %s" % error_string(connect_error))
-	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	var error := ResourceSaver.save(shader, checked.path)
 	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
 	return {"connected": true, "from_node": from_node, "from_port": from_port, "to_node": to_node, "to_port": to_port}
 

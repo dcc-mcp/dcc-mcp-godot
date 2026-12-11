@@ -142,6 +142,12 @@ class GodotResourceProvider:
     def _editor_state(self, uri: str) -> dict[str, str]:
         snapshot = dict(self._last_context)
         if snapshot:
+            # A cached snapshot is only safe while a live editor connection
+            # exists. Rotation briefly drops the socket; the readiness poll can
+            # miss a falling edge if the editor reconnects within one tick, so
+            # verify at read time instead of serving a retired editor's state.
+            if self._is_connected is not None and not self._is_connected():
+                return _error_text(uri, "editor-unavailable")
             state = _state_from_snapshot(snapshot)
             state["source"] = "context-snapshot"
             return _json_text(state)

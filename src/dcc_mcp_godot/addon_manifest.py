@@ -35,8 +35,20 @@ _ALGORITHM = "sha256"
 GENERATED_SUFFIXES = (".uid",)
 
 
-def _is_generated(path: Path) -> bool:
-    return path.name == MANIFEST_NAME or path.name.endswith(GENERATED_SUFFIXES)
+def _is_generated(path: Path, root: Path | None = None) -> bool:
+    """Only the root manifest is derived; nested same-named files are content.
+
+    A user or nested addon may legitimately ship ``sub/.dcc-mcp-manifest.json``;
+    excluding it by basename would make verification report it as missing and
+    refuse reload. ``.uid`` metadata remains excluded at every depth.
+    """
+    if path.name.endswith(GENERATED_SUFFIXES):
+        return True
+    if path.name != MANIFEST_NAME:
+        return False
+    if root is None:
+        return True
+    return path.parent == Path(root)
 
 
 class ManifestError(ValueError):
@@ -52,18 +64,37 @@ def _signature(payload: bytes, key: bytes) -> str:
 
 
 def _canonical(document: dict[str, Any]) -> bytes:
-    """Serialize exactly the fields covered by the signature."""
+    """Serialize exactly the fields covered by the signature.
+
+    ``ensure_ascii=False`` emits non-ASCII characters as raw UTF-8, matching
+    Godot's ``JSON.stringify`` used by the in-editor HMAC verifier. The default
+    ``ensure_ascii=True`` would escape e.g. ``café.gd`` as ``caf\\u00e9.gd`` and
+    produce a different signature for an otherwise valid addon.
+    """
     signed = {key: value for key, value in document.items() if key != _SIGNATURE_FIELD}
-    return json.dumps(signed, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(signed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
 
 
 def _relative_files(root: Path) -> list[Path]:
-    # ``Path.rglob("*")`` includes dot-prefixed entries on every supported
-    # Python version, so the manifest covers the complete addon tree. There is
-    # deliberately no result cap: an integrity check that stops early would let
-    # a tampered file beyond the limit pass verification.
+    """Enumerate every regular file under ``root``, refusing directory symlinks.
+
+    ``Path.rglob("*")`` does not follow directory symlinks on Python 3.13+, but
+    on older versions it may, and it may omit a linked subtree in other cases.
+    Either behavior is unsafe for an integrity check: a linked directory could
+    hide undeclared files (verify returns ok while skipping them) or pull files
+    from outside the addon into the digest set. Reject any directory symlink
+    before filtering, and keep ordinary nested files covered.
+    """
+    root = Path(root)
+    for candidate in root.rglob("*"):
+        if candidate.is_symlink() and candidate.is_dir():
+            raise ManifestError(
+                f"addon contains a directory symlink: {candidate.relative_to(root)}"
+            )
     return sorted(
-        (path for path in root.rglob("*") if path.is_file() and not _is_generated(path)),
+        (path for path in root.rglob("*") if path.is_file() and not _is_generated(path, root)),
         key=lambda path: path.relative_to(root).as_posix(),
     )
 
@@ -189,7 +220,13 @@ def verify_manifest(
         ):
             problems.append(f"invalid_digest:{name}")
             continue
-        actual = f"{prefix}{_digest(current[name].read_bytes())}"
+        try:
+            actual = f"{prefix}{_digest(current[name].read_bytes())}"
+        except OSError:
+            # A declared but unreadable file is a structured verification
+            # failure, not a traceback from the machine-readable CLI.
+            problems.append(f"unreadable:{name}")
+            continue
         if not hmac.compare_digest(actual, expected):
             problems.append(f"digest_mismatch:{name}")
         else:

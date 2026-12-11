@@ -140,6 +140,19 @@ func _truthy_env(name: String) -> bool:
 	return raw != "" and raw != "0" and raw != "false" and raw != "no"
 
 
+# Mirror Python's tempfile candidate usability check: a nonempty path is only
+# usable when the directory exists and can be written. A separately launched
+# editor must skip an unset/nonexistent TMPDIR just like gettempdir() does,
+# otherwise it derives a different token directory and never finds the file.
+func _usable_temp_dir(path: String) -> bool:
+	if path.is_empty() or not DirAccess.dir_exists_absolute(path): return false
+	var probe := FileAccess.open(path.path_join(".dcc-mcp-tmp-probe"), FileAccess.WRITE)
+	if probe == null: return false
+	probe.close()
+	DirAccess.remove_absolute(path.path_join(".dcc-mcp-tmp-probe"))
+	return true
+
+
 func _bridge_token() -> String:
 	# Prefer an explicit token, then the owner-only token file shared by the
 	# adapter. An empty file or missing path yields no token, which the bridge
@@ -153,14 +166,14 @@ func _bridge_token() -> String:
 		# available, but a separately launched editor must derive the same
 		# default or it silently reads no credential and fails to connect.
 		var default_dir := OS.get_environment("TMPDIR")
-		if default_dir.is_empty(): default_dir = OS.get_environment("TEMP")
-		if default_dir.is_empty(): default_dir = OS.get_environment("TMP")
+		if not _usable_temp_dir(default_dir): default_dir = OS.get_environment("TEMP")
+		if not _usable_temp_dir(default_dir): default_dir = OS.get_environment("TMP")
 		# Mirror Python's tempfile candidate order and usability check: skipped
 		# env vars fall through to the platform defaults, then the working dir.
-		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/tmp"): default_dir = "/tmp"
-		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/var/tmp"): default_dir = "/var/tmp"
-		if default_dir.is_empty() and DirAccess.dir_exists_absolute("/usr/tmp"): default_dir = "/usr/tmp"
-		if default_dir.is_empty(): return ""
+		if not _usable_temp_dir(default_dir) and DirAccess.dir_exists_absolute("/tmp"): default_dir = "/tmp"
+		if not _usable_temp_dir(default_dir) and DirAccess.dir_exists_absolute("/var/tmp"): default_dir = "/var/tmp"
+		if not _usable_temp_dir(default_dir) and DirAccess.dir_exists_absolute("/usr/tmp"): default_dir = "/usr/tmp"
+		if not _usable_temp_dir(default_dir): return ""
 		# Python places the token in an owner-only, per-account subdirectory
 		# because a bare /tmp is world-writable and its privacy check rejects it.
 		# Mirror getpass.getuser()'s environment lookup order exactly.

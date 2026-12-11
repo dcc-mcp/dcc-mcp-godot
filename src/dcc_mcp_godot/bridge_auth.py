@@ -36,8 +36,14 @@ TOKEN_ENV = "DCC_MCP_GODOT_BRIDGE_TOKEN"
 TOKEN_FILE_ENV = "DCC_MCP_GODOT_BRIDGE_TOKEN_FILE"
 TOKEN_HELLO_FIELD = "auth_token"
 TOKEN_MIN_LENGTH = 32
+# A credential is a short token, never a large blob. Bound the read so a
+# world-writable-but-owner-only file cannot force a large allocation on the
+# bridge event loop during every watchdog poll.
+TOKEN_MAX_BYTES = 4096
+DEFAULT_TOKEN_PATH = "bridge.token"
 _DEFAULT_TOKEN_DIR_NAME = "dcc-mcp-godot"
 _DEFAULT_TOKEN_FILE_NAME = "bridge.token"
+_REVOKED_SUFFIX = ".revoked"
 # 256-bit tokens make guessing or brute forcing infeasible.
 _TOKEN_BYTES = 32
 _OWNER_ONLY = stat.S_IRUSR | stat.S_IWUSR
@@ -63,7 +69,14 @@ def token_matches(presented: Any, expected: str) -> bool:
     """
     if not isinstance(presented, str) or not presented or not isinstance(expected, str):
         return False
-    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+    # An unpaired surrogate from a decoded hello cannot be encoded; reject it
+    # instead of raising UnicodeEncodeError outside the normal auth response.
+    try:
+        presented_bytes = presented.encode("utf-8")
+        expected_bytes = expected.encode("utf-8")
+    except UnicodeError:
+        return False
+    return hmac.compare_digest(presented_bytes, expected_bytes)
 
 
 def _token_dir_name() -> str:
@@ -161,6 +174,21 @@ def _token_parent_is_private(path: Path) -> bool:
     return True
 
 
+def temp_root_candidates() -> list[str]:
+    """Return temp-directory candidates in the order the editor also checks.
+
+    ``tempfile.gettempdir()`` tries env candidates in TMPDIR/TEMP/TMP order and
+    skips ones that are missing or unusable. Exposing the order lets the
+    GDScript editor mirror the selection and find the same token file when it
+    is launched independently without ``TOKEN_FILE_ENV``.
+    """
+    return [
+        value
+        for value in (os.environ.get("TMPDIR"), os.environ.get("TEMP"), os.environ.get("TMP"))
+        if value
+    ]
+
+
 def default_token_dir() -> Path:
     """Return a directory whose permissions satisfy ``_token_file_is_private``.
 
@@ -245,6 +273,7 @@ def write_token_file(path: Path, token: str) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        clear_revocation(path)
         if os.name == "nt":  # pragma: no cover - Windows-only branch
             _apply_private_acl(path)
         else:
@@ -333,9 +362,14 @@ def _read_token_file_once(path: Path) -> tuple[str | None, bool]:
             return None, False
         if os.name == "nt" and not _acl_is_private(path):  # pragma: no cover
             return None, False
-        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        # Read one byte beyond the cap so an oversized credential is rejected
+        # before a large allocation or decode on the bridge event loop.
+        with os.fdopen(descriptor, "rb") as stream:
             descriptor = -1
-            token = stream.read().strip()
+            raw = stream.read(TOKEN_MAX_BYTES + 1)
+        if len(raw) > TOKEN_MAX_BYTES:
+            return None, False
+        token = raw.decode("utf-8").strip()
     except (OSError, UnicodeError):
         return None, False
     finally:
@@ -366,29 +400,62 @@ def read_token_file(path: Path) -> str | None:
 
 
 def load_or_create_token(path: Path) -> str:
-    """Load the current token or mint and persist a new one atomically."""
+    """Load the current token or mint and persist a new one atomically.
+
+    A revocation marker left by :func:`revoke_token_file` means the operator
+    intentionally removed the credential and has not rotated since. Do not
+    silently mint a replacement: that would resume accepting connections after
+    a restart. Rotating via :func:`write_token_file` clears the marker.
+    """
     existing = read_token_file(path)
     if existing is not None:
         return existing
+    if path.with_suffix(_REVOKED_SUFFIX).exists():
+        raise BridgeAuthError("bridge token was revoked; rotate it before connecting")
     token = generate_token()
     write_token_file(path, token)
     return token
 
 
 def revoke_token_file(path: Path) -> bool:
-    """Remove the stored token so the bridge refuses all future connections."""
+    """Revoke the stored token so the bridge refuses all future connections.
+
+    The credential is removed and a marker is persisted beside it so a later
+    server restart cannot mistake the absence for first use and reissue one.
+    Rotating clears the marker.
+    """
     try:
         path.unlink()
     except FileNotFoundError:
+        # Nothing new was revoked; the return value keeps its historical
+        # meaning even though a marker from an earlier revoke may remain.
         return False
+    marker = path.with_suffix(_REVOKED_SUFFIX)
+    try:
+        marker.write_text("revoked\n", encoding="ascii")
+    except OSError as exc:  # pragma: no cover - unwritable directory
+        raise BridgeAuthError("unable to persist bridge token revocation") from exc
     return True
+
+
+def clear_revocation(path: Path) -> None:
+    """Clear a persisted revocation marker when a new token is published."""
+    try:
+        path.with_suffix(_REVOKED_SUFFIX).unlink(missing_ok=True)
+    except OSError:  # pragma: no cover - best effort
+        pass
 
 
 __all__ = [
     "TOKEN_ENV",
     "TOKEN_FILE_ENV",
     "TOKEN_HELLO_FIELD",
+    "TOKEN_MIN_LENGTH",
+    "TOKEN_MAX_BYTES",
+    "DEFAULT_TOKEN_PATH",
     "BridgeAuthError",
+    "clear_revocation",
+    "temp_root_candidates",
     "generate_token",
     "load_or_create_token",
     "read_token_file",
