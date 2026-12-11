@@ -76,3 +76,21 @@ def test_every_generated_tool_description_loads_without_losing_text() -> None:
         "godot-scene": 4,
     }
     assert checked > 100
+
+
+def test_every_generated_skill_description_fits_the_catalog_limit() -> None:
+    # validate_skill rejects skill descriptions longer than 1024 characters.
+    # The editor description is assembled from every tool's summary, so adding
+    # one tool can silently push it over the limit and fail CI's skill lint.
+    # Pin the generated descriptions so that drift is caught by unit tests.
+    generated = {f"godot-{category}" for category in GENERATOR.CATEGORIES}
+    checked = 0
+    for manifest_path in sorted((ROOT / "src" / "dcc_mcp_godot" / "skills").glob("*/SKILL.md")):
+        skill = manifest_path.parent.name
+        if skill not in generated:
+            continue
+        frontmatter = manifest_path.read_text(encoding="utf-8").split("---", 2)[1]
+        description = yaml.safe_load(frontmatter)["description"]
+        assert len(description) <= 1024, f"{skill}: description is {len(description)} chars"
+        checked += 1
+    assert checked > 20

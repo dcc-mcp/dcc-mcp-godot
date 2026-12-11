@@ -132,13 +132,16 @@ CATEGORIES = {
         ("get_editor_errors", "Return errors captured by the DCC-MCP editor plugin."),
         ("get_editor_screenshot", "Capture the selected editor viewport to a PNG."),
         (
+            "capture_target_screenshot",
+            "Capture one offscreen 2D Control or textured Sprite2D by node path, "
+            "reframing to fit and restoring pan/zoom.",
+        ),
+        (
             "render_scene_preview",
-            "Render a scene offscreen to a PNG and report the rendering method and "
-            "unique-color count you judge a frame by. Both are diagnostics, not proof. "
-            "Requires a windowed host. "
-            "The call is refused under --headless instead of returning a blank frame, and "
-            "a requested rendering_method that is not the active one is an error, never a "
-            "silent fallback. See docs/scene-preview.md for the per-platform support matrix.",
+            "Render a scene offscreen to a PNG, reporting rendering method and unique-color "
+            "count. Both are diagnostics, not proof. Needs a windowed host: --headless is "
+            "refused, not blanked, and a mismatched rendering_method is an error. "
+            "See docs/scene-preview.md for platform support.",
         ),
         (
             "get_game_screenshot",
@@ -433,6 +436,7 @@ CATEGORIES = {
 }
 
 READ_ONLY_PREFIXES = (
+    "capture_target_screenshot",  # observational: reframes then restores the view
     "get_",
     "list_",
     "read_",
@@ -1342,6 +1346,42 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
             "additionalProperties": False,
         }
         output_schema = "{type: object}"
+    elif name == "capture_target_screenshot":
+        # A targeted capture must name a node. The host re-resolves it against
+        # the edited scene, so the schema is a strict first gate, not the only
+        # validation. fill/frame_count are optional and clamped by the host.
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["node_path"],
+            "properties": {
+                "node_path": {"type": "string", "minLength": 1, "maxLength": 500},
+                "path": PATH,
+                "mode": {"type": "string", "enum": ["2d"], "default": "2d"},
+                "fill": {"type": "number", "minimum": 0.05, "maximum": 0.95, "default": 0.8},
+                "frame_count": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": 8,
+                    "default": 2,
+                },
+                "width": {
+                    "type": "integer",
+                    "minimum": 32,
+                    "maximum": 2048,
+                    "default": 640,
+                },
+                "height": {
+                    "type": "integer",
+                    "minimum": 32,
+                    "maximum": 2048,
+                    "default": 480,
+                },
+                "budget_ms": {"type": "integer", "minimum": 1, "maximum": 50},
+                "include_base64": {"type": "boolean"},
+            },
+        }
+        output_schema = "{type: object}"
     elif name == "test_run":
         schema = {
             "type": "object",
@@ -1725,7 +1765,14 @@ def generate() -> None:
                 "silently blanked), and it errors instead of rendering when a requested "
                 "`rendering_method` is not the one actually active. Platform coverage is per "
                 "launch path and is measured or explicitly not measured, so see "
-                "`docs/scene-preview.md` before promising headless or unattended rendering."
+                "`docs/scene-preview.md` before promising headless or unattended rendering. "
+                "`capture_target_screenshot` captures one offscreen 2D `Control` or textured "
+                "`Sprite2D` by `node_path` relative to the edited scene: it centers the target "
+                "and fits ~80% of the capture (aspect ratio preserved), renders the target alone "
+                "into a real offscreen viewport for verifiable pixels, waits for real editor "
+                "frames, and restores the original pan and zoom after both success and failure. "
+                "It needs a windowed host (headless rendering is refused). Targets must already "
+                "be in the open scene; runtime targets use the game screenshot path instead."
             )
         if category == "testing-qa":
             search_names += " gut gdunit4 headless unit test suite junit failure assertion"

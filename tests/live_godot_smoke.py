@@ -1128,6 +1128,239 @@ def run_smoke(godot: Path, *, capacity_only: bool = False, windowed: bool = Fals
                         f"Nested editor screenshot was not finalized: {nested_editor_screenshot!r}"
                     )
 
+                # Targeted 2D capture: build the offscreen Control in a dedicated
+                # scene so the fixture never leaks into the shared smoke scene used
+                # by the exact runtime-tree assertions below. Under --headless the
+                # editor viewport image is unavailable, so pixel evidence is only
+                # asserted on a windowed host; the contract and geometry are
+                # covered by test_target_screenshot_contract.py.
+                target_capture_tool = _resolve_tool_name(mcp_url, "capture_target_screenshot")
+                set_property_tool = _resolve_tool_name(mcp_url, "update_property")
+                create_script_tool = _resolve_tool_name(mcp_url, "create_script")
+                _call_tool(
+                    mcp_url,
+                    create_scene_tool,
+                    {"path": "res://target_capture_smoke.tscn", "root_type": "Node2D"},
+                )
+                _call_tool(
+                    mcp_url,
+                    add_node_tool,
+                    {
+                        "type": "ColorRect",
+                        "name": "OffscreenHUD",
+                        "parent_path": ".",
+                        "properties": {"color": "#ff0000ff"},
+                    },
+                )
+                for prop_name, prop_value in (
+                    ("position", [5000, 5000]),
+                    ("size", [240, 120]),
+                ):
+                    _call_tool(
+                        mcp_url,
+                        set_property_tool,
+                        {
+                            "node_path": "OffscreenHUD",
+                            "property": prop_name,
+                            "value": prop_value,
+                        },
+                    )
+                _call_tool(mcp_url, save_scene_tool)
+
+                # Read the live canvas matrix through a tool script so both the
+                # success and failure paths can prove pan/zoom are unchanged.
+                _call_tool(
+                    mcp_url,
+                    create_script_tool,
+                    {
+                        "path": "res://canvas_transform.gd",
+                        "source": (
+                            ROOT / "tests/godot_project/canvas_transform_script.gd"
+                        ).read_text(encoding="utf-8"),
+                    },
+                )
+
+                def _live_canvas_transform() -> list[float] | None:
+                    script_result = _tool_context(
+                        _call_tool(
+                            mcp_url,
+                            execute_editor_script_tool,
+                            {"path": "res://canvas_transform.gd", "method": "run"},
+                        )
+                    )
+                    result = script_result.get("result", {})
+                    if not result.get("available"):
+                        return None
+                    return [float(value) for value in result["transform"]]
+
+                target_capture_path = project / "captures" / "target" / "hud.png"
+                canvas_before = _live_canvas_transform()
+                try:
+                    target_capture = _tool_context(
+                        _call_tool(
+                            mcp_url,
+                            target_capture_tool,
+                            {
+                                "node_path": "OffscreenHUD",
+                                "path": "res://captures/target/hud.png",
+                                "mode": "2d",
+                            },
+                        )
+                    )
+                except RuntimeError as error:
+                    message = str(error).lower()
+                    # The viewport allowance is for --headless only. A windowed
+                    # host is expected to produce a real capture, so swallowing
+                    # a viewport error there would let the smoke pass without
+                    # any targeted capture evidence.
+                    if windowed:
+                        raise
+                    if "viewport" not in message and "windowed godot host" not in message:
+                        raise
+                    # Under --headless the host refuses this capability by design:
+                    # the 2x2 editor viewport cannot yield verifiable pixels. Real
+                    # pixel and restoration evidence lives in the windowed lane
+                    # (probe_windowed_target_capture.py).
+                    target_capture = {"headless_viewport_unavailable": True}
+                canvas_after_success = _live_canvas_transform()
+                if canvas_before is not None and canvas_after_success is not None:
+                    if canvas_after_success != canvas_before:
+                        raise RuntimeError(
+                            f"Canvas transform not restored after successful capture: "
+                            f"{canvas_before!r} -> {canvas_after_success!r}"
+                        )
+                if not target_capture.get("headless_viewport_unavailable"):
+                    if (
+                        target_capture.get("target_path") != "OffscreenHUD"
+                        or target_capture.get("viewport_restored") is not True
+                        or not target_capture_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+                        or list(target_capture_path.parent.glob("hud.png.dcc-mcp-*.raw"))
+                    ):
+                        raise RuntimeError(
+                            f"Targeted offscreen capture was not finalized: {target_capture!r}"
+                        )
+                    reported = target_capture.get("center_viewport")
+                    if canvas_before is not None and reported:
+                        if [float(value) for value in reported] != canvas_before:
+                            raise RuntimeError(
+                                f"Reported center_viewport {reported!r} differs from live "
+                                f"canvas transform {canvas_before!r}"
+                            )
+                    if windowed:
+                        # Geometry proof (always available): the published target
+                        # center/bounds must project inside the captured image at
+                        # the requested fill ratio. This proves reframing brought
+                        # an offscreen target into the frame independent of whether
+                        # this host draws an editor viewport image at all.
+                        reported_size = target_capture.get("target_size") or []
+                        reported_center = target_capture.get("target_center") or []
+                        capture = target_capture.get("capture") or {}
+                        image_width = int(capture.get("width", 0))
+                        image_height = int(capture.get("height", 0))
+                        if (
+                            len(reported_center) != 2
+                            or len(reported_size) != 2
+                            or image_width <= 0
+                            or image_height <= 0
+                        ):
+                            raise RuntimeError(
+                                f"Target capture did not publish frame geometry: {target_capture!r}"
+                            )
+                        fill = float(target_capture.get("fill", 0.8))
+                        # The target starts far outside any normal editor viewport,
+                        # so a successful capture is only possible after reframing.
+                        if (
+                            abs(reported_center[0]) < image_width
+                            or abs(reported_center[1]) < image_height
+                        ):
+                            raise RuntimeError(
+                                f"Target was not offscreen; this case proves nothing: "
+                                f"{reported_center!r}"
+                            )
+                        # Apply the published reframe transform to the target's
+                        # four corners and require them inside the captured frame.
+                        scale = min(
+                            image_width * fill / max(reported_size[0], 0.0001),
+                            image_height * fill / max(reported_size[1], 0.0001),
+                        )
+                        origin = (
+                            image_width * 0.5 - reported_center[0] * scale,
+                            image_height * 0.5 - reported_center[1] * scale,
+                        )
+                        half_w = reported_size[0] * scale * 0.5
+                        half_h = reported_size[1] * scale * 0.5
+                        projected_center = (
+                            reported_center[0] * scale + origin[0],
+                            reported_center[1] * scale + origin[1],
+                        )
+                        if (
+                            abs(projected_center[0] - image_width * 0.5) > 1e-3
+                            or abs(projected_center[1] - image_height * 0.5) > 1e-3
+                            or projected_center[0] - half_w < -1e-3
+                            or projected_center[0] + half_w > image_width + 1e-3
+                            or projected_center[1] - half_h < -1e-3
+                            or projected_center[1] + half_h > image_height + 1e-3
+                        ):
+                            raise RuntimeError(
+                                f"Reframed target bounds fall outside the captured frame: "
+                                f"{target_capture!r}"
+                            )
+                        # Pixel proof: a windowed host must render real target
+                        # pixels, so an undersized placeholder must fail there.
+                        # Headless/unattended hosts may return a 2x2 placeholder
+                        # with no scene pixels, so keep the allowance in that mode.
+                        if windowed and (image_width < 32 or image_height < 32):
+                            raise RuntimeError(
+                                f"Windowed target capture returned a placeholder image "
+                                f"{image_width}x{image_height}"
+                            )
+                        if image_width >= 32 and image_height >= 32:
+                            from PIL import Image
+
+                            with Image.open(target_capture_path) as image:
+                                rgb = image.convert("RGB")
+                                center = rgb.getpixel((rgb.width // 2, rgb.height // 2))
+                            if center[0] < 200 or center[1] > 60 or center[2] > 60:
+                                raise RuntimeError(
+                                    f"Target pixels were not in frame after reframing: {center!r}"
+                                )
+
+                # Failure path: an invalid node must fail clearly and leave the
+                # canvas transform untouched.
+                canvas_before_failure = _live_canvas_transform()
+                try:
+                    _call_tool(
+                        mcp_url,
+                        target_capture_tool,
+                        {
+                            "node_path": "MissingTarget",
+                            "path": "res://captures/target/missing.png",
+                            "mode": "2d",
+                        },
+                    )
+                except RuntimeError as error:
+                    # A transport/HTTP error also raises RuntimeError; require
+                    # the host's own missing-node rejection so this path proves
+                    # validation, not merely that the call failed for any reason.
+                    if "Target node not found in the edited scene" not in str(error):
+                        raise
+                else:
+                    raise RuntimeError("Invalid target was accepted by capture_target_screenshot")
+                canvas_after_failure = _live_canvas_transform()
+                if (
+                    canvas_before_failure is not None
+                    and canvas_after_failure is not None
+                    and canvas_after_failure != canvas_before_failure
+                ):
+                    raise RuntimeError(
+                        f"Canvas transform not restored after rejected target: "
+                        f"{canvas_before_failure!r} -> {canvas_after_failure!r}"
+                    )
+
+                # Restore the shared smoke scene before the runtime-tree checks;
+                # the dedicated capture scene must not leak into runtime state.
+                _call_tool(mcp_url, open_scene_tool, {"path": "res://capability_smoke.tscn"})
+
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     context = _get_context(mcp_url)

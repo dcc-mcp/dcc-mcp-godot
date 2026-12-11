@@ -139,7 +139,11 @@ def _dispatch(action_name: str, params: dict[str, Any]) -> Any:
         if action_name in SCRIPT_PATH_ALIAS_ACTIONS:
             params = normalize_script_path_alias(params)
         result = call_host(f"capability.{action_name}", params)
-    if action_name in {"get_editor_screenshot", "get_game_screenshot"}:
+    if action_name in {
+        "get_editor_screenshot",
+        "get_game_screenshot",
+        "capture_target_screenshot",
+    }:
         result = finalize_screenshot(
             result,
             include_base64=bool(params.get("include_base64", False)),

@@ -27,6 +27,19 @@ const BATCH_COMMANDS := [
 	"add_node", "delete_node", "duplicate_node", "move_node", "update_property", "rename_node",
 ]
 const MAX_BATCH_COMMANDS := 100
+
+# A targeted 2D capture fits the resolved target into this fraction of the
+# editor viewport while preserving its aspect ratio. Offscreen targets are
+# brought into view by reframing the canvas, not by cropping the current frame.
+const TARGET_CAPTURE_FILL := 0.8
+const TARGET_CAPTURE_MIN_FRAMES := 2
+const TARGET_CAPTURE_MAX_FRAMES := 8
+# The editor's 2D viewport texture is a 2x2 placeholder on many hosts, so the
+# target is drawn into a real offscreen SubViewport for verifiable pixels.
+const TARGET_CAPTURE_DEFAULT_WIDTH := 640
+const TARGET_CAPTURE_DEFAULT_HEIGHT := 480
+const TARGET_CAPTURE_MIN_DIMENSION := 32
+const TARGET_CAPTURE_MAX_DIMENSION := 2048
 const RUNTIME_ACTIONS := [
 	"get_game_screenshot", "simulate_key", "simulate_mouse_click", "simulate_mouse_move",
 	"simulate_action", "simulate_sequence", "get_runtime_status", "get_game_scene_tree",
@@ -141,6 +154,7 @@ class BatchUndo extends RefCounted:
 var _plugin: EditorPlugin
 var _messages: Array[Dictionary] = []
 var _pending_preview: Dictionary = {}
+var _pending_target_capture: Dictionary = {}
 var _pending_resource_preview: Dictionary = {}
 var _resource_preview_generation := 0
 var _batch_undo: BatchUndo = null
@@ -200,6 +214,7 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"search_in_files": return _search_in_files(params)
 		"get_editor_errors", "get_output_log": return {"messages": _messages.duplicate(true)}
 		"get_editor_screenshot": return _get_editor_screenshot(params)
+		"capture_target_screenshot": return _capture_target_screenshot(params)
 		"render_scene_preview": return _render_scene_preview(params)
 		"execute_editor_script": return _execute_editor_script(params)
 		"clear_output": _messages.clear(); return {"cleared": true}
@@ -1124,6 +1139,407 @@ func _get_editor_screenshot(params: Dictionary) -> Dictionary:
 	}
 
 
+## Targeted 2D capture -------------------------------------------------------
+##
+## Resolve a named target inside the edited scene, reframe the 2D editor canvas
+## so the target is centered and fits ~80% of the view, and restore the original
+## canvas transform on every terminal path. The pixels come from a real offscreen
+## SubViewport that draws a duplicate of the target under the same reframe
+## transform: the editor's own 2D viewport texture is a 2x2 placeholder on many
+## hosts, so reading it back would produce a blank image that looks like a
+## success. Restricting the render target to a copy of the requested node also
+## makes the PNG contain the target alone, not the rest of the edited scene.
+
+func _capture_target_screenshot(params: Dictionary) -> Dictionary:
+	var started_usec := Time.get_ticks_usec()
+	var budget_ms := _main_thread_budget_ms(params)
+	var path := str(params.get("path", "res://.dcc-mcp/target.png"))
+	var checked := _validated_path(path, ["png"])
+	if checked.has("error"): return _error(checked.error)
+	var mode := str(params.get("mode", "2d"))
+	if mode != "2d":
+		return _error("capture_target_screenshot supports only the 2D editor viewport (mode=2d); runtime targets are a separate path")
+	var target_path := str(params.get("node_path", params.get("target_node_path", ""))).strip_edges()
+	if target_path.is_empty():
+		return _error("node_path is required: the path of a Control or textured Sprite2D in the edited scene")
+	var mode_fill := clampf(float(params.get("fill", TARGET_CAPTURE_FILL)), 0.05, 0.95)
+	var width := clampi(int(params.get("width", TARGET_CAPTURE_DEFAULT_WIDTH)), TARGET_CAPTURE_MIN_DIMENSION, TARGET_CAPTURE_MAX_DIMENSION)
+	var height := clampi(int(params.get("height", TARGET_CAPTURE_DEFAULT_HEIGHT)), TARGET_CAPTURE_MIN_DIMENSION, TARGET_CAPTURE_MAX_DIMENSION)
+	if not _pending_target_capture.is_empty():
+		return _error("A targeted screenshot is already in progress on this host")
+	var editor_viewport: SubViewport = EditorInterface.get_editor_viewport_2d()
+	if editor_viewport == null: return _error("The 2D editor viewport is unavailable")
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return _error("No scene is open in the editor; open the scene containing the target")
+	var target := root.get_node_or_null(NodePath(target_path))
+	if target == null:
+		return _error("Target node not found in the edited scene: %s" % target_path)
+	# get_node_or_null() also resolves absolute paths and paths that walk above
+	# the edited root. Keep the read-only capture confined to the edited scene.
+	if target != root and not root.is_ancestor_of(target):
+		return _error("Target node is outside the edited scene: %s" % target_path)
+	var bounds := _target_bounds(target)
+	if bounds.is_empty():
+		return _error("Unsupported target: %s. Targets must be a Control or a Sprite2D with a non-empty texture" % target_path)
+	var mkdir_error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(checked.path.get_base_dir()))
+	if mkdir_error != OK:
+		return _error("Unable to create target screenshot directory: %s" % error_string(mkdir_error))
+	var tree := _plugin.get_tree() if _plugin != null else null
+	if tree == null: return _error("The DCC-MCP plugin has no SceneTree; targeted 2D capture needs a running editor host")
+	var display_driver := DisplayServer.get_name()
+	if display_driver == "headless":
+		return _error("Targeted 2D capture requires a windowed Godot host: the '%s' display driver degrades rendering to dummy and cannot read back real pixels" % display_driver)
+	var original := editor_viewport.get_canvas_transform()
+	var frame_count := clampi(int(params.get("frame_count", TARGET_CAPTURE_MIN_FRAMES)), TARGET_CAPTURE_MIN_FRAMES, TARGET_CAPTURE_MAX_FRAMES)
+	var reframe := _target_reframe_transform(bounds, Vector2(width, height), mode_fill)
+	# Draw a detached copy of the target into a real SubViewport under the same
+	# reframe transform. The copy is owned by the viewport and released when the
+	# capture finishes; the edited scene is never modified.
+	var viewport := SubViewport.new()
+	viewport.size = Vector2i(width, height)
+	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	viewport.transparent_bg = true
+	viewport.set_canvas_transform(reframe)
+	tree.root.add_child(viewport)
+	# duplicate() copies whole subtrees, retaining scripts at every node. A
+	# scripted node (target OR any descendant) entering the live tree reruns its
+	# @tool lifecycle (_ready/_enter_tree/...), which can mutate the edited scene
+	# a second time during a read-only capture. Only drawing-only scripts (_draw)
+	# are capture-safe. Reject any other scripted node with an explicit error
+	# rather than risk side effects; native (unscripted) nodes are always safe.
+	var capture_error := _capture_script_error(target, true)
+	if not capture_error.is_empty():
+		_free_preview_viewport(viewport)
+		return _error(capture_error)
+	var copy := target.duplicate() as Node
+	if copy == null:
+		_free_preview_viewport(viewport)
+		return _error("Unable to duplicate the target for offscreen capture: %s" % target_path)
+	# A duplicated Camera2D would become current inside the new SubViewport and
+	# overwrite the reframe transform, pushing the target out of frame. The
+	# reframe is the only camera this copy needs, so disable every Camera2D in
+	# the copied subtree before it enters the tree (both target branches).
+	_disable_capture_cameras(copy)
+	# Modulate is inherited through the contiguous CanvasItem parent chain. The
+	# detached copy loses that chain, so replay its product onto the copy itself.
+	# Only modulate propagates to children; an ancestor's own draw-only tint is
+	# not inherited and is excluded. The copy keeps its modulate from duplicate().
+	if target is CanvasItem:
+		var source_item := target as CanvasItem
+		var inherited_modulate := Color.WHITE
+		var modulation_parent := source_item.get_parent()
+		while modulation_parent is CanvasItem:
+			inherited_modulate *= (modulation_parent as CanvasItem).modulate
+			modulation_parent = modulation_parent.get_parent()
+		(copy as CanvasItem).modulate = source_item.modulate * inherited_modulate
+	# Preserve the original FULL global transform so the copy is framed exactly
+	# like the source, including any parent rotation or scale. A Node2D can set
+	# its global matrix directly; Control has no global setter, so its copy is
+	# parented under a holder carrying the full matrix at identity local.
+	if target is Node2D:
+		viewport.add_child(copy)
+		(copy as Node2D).set_global_transform((target as Node2D).global_transform)
+	elif target is Control:
+		var holder := Node2D.new()
+		viewport.add_child(holder)
+		holder.set_global_transform((target as Control).get_global_transform())
+		# A Control under a Node2D loses the ancestor chain that carried its
+		# inherited theme items. Rebuild that chain: every ancestor Control's
+		# Theme is installed on a lightweight stand-in, from outermost to
+		# innermost, and the copy is parented at the end. Godot resolves theme
+		# items nearest-first, so the target's own Theme and theme overrides
+		# stay the highest-precedence source exactly as in the edited scene.
+		var source_control := target as Control
+		var local_size := source_control.size
+		var theme_parent: Node = holder
+		var ancestors: Array[Node] = []
+		var ancestor := source_control.get_parent()
+		# Godot propagates a Control's theme only through an unbroken chain of
+		# Control parents; a non-Control (e.g. a rotated Node2D) stops it. Walk
+		# only that contiguous chain so the copy inherits exactly what the source
+		# did, no more (a theme below a Node2D never reached the source).
+		while ancestor is Control:
+			if (ancestor as Control).theme != null:
+				ancestors.push_front(ancestor)
+			ancestor = ancestor.get_parent()
+		for ancestor_control in ancestors:
+			var theme_standin := Control.new()
+			theme_standin.theme = (ancestor_control as Control).theme
+			theme_parent.add_child(theme_standin)
+			theme_parent = theme_standin
+		theme_parent.add_child(copy)
+		var copy_control := copy as Control
+		# A top_level copy ignores its parent's transform, which would place a
+		# target framed at its original world position at the SubViewport origin
+		# after the identity-local reset below. Clear it so the holder's full
+		# global transform is the only transform applied to the copy.
+		copy_control.top_level = false
+		# Reparenting to a zero-sized anchorable rect (the Node2D branch) makes
+		# Godot recompute a full-rect control's anchored size to 0x0. Normalize
+		# anchors to zero and restore the source's local size explicitly so the
+		# copy keeps its dimensions while the holder keeps the full transform.
+		copy_control.anchor_left = 0.0
+		copy_control.anchor_top = 0.0
+		copy_control.anchor_right = 0.0
+		copy_control.anchor_bottom = 0.0
+		copy_control.position = Vector2.ZERO
+		copy_control.size = local_size
+		copy_control.rotation = 0.0
+		copy_control.scale = Vector2.ONE
+		copy_control.pivot_offset = Vector2.ZERO
+	# All validation and error paths are above. Once the canvas is reframed the
+	# request parks in _pending_target_capture, whose finish/cancel paths always
+	# restore the original transform and free the viewport (try/finally).
+	# Publish the pre-reframe canvas matrix so callers can prove the editor view
+	# was restored without depending on a separate introspection tool.
+	var center_viewport := _canvas_transform_array(original)
+	editor_viewport.set_canvas_transform(reframe)
+	_pending_target_capture = {
+		"viewport": viewport,
+		"editor_viewport": editor_viewport,
+		"original": original,
+		"center_viewport": center_viewport,
+		"output": checked.path,
+		"target_path": target_path,
+		"target_type": target.get_class(),
+		"bounds": bounds,
+		"fill": mode_fill,
+		"width": width,
+		"height": height,
+		"reframe": reframe,
+		# Fault injection to fail AFTER the editor canvas was reframed, so the
+		# restore path can be measured on real hosts. Set through a project
+		# setting so the public tool contract stays unchanged.
+		"fail_after_reframe": bool(ProjectSettings.get_setting("dcc_mcp/target_capture_fail_after_reframe", false)),
+		"budget_ms": budget_ms,
+		"started_usec": started_usec,
+		"frames_target": frame_count,
+		"frames_done": 0,
+		"created_frame": Engine.get_process_frames(),
+		# Only work actually done on the host thread counts against the budget;
+		# the parked frame wait is idle time, not a main-thread stall.
+		"thread_usec": Time.get_ticks_usec() - started_usec,
+		"restored": false,
+	}
+	return {"__deferred_target_capture__": true}
+
+
+func _target_bounds(target: Node) -> Dictionary:
+	"""Return world-space {center, size, kind} for a supported 2D target."""
+	if target is Control:
+		var control := target as Control
+		if control.size.x <= 0.0 or control.size.y <= 0.0: return {}
+		# Control.get_global_rect() is axis-aligned and ignores rotation/scale of
+		# ancestor CanvasItems, so framing from it would center the wrong point
+		# for a control under a rotated parent. Map all four local corners through
+		# the full global transform, exactly like the Sprite2D branch, so the AABB
+		# of the drawn control (with parent rotation and scale) is framed.
+		var global := control.get_global_transform()
+		var corner_tl := global * Vector2.ZERO
+		var corner_tr := global * Vector2(control.size.x, 0.0)
+		var corner_bl := global * Vector2(0.0, control.size.y)
+		var corner_br := global * control.size
+		var min_corner := Vector2(minf(minf(corner_tl.x, corner_tr.x), minf(corner_bl.x, corner_br.x)), minf(minf(corner_tl.y, corner_tr.y), minf(corner_bl.y, corner_br.y)))
+		var max_corner := Vector2(maxf(maxf(corner_tl.x, corner_tr.x), maxf(corner_bl.x, corner_br.x)), maxf(maxf(corner_tl.y, corner_tr.y), maxf(corner_bl.y, corner_br.y)))
+		var size := max_corner - min_corner
+		if size.x <= 0.0 or size.y <= 0.0: return {}
+		return {"center": (min_corner + max_corner) * 0.5, "size": size, "kind": "control"}
+	if target is Sprite2D:
+		var sprite := target as Sprite2D
+		var texture := sprite.texture
+		if texture == null: return {}
+		var rect2 := sprite.get_rect()
+		# get_rect() rounds the drawn frame to integer dimensions. With hframes
+		# or vframes the real frame can be fractional (a 9x2 texture with
+		# hframes=2 draws 4.5x2), so rebuild the frame size in floating point.
+		var draw_size := rect2.size
+		# A region-enabled sprite draws only region_rect, so frame division must
+		# start from the region size rather than the whole texture.
+		var source_size := Vector2(texture.get_width(), texture.get_height())
+		if sprite.region_enabled:
+			source_size = sprite.region_rect.size
+		if sprite.hframes > 0:
+			draw_size.x = source_size.x / float(sprite.hframes)
+		if sprite.vframes > 0:
+			draw_size.y = source_size.y / float(sprite.vframes)
+		rect2 = Rect2(rect2.position, draw_size)
+		# Sprite2D.get_rect() is expressed in the sprite's local texture space;
+		# a non-zero `offset` and hflip/vflip shift that rectangle within it.
+		# Map all four corners through the full global transform so drawing
+		# offset, rotation, scale and centering all contribute to the bounds.
+		var global := sprite.global_transform
+		var corner_tl := global * rect2.position
+		var corner_tr := global * Vector2(rect2.position.x + rect2.size.x, rect2.position.y)
+		var corner_bl := global * Vector2(rect2.position.x, rect2.position.y + rect2.size.y)
+		var corner_br := global * rect2.end
+		var min_corner := Vector2(minf(minf(corner_tl.x, corner_tr.x), minf(corner_bl.x, corner_br.x)), minf(minf(corner_tl.y, corner_tr.y), minf(corner_bl.y, corner_br.y)))
+		var max_corner := Vector2(maxf(maxf(corner_tl.x, corner_tr.x), maxf(corner_bl.x, corner_br.x)), maxf(maxf(corner_tl.y, corner_tr.y), maxf(corner_bl.y, corner_br.y)))
+		var size := max_corner - min_corner
+		if size.x <= 0.0 or size.y <= 0.0: return {}
+		return {"center": (min_corner + max_corner) * 0.5, "size": size, "kind": "sprite2d"}
+	return {}
+
+
+func _canvas_transform_array(transform: Transform2D) -> Array:
+	"""Serialise a canvas matrix for caller-side restoration checks."""
+	var x := transform.x
+	var y := transform.y
+	var origin := transform.origin
+	return [x.x, x.y, y.x, y.y, origin.x, origin.y]
+
+
+func _target_reframe_transform(bounds: Dictionary, viewport_size: Vector2, fill: float) -> Transform2D:
+	"""Canvas transform centering ``bounds`` in ``viewport_size`` at ``fill`` ratio.
+
+	Scale is the limiting axis of (viewport*fill)/target, so the target fits in
+	both axes without distortion. Pure geometry: no Godot objects required.
+	"""
+	var size: Vector2 = bounds.get("size", Vector2.ZERO)
+	var center: Vector2 = bounds.get("center", Vector2.ZERO)
+	var safe_size := Vector2(maxf(size.x, 0.0001), maxf(size.y, 0.0001))
+	var safe_viewport := Vector2(maxf(viewport_size.x, 1.0), maxf(viewport_size.y, 1.0))
+	var scale := minf(safe_viewport.x * fill / safe_size.x, safe_viewport.y * fill / safe_size.y)
+	return Transform2D(
+		Vector2(scale, 0.0),
+		Vector2(0.0, scale),
+		safe_viewport * 0.5 - center * scale
+	)
+
+
+func has_pending_target_capture() -> bool:
+	return not _pending_target_capture.is_empty()
+
+
+func cancel_pending_target_capture() -> void:
+	if _pending_target_capture.is_empty(): return
+	_finish_target_capture_with_error(_pending_target_capture, "Target screenshot was cancelled")
+
+
+func _restore_target_canvas(pending: Dictionary) -> void:
+	# Idempotent: a cancel after a finish must never reapply the original
+	# transform over a later reframing request.
+	if bool(pending.get("restored", false)): return
+	var viewport = pending.get("editor_viewport")
+	if viewport != null and is_instance_valid(viewport):
+		viewport.set_canvas_transform(pending.get("original"))
+	pending["restored"] = true
+	# Release the offscreen SubViewport that drew the target copy.
+	var offscreen = pending.get("viewport")
+	if offscreen != null and is_instance_valid(offscreen):
+		_free_preview_viewport(offscreen)
+
+
+func poll_pending_target_capture():
+	"""Advance a parked capture one editor frame; return the result when done."""
+	if _pending_target_capture.is_empty(): return null
+	var viewport = _pending_target_capture.get("viewport")
+	if viewport == null or not is_instance_valid(viewport):
+		return _finish_target_capture_with_error(
+			_pending_target_capture, "Target capture viewport was released before it finished rendering"
+		)
+	# The test-only failure hook fires only AFTER the editor canvas was reframed,
+	# so a measured failure genuinely exercises the restore path.
+	if bool(_pending_target_capture.get("fail_after_reframe", false)):
+		return _finish_target_capture_with_error(
+			_pending_target_capture, "Target screenshot failed after reframing (test hook)"
+		)
+	if Engine.get_process_frames() <= int(_pending_target_capture.get("created_frame")):
+		return null
+	_pending_target_capture.frames_done = int(_pending_target_capture.frames_done) + 1
+	if int(_pending_target_capture.frames_done) < int(_pending_target_capture.frames_target):
+		return null
+	return _finish_target_capture()
+
+
+func _finish_target_capture_with_error(pending: Dictionary, message: String) -> Dictionary:
+	"""Terminal failure path: restore the editor view, release the render target."""
+	_restore_target_canvas(pending)
+	_pending_target_capture = {}
+	return _error(message)
+
+
+func _finish_target_capture() -> Dictionary:
+	var finish_started_usec := Time.get_ticks_usec()
+	var viewport: SubViewport = _pending_target_capture.get("viewport")
+	var result: Dictionary
+	# The read-back itself can fail; the restore still runs in the finally block.
+	var image: Image = viewport.get_texture().get_image()
+	if image == null:
+		result = _error("Target viewport image is unavailable: this host cannot read back rendered pixels")
+	else:
+		if image.get_format() != Image.FORMAT_RGBA8: image.convert(Image.FORMAT_RGBA8)
+		var pixels := image.get_data()
+		var output_path := str(_pending_target_capture.get("output"))
+		var staging_path := "%s.dcc-mcp-%d.raw" % [output_path, Time.get_ticks_usec()]
+		var staging_file := FileAccess.open(staging_path, FileAccess.WRITE)
+		if staging_file == null:
+			result = _error("Unable to stage target screenshot pixels")
+		else:
+			staging_file.store_buffer(pixels)
+			var write_error := staging_file.get_error()
+			staging_file.close()
+			if write_error == OK:
+				# Some hosts only report a flush failure at close. Verify the
+				# persisted byte count so a truncated staging file cannot be
+				# reported as a successful capture. FileAccess.get_size() is a
+				# 4.5+ API, so reopen for reading and use get_length() (4.4+).
+				var verify_file := FileAccess.open(staging_path, FileAccess.READ)
+				if verify_file == null or verify_file.get_length() != pixels.size():
+					write_error = ERR_FILE_CANT_WRITE
+				if verify_file != null:
+					verify_file.close()
+			if write_error != OK:
+				DirAccess.remove_absolute(ProjectSettings.globalize_path(staging_path))
+				result = _error("Unable to stage target screenshot pixels: %s" % error_string(write_error))
+			else:
+				var elapsed_ms := int((Time.get_ticks_usec() - int(_pending_target_capture.get("started_usec"))) / 1000)
+				var thread_ms := int(
+					(
+						int(_pending_target_capture.get("thread_usec"))
+						+ Time.get_ticks_usec()
+						- finish_started_usec
+					)
+					/ 1000
+				)
+				var budget_ms := int(_pending_target_capture.get("budget_ms"))
+				result = {
+					"path": output_path,
+					"width": image.get_width(),
+					"height": image.get_height(),
+					"target_path": str(_pending_target_capture.get("target_path")),
+					"target_type": str(_pending_target_capture.get("target_type")),
+					"target_center": _json_value(_pending_target_capture.get("bounds", {}).get("center", Vector2.ZERO)),
+					"target_size": _json_value(_pending_target_capture.get("bounds", {}).get("size", Vector2.ZERO)),
+					"fill": float(_pending_target_capture.get("fill")),
+					"frame_count": int(_pending_target_capture.frames_done),
+					"budget_ms": budget_ms,
+					"elapsed_ms": elapsed_ms,
+					"thread_ms": thread_ms,
+					"budget_exceeded": thread_ms >= budget_ms,
+					"viewport_restored": true,
+					"capture": {
+						"width": image.get_width(),
+						"height": image.get_height(),
+					},
+					# Canvas matrix captured before reframing, as
+					# [x_axis.x, x_axis.y, y_axis.x, y_axis.y, origin.x, origin.y].
+					# Callers compare it with the live viewport transform after
+					# the call to prove pan/zoom were restored.
+					"center_viewport": _pending_target_capture.get("center_viewport", []),
+					"__raw_snapshot__": {
+						"path": ProjectSettings.globalize_path(staging_path),
+						"output_path": ProjectSettings.globalize_path(output_path),
+						"format": "rgba8",
+						"byte_length": pixels.size(),
+					},
+				}
+	# finally: restore the original transform and release the viewport on both
+	# success and failure.
+	_restore_target_canvas(_pending_target_capture)
+	_pending_target_capture = {}
+	return result
+
+
 func _execute_editor_script(params: Dictionary) -> Dictionary:
 	var checked := _existing_path(params.get("path", ""), ["gd"])
 	if checked.has("error"): return _error(checked.error)
@@ -1361,6 +1777,48 @@ func _free_preview_viewport(viewport: SubViewport) -> void:
 	if viewport == null or not is_instance_valid(viewport): return
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	viewport.queue_free()
+
+
+## Return an error string when a target's script could rerun scene setup on the
+## duplicated copy. Only scripts whose own methods are drawing helpers are safe
+## to duplicate; any lifecycle hook may mutate the scene when the copy enters
+## the live tree. Empty return means the target is safe to capture.
+func _capture_script_error(node: Node, include_descendants: bool = false) -> String:
+	var error := _node_script_error(node)
+	if not error.is_empty():
+		return error
+	if not include_descendants:
+		return ""
+	for child in node.get_children():
+		error = _capture_script_error(child, true)
+		if not error.is_empty():
+			return error
+	return ""
+
+
+func _node_script_error(node: Node) -> String:
+	var script: Script = node.get_script() as Script
+	if script == null:
+		return ""
+	# A script may declare lifecycle hooks as methods, including inherited ones.
+	# Inspect the script's own method list so a base-class @tool _ready is caught.
+	var declared: Dictionary = {}
+	for item in script.get_script_method_list():
+		declared[str(item.get("name", ""))] = true
+	for hook in ["_ready", "_enter_tree", "_exit_tree", "_process", "_physics_process", "_init"]:
+		if declared.has(hook):
+			return "Unsupported target: scripted nodes with a %s lifecycle cannot be captured safely" % hook
+	return ""
+
+
+## A Camera2D inside a copied target becomes current in the detached SubViewport
+## and overrides its reframe transform. Disable the whole copied subtree's
+## cameras so only the reframe set by _capture_target_screenshot draws.
+func _disable_capture_cameras(node: Node) -> void:
+	if node is Camera2D:
+		(node as Camera2D).enabled = false
+	for child in node.get_children():
+		_disable_capture_cameras(child)
 
 
 func _first_preview_camera(node: Node) -> Node:

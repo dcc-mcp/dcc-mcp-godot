@@ -18,13 +18,32 @@ ROOT = Path(__file__).resolve().parents[1]
 ADDON = ROOT / "src/dcc_mcp_godot/godot_addon/addons/dcc_mcp_godot"
 
 
+def sum_file_sizes(roots: list[Path]) -> int:
+    """Total on-disk bytes under roots, tolerating files evicted mid-walk.
+
+    The editor writes transient shader-cache files into its XDG cache while the
+    probe polls. Such a file can disappear between rglob() yielding it and the
+    stat() that reads its size. Skipping those entries keeps a normal cache
+    eviction from crashing the probe and skipping every later CI lane.
+    """
+    total = 0
+    for root in roots:
+        for path in root.rglob("*"):
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+            except FileNotFoundError:
+                continue
+    return total
+
+
 def run(godot: str, out: Path, limit: int | None = None, windowed: bool = False) -> int:
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     budget_roots = [ROOT, out.parent] if limit is not None else [out]
 
     def size() -> int:
-        return sum(p.stat().st_size for r in budget_roots for p in r.rglob("*") if p.is_file())
+        return sum_file_sizes(budget_roots)
 
     receipt = {
         "passed": False,
