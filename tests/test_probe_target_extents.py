@@ -71,53 +71,53 @@ def test_measured_extents_report_missing_target(tmp_path: Path) -> None:
 def test_unexpected_probe_exception_fails_the_lane(tmp_path: Path) -> None:
     """A harness fault must exit 1, never the skippable exit 2."""
     import sys
-    import types
 
     module = _probe_module()
-    fake_preview = types.ModuleType("probe_windowed_preview")
-    fake_preview._wait_for_ready = lambda *a, **k: {}
-    sys.modules.setdefault("probe_windowed_preview", fake_preview)
+
+    def explode(**kwargs):
+        raise FileNotFoundError("missing editor binary")
+
+    module.probe = explode
+    saved_argv = sys.argv
+    sys.argv = ["probe", "--godot", "missing-binary", "--out", str(tmp_path)]
     try:
-
-        def explode(**kwargs):
-            raise FileNotFoundError("missing editor binary")
-
-        module.probe = explode
-        saved_argv = sys.argv
-        sys.argv = ["probe", "--godot", "missing-binary", "--out", str(tmp_path)]
-        try:
-            code = module.main()
-        finally:
-            sys.argv = saved_argv
-        assert code == module.EXIT_MEASURED_FAIL
-        receipt = (tmp_path / "target-capture-probe.json").read_text(encoding="utf-8")
-        assert "harness_error" in receipt
-        assert "missing editor binary" in receipt
+        code = module.main()
     finally:
-        sys.modules.pop("probe_windowed_preview", None)
+        sys.argv = saved_argv
+    assert code == module.EXIT_MEASURED_FAIL
+    receipt = (tmp_path / "target-capture-probe.json").read_text(encoding="utf-8")
+    assert "harness_error" in receipt
+    assert "missing editor binary" in receipt
 
 
 def test_explicit_not_measured_still_skips(tmp_path: Path) -> None:
     """Only an explicit pre-ready unavailability may exit 2."""
     import sys
-    import types
 
     module = _probe_module()
-    fake_preview = types.ModuleType("probe_windowed_preview")
-    fake_preview._wait_for_ready = lambda *a, **k: {}
-    sys.modules.setdefault("probe_windowed_preview", fake_preview)
+
+    def unavailable(**kwargs):
+        raise module.NotMeasured("editor_did_not_connect", "no windowed host")
+
+    module.probe = unavailable
+    saved_argv = sys.argv
+    sys.argv = ["probe", "--godot", "missing-binary", "--out", str(tmp_path)]
     try:
-
-        def unavailable(**kwargs):
-            raise module.NotMeasured("editor_did_not_connect", "no windowed host")
-
-        module.probe = unavailable
-        saved_argv = sys.argv
-        sys.argv = ["probe", "--godot", "missing-binary", "--out", str(tmp_path)]
-        try:
-            code = module.main()
-        finally:
-            sys.argv = saved_argv
-        assert code == module.EXIT_NOT_MEASURED
+        code = module.main()
     finally:
-        sys.modules.pop("probe_windowed_preview", None)
+        sys.argv = saved_argv
+    assert code == module.EXIT_NOT_MEASURED
+
+
+def test_probe_source_fails_closed_on_install_and_editor_exit() -> None:
+    """Install and editor-startup failures must not be skippable."""
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    body = probe.split("def probe(", 1)[1].split("def _summary(", 1)[0]
+    assert 'raise RuntimeError(f"addon installer failed with exit {install_exit}")' in body
+    assert 'raise NotMeasured("install_failed"' not in body
+    assert "editor_exit_status" in body
+    assert (
+        'raise RuntimeError(f"editor exited before attaching with status {editor_status}")' in body
+    )
+    # Readiness helper's own NotMeasured is translated to a pre-ready skip.
+    assert "except preview_probe.NotMeasured as error:" in body

@@ -1174,6 +1174,10 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	var target := root.get_node_or_null(NodePath(target_path))
 	if target == null:
 		return _error("Target node not found in the edited scene: %s" % target_path)
+	# get_node_or_null() also resolves absolute paths and paths that walk above
+	# the edited root. Keep the read-only capture confined to the edited scene.
+	if target != root and not root.is_ancestor_of(target):
+		return _error("Target node is outside the edited scene: %s" % target_path)
 	var bounds := _target_bounds(target)
 	if bounds.is_empty():
 		return _error("Unsupported target: %s. Targets must be a Control or a Sprite2D with a non-empty texture" % target_path)
@@ -1302,6 +1306,9 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 		"frames_target": frame_count,
 		"frames_done": 0,
 		"created_frame": Engine.get_process_frames(),
+		# Only work actually done on the host thread counts against the budget;
+		# the parked frame wait is idle time, not a main-thread stall.
+		"thread_usec": Time.get_ticks_usec() - started_usec,
 		"restored": false,
 	}
 	return {"__deferred_target_capture__": true}
@@ -1332,6 +1339,15 @@ func _target_bounds(target: Node) -> Dictionary:
 		var texture := sprite.texture
 		if texture == null: return {}
 		var rect2 := sprite.get_rect()
+		# get_rect() rounds the drawn frame to integer dimensions. With hframes
+		# or vframes the real frame can be fractional (a 9x2 texture with
+		# hframes=2 draws 4.5x2), so rebuild the frame size in floating point.
+		var draw_size := rect2.size
+		if sprite.hframes > 0:
+			draw_size.x = float(texture.get_width()) / float(sprite.hframes)
+		if sprite.vframes > 0:
+			draw_size.y = float(texture.get_height()) / float(sprite.vframes)
+		rect2 = Rect2(rect2.position, draw_size)
 		# Sprite2D.get_rect() is expressed in the sprite's local texture space;
 		# a non-zero `offset` and hflip/vflip shift that rectangle within it.
 		# Map all four corners through the full global transform so drawing
@@ -1428,6 +1444,7 @@ func _finish_target_capture_with_error(pending: Dictionary, message: String) -> 
 
 
 func _finish_target_capture() -> Dictionary:
+	var finish_started_usec := Time.get_ticks_usec()
 	var viewport: SubViewport = _pending_target_capture.get("viewport")
 	var result: Dictionary
 	# The read-back itself can fail; the restore still runs in the finally block.
@@ -1446,11 +1463,26 @@ func _finish_target_capture() -> Dictionary:
 			staging_file.store_buffer(pixels)
 			var write_error := staging_file.get_error()
 			staging_file.close()
+			if write_error == OK:
+				# Some hosts only report a flush failure at close. Verify the
+				# persisted byte count so a truncated staging file cannot be
+				# reported as a successful capture.
+				var staged_size := FileAccess.get_size(staging_path)
+				if staged_size != pixels.size():
+					write_error = ERR_FILE_CANT_WRITE
 			if write_error != OK:
 				DirAccess.remove_absolute(ProjectSettings.globalize_path(staging_path))
 				result = _error("Unable to stage target screenshot pixels: %s" % error_string(write_error))
 			else:
 				var elapsed_ms := int((Time.get_ticks_usec() - int(_pending_target_capture.get("started_usec"))) / 1000)
+				var thread_ms := int(
+					(
+						int(_pending_target_capture.get("thread_usec"))
+						+ Time.get_ticks_usec()
+						- finish_started_usec
+					)
+					/ 1000
+				)
 				var budget_ms := int(_pending_target_capture.get("budget_ms"))
 				result = {
 					"path": output_path,
@@ -1464,7 +1496,8 @@ func _finish_target_capture() -> Dictionary:
 					"frame_count": int(_pending_target_capture.frames_done),
 					"budget_ms": budget_ms,
 					"elapsed_ms": elapsed_ms,
-					"budget_exceeded": elapsed_ms >= budget_ms,
+					"thread_ms": thread_ms,
+					"budget_exceeded": thread_ms >= budget_ms,
 					"viewport_restored": true,
 					"capture": {
 						"width": image.get_width(),

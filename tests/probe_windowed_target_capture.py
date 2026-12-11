@@ -132,9 +132,11 @@ func run(_arguments: Dictionary) -> Dictionary:
 \ttarget.set_offsets_preset(Control.PRESET_FULL_RECT)
 \ttarget.size = Vector2(240.0, 120.0)
 \tthemed.add_child(target)
-\ttarget.owner = root
-\tthemed.owner = root
+\t# Attach before assigning owners: Godot rejects an owner that is not yet an
+\t# ancestor, and save_scene omits any subtree left outside the scene owner.
 \troot.add_child(themed)
+\tthemed.owner = root
+\ttarget.owner = root
 \tvar inherited = target.get_theme_color("target_color", "CaptureTarget")
 \treturn {"ok": true, "path": str(target.get_path()), "size": [target.size.x, target.size.y], "color": [inherited.r, inherited.g, inherited.b]}
 """  # noqa: E501
@@ -275,7 +277,10 @@ def probe(
             ["install", str(project), "--dcc-path", str(godot), "--yes", "--json"]
         )
     if install_exit != 50:
-        raise NotMeasured("install_failed", f"installer exit {install_exit}")
+        # A failed addon install is a harness regression, not an unavailable
+        # windowed device. Failing closed keeps the lane from going green
+        # without ever exercising the capture tool.
+        raise RuntimeError(f"addon installer failed with exit {install_exit}")
 
     with socket.socket() as probe_socket:
         probe_socket.bind(("127.0.0.1", 0))
@@ -310,11 +315,20 @@ def probe(
         receipt["editor_pid"] = editor.pid
 
         deadline = time.monotonic() + 120
+        editor_status: int | None = None
         while not bridge.get_bridge().is_connected() and time.monotonic() < deadline:
-            if editor.poll() is not None:
+            editor_status = editor.poll()
+            if editor_status is not None:
                 break
             time.sleep(0.1)
+        if editor_status is not None and editor_status != 0:
+            # A crashed editor is a regression, not a missing rendering device.
+            # Fail the lane instead of handing the gate a skippable exit 2.
+            receipt["editor_exit_status"] = editor_status
+            raise RuntimeError(f"editor exited before attaching with status {editor_status}")
         if not bridge.get_bridge().is_connected():
+            # The host stayed alive but never attached: no windowed device
+            # evidence, so this remains a genuine not-measured skip.
             raise NotMeasured("editor_did_not_connect", "editor did not attach to the bridge")
         receipt["bridge_connected"] = True
 
@@ -337,7 +351,14 @@ def probe(
             # A rejected skill load disables the tool under test: a measured
             # failure, not evidence that the windowed device was unavailable.
             raise RuntimeError(f"editor skill load rejected: {loaded['error']}")
-        receipt["readiness"] = preview_probe._wait_for_ready(mcp_url)
+        try:
+            receipt["readiness"] = preview_probe._wait_for_ready(mcp_url)
+        except preview_probe.NotMeasured as error:
+            # The readiness helper raises its own NotMeasured when the editor
+            # stays up but never reports the execution bits ready: a genuine
+            # pre-ready skip. Translate it so this probe records the reason
+            # instead of routing it through the generic harness-failure path.
+            raise NotMeasured(error.reason, error.detail) from error
         # The host is ready. Every step after this point is a real regression if
         # it fails, not an unavailable-device skip. Exceptions after this point
         # are recorded as measured+failed (exit 1); only pre-ready failures are

@@ -582,3 +582,29 @@ def test_windowed_probe_fails_on_skill_load_and_generic_faults() -> None:
     handler = main_block.split("except Exception:", 1)[1].split("(out /", 1)[0]
     assert '"measured": True' in handler
     assert "harness_error" in handler
+
+
+def test_target_capture_rejects_nodes_outside_the_edited_scene() -> None:
+    # get_node_or_null() also resolves absolute paths and paths that walk above
+    # the edited root; the capture must stay confined to the edited scene.
+    setup = _func(_capabilities(), "_capture_target_screenshot(", "_target_bounds")
+    assert "root.is_ancestor_of(target)" in setup
+    assert "Target node is outside the edited scene" in setup
+
+
+def test_target_capture_budget_excludes_deferred_frame_wait() -> None:
+    # The parked frame wait is idle time, not a host-thread stall. Budget must
+    # use thread-time bookkeeping while elapsed_ms stays total latency.
+    source = _capabilities()
+    setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
+    assert '"thread_usec": Time.get_ticks_usec() - started_usec' in setup
+    finish = _func(source, "_finish_target_capture()", "_finish_pending_preview(")
+    assert "finish_started_usec" in finish
+    assert '"thread_ms": thread_ms' in finish
+    assert '"budget_exceeded": thread_ms >= budget_ms' in finish
+
+
+def test_target_capture_verifies_staged_bytes_after_close() -> None:
+    finish = _func(_capabilities(), "_finish_target_capture()", "_finish_pending_preview(")
+    assert "FileAccess.get_size(staging_path)" in finish
+    assert "staged_size != pixels.size()" in finish
