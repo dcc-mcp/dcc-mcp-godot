@@ -66,3 +66,58 @@ def test_measured_extents_report_missing_target(tmp_path: Path) -> None:
     measured = module._measure_target_extents(png, (255, 0, 0))
     assert measured["found"] is False
     assert measured["count"] == 0
+
+
+def test_unexpected_probe_exception_fails_the_lane(tmp_path: Path) -> None:
+    """A harness fault must exit 1, never the skippable exit 2."""
+    import sys
+    import types
+
+    module = _probe_module()
+    fake_preview = types.ModuleType("probe_windowed_preview")
+    fake_preview._wait_for_ready = lambda *a, **k: {}
+    sys.modules.setdefault("probe_windowed_preview", fake_preview)
+    try:
+
+        def explode(**kwargs):
+            raise FileNotFoundError("missing editor binary")
+
+        module.probe = explode
+        saved_argv = sys.argv
+        sys.argv = ["probe", "--godot", "missing-binary", "--out", str(tmp_path)]
+        try:
+            code = module.main()
+        finally:
+            sys.argv = saved_argv
+        assert code == module.EXIT_MEASURED_FAIL
+        receipt = (tmp_path / "target-capture-probe.json").read_text(encoding="utf-8")
+        assert "harness_error" in receipt
+        assert "missing editor binary" in receipt
+    finally:
+        sys.modules.pop("probe_windowed_preview", None)
+
+
+def test_explicit_not_measured_still_skips(tmp_path: Path) -> None:
+    """Only an explicit pre-ready unavailability may exit 2."""
+    import sys
+    import types
+
+    module = _probe_module()
+    fake_preview = types.ModuleType("probe_windowed_preview")
+    fake_preview._wait_for_ready = lambda *a, **k: {}
+    sys.modules.setdefault("probe_windowed_preview", fake_preview)
+    try:
+
+        def unavailable(**kwargs):
+            raise module.NotMeasured("editor_did_not_connect", "no windowed host")
+
+        module.probe = unavailable
+        saved_argv = sys.argv
+        sys.argv = ["probe", "--godot", "missing-binary", "--out", str(tmp_path)]
+        try:
+            code = module.main()
+        finally:
+            sys.argv = saved_argv
+        assert code == module.EXIT_NOT_MEASURED
+    finally:
+        sys.modules.pop("probe_windowed_preview", None)

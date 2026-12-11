@@ -1201,6 +1201,23 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	if copy == null:
 		_free_preview_viewport(viewport)
 		return _error("Unable to duplicate the target for offscreen capture: %s" % target_path)
+	# A duplicated Camera2D would become current inside the new SubViewport and
+	# overwrite the reframe transform, pushing the target out of frame. The
+	# reframe is the only camera this copy needs, so disable every Camera2D in
+	# the copied subtree before it enters the tree (both target branches).
+	_disable_capture_cameras(copy)
+	# Modulate is inherited through the contiguous CanvasItem parent chain. The
+	# detached copy loses that chain, so replay its product onto the copy itself.
+	# Only modulate propagates to children; an ancestor's own draw-only tint is
+	# not inherited and is excluded. The copy keeps its modulate from duplicate().
+	if target is CanvasItem:
+		var source_item := target as CanvasItem
+		var inherited_modulate := Color.WHITE
+		var modulation_parent := source_item.get_parent()
+		while modulation_parent is CanvasItem:
+			inherited_modulate *= (modulation_parent as CanvasItem).modulate
+			modulation_parent = modulation_parent.get_parent()
+		(copy as CanvasItem).modulate = source_item.modulate * inherited_modulate
 	# Preserve the original FULL global transform so the copy is framed exactly
 	# like the source, including any parent rotation or scale. A Node2D can set
 	# its global matrix directly; Control has no global setter, so its copy is
@@ -1238,6 +1255,11 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 			theme_parent = theme_standin
 		theme_parent.add_child(copy)
 		var copy_control := copy as Control
+		# A top_level copy ignores its parent's transform, which would place a
+		# target framed at its original world position at the SubViewport origin
+		# after the identity-local reset below. Clear it so the holder's full
+		# global transform is the only transform applied to the copy.
+		copy_control.top_level = false
 		# Reparenting to a zero-sized anchorable rect (the Node2D branch) makes
 		# Godot recompute a full-rect control's anchored size to 0x0. Normalize
 		# anchors to zero and restore the source's local size explicitly so the
@@ -1704,6 +1726,16 @@ func _free_preview_viewport(viewport: SubViewport) -> void:
 	if viewport == null or not is_instance_valid(viewport): return
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	viewport.queue_free()
+
+
+## A Camera2D inside a copied target becomes current in the detached SubViewport
+## and overrides its reframe transform. Disable the whole copied subtree's
+## cameras so only the reframe set by _capture_target_screenshot draws.
+func _disable_capture_cameras(node: Node) -> void:
+	if node is Camera2D:
+		(node as Camera2D).enabled = false
+	for child in node.get_children():
+		_disable_capture_cameras(child)
 
 
 func _first_preview_camera(node: Node) -> Node:

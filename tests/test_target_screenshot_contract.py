@@ -522,3 +522,63 @@ def test_smoke_reraises_viewport_errors_in_windowed_mode() -> None:
     # The re-raise precedes the headless allowance so windowed never swallows it.
     assert handler.index("if windowed:") < handler.index("headless_viewport_unavailable")
     assert 'target_capture = {"headless_viewport_unavailable": True}' in handler
+
+
+def test_offscreen_copy_preserves_inherited_modulation() -> None:
+    # A white Control under a modulated ancestor draws modulated in the editor.
+    # The detached copy loses that ancestor chain, so the effective ancestor
+    # modulate product must be replayed onto the copy (self_modulate is not
+    # inherited and must be excluded).
+    setup = _func(_capabilities(), "_capture_target_screenshot(", "_target_bounds")
+    assert "if target is CanvasItem:" in setup
+    assert "var source_item := target as CanvasItem" in setup
+    assert "var inherited_modulate := Color.WHITE" in setup
+    assert "while modulation_parent is CanvasItem:" in setup
+    assert "inherited_modulate *= (modulation_parent as CanvasItem).modulate" in setup
+    assert "(copy as CanvasItem).modulate = source_item.modulate * inherited_modulate" in setup
+    assert "self_modulate" not in setup
+
+
+def test_offscreen_copy_disables_cameras_in_both_branches() -> None:
+    # A Camera2D inside the duplicate becomes current in the detached viewport
+    # and overrides the reframe, pushing the target out of frame. Cameras must
+    # be disabled before the copy enters the tree (Node2D and Control branches).
+    setup = _func(_capabilities(), "_capture_target_screenshot(", "_target_bounds")
+    assert "copy := target.duplicate()" in setup
+    assert "_disable_capture_cameras(copy)" in setup
+    assert setup.index("_disable_capture_cameras(copy)") < setup.index("viewport.add_child(copy)")
+    source = _capabilities()
+    helper = _func(source, "_disable_capture_cameras(", "_first_preview_camera(")
+    assert "if node is Camera2D:" in helper
+    assert "(node as Camera2D).enabled = false" in helper
+    assert "_disable_capture_cameras(child)" in helper
+
+
+def test_offscreen_control_copy_clears_top_level() -> None:
+    # A top_level copy ignores the holder transform, so the identity-local
+    # reset would place a target framed at its original world position at the
+    # viewport origin. top_level must be cleared before that reset.
+    setup = _func(_capabilities(), "_capture_target_screenshot(", "_target_bounds")
+    assert "copy_control.top_level = false" in setup
+    assert setup.index("copy_control.top_level = false") < setup.index(
+        "copy_control.position = Vector2.ZERO"
+    )
+
+
+def test_windowed_probe_fails_on_skill_load_and_generic_faults() -> None:
+    # A rejected editor skill load disables the tool under test and an
+    # unexpected harness fault is a regression: both must fail the lane, not
+    # exit 2 for the gate to turn into a green skip. The ready marker is set
+    # after readiness so a genuine readiness timeout can still be a skip, but
+    # a rejected load (raised as a normal exception) fails closed.
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    body = probe.split("def probe(", 1)[1].split("def _summary(", 1)[0]
+    assert "ready = True" in body
+    assert body.index("_wait_for_ready(mcp_url)") < body.index("ready = True")
+    assert 'raise NotMeasured("skill_not_loaded"' not in body
+    assert "load_skill" in body
+    main_block = probe.split("def main() -> int:", 1)[1]
+    assert "except Exception:" in main_block
+    handler = main_block.split("except Exception:", 1)[1].split("(out /", 1)[0]
+    assert '"measured": True' in handler
+    assert "harness_error" in handler

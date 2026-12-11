@@ -334,11 +334,15 @@ def probe(
             },
         )
         if not loaded["ok"]:
-            raise NotMeasured("skill_not_loaded", loaded["error"])
+            # A rejected skill load disables the tool under test: a measured
+            # failure, not evidence that the windowed device was unavailable.
+            raise RuntimeError(f"editor skill load rejected: {loaded['error']}")
         receipt["readiness"] = preview_probe._wait_for_ready(mcp_url)
-        # Every step after readiness is a real regression if it fails, not an
-        # unavailable-device skip. Exceptions after this point are recorded as
-        # measured+failed (exit 1); only pre-ready failures are NotMeasured.
+        # The host is ready. Every step after this point is a real regression if
+        # it fails, not an unavailable-device skip. Exceptions after this point
+        # are recorded as measured+failed (exit 1); only pre-ready failures are
+        # NotMeasured. A rejected skill load above raises a normal exception, so
+        # it also fails the lane instead of masquerading as a device skip.
         ready = True
 
         tools = {
@@ -709,14 +713,17 @@ def main() -> int:
                 "verdict": {"passed": False},
             }
         )
-    except Exception:  # noqa: BLE001 - a harness fault must not fake a measurement
+    except Exception:  # noqa: BLE001 - a harness fault must fail the lane
+        # An unexpected exception (missing --godot executable, a fault during
+        # teardown, a malformed response) is a regression, not a skip. Keep the
+        # diagnostic receipt but return a failing exit code so the gate cannot
+        # turn it into a green CI skip. Only explicit NotMeasured (raised before
+        # the editor bridge connects) is allowed to exit 2.
         receipt.update(
             {
-                "measured": False,
-                "not_measured": {
-                    "reason": "harness_error",
-                    "detail": traceback.format_exc(limit=12),
-                },
+                "measured": True,
+                "harness_error": traceback.format_exc(limit=12),
+                "failures": ["probe harness raised an unexpected exception"],
                 "verdict": {"passed": False},
             }
         )
