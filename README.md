@@ -52,6 +52,15 @@ This block is generated from the catalog entry in
 Re-run the generator after changing the catalog.
 <!-- dcc-mcp-coverage-pointer:end -->
 
+## Security
+
+The bridge and MCP gateway bind to loopback only. A rotating token authenticates the
+editor's bridge connection, shared through an owner-only local file; rotate or revoke it
+with `dcc-mcp-godot rotate-token` / `revoke-token`. AI-facing write tools refuse to touch
+`project.godot`, `override.cfg`, or `.godot/`. Addon installs carry a SHA-256 manifest that
+the in-editor `verify_addon_integrity` capability checks; run `dcc-mcp-godot verify-addon`
+from the command line as well. See [SECURITY.md](SECURITY.md) for the disclosure process.
+
 For embedded controllers, see [Server configuration](docs/server-configuration.md).
 For the reduced always-loaded tool surface, domain exclusion, and read-only
 `godot://` resources, see [Tool surface](docs/tool-surface.md).

@@ -11,9 +11,23 @@ import secrets
 import threading
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from pathlib import Path
 from typing import Any, Protocol
 
 from dcc_mcp_core.bridge import BridgeConnectionError, BridgeRpcError, BridgeTimeoutError, DccBridge
+
+from .bridge_auth import (
+    TOKEN_ENV,
+    TOKEN_FILE_ENV,
+    TOKEN_HELLO_FIELD,
+    default_token_file,
+    generate_token,
+    load_or_create_token,
+    read_token_file,
+    revoke_token_file,
+    token_matches,
+    write_token_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +36,10 @@ logger = logging.getLogger(__name__)
 # normally in the microsecond range; the bound only keeps a stalled or stopped
 # loop from blocking the caller forever.
 _TERMINAL_CANCEL_SYNC_TIMEOUT = 1.0
+# How often the bridge checks the shared token file for a cross-process
+# rotation/revocation while no editor message is arriving. Short enough that an
+# idle authenticated session is dropped promptly, long enough to stay idle.
+TOKEN_FILE_POLL_INTERVAL = 0.5
 # Entire UTF-8 JSON messages, not source characters. Old addons retain Godot's
 # default 65,535-byte receive buffer until their own connection advertises more.
 MAX_BRIDGE_MESSAGE_BYTES = 1024 * 1024
@@ -30,6 +48,10 @@ BRIDGE_MESSAGE_TOO_LARGE = -32005
 
 _bridge: DccBridge | None = None
 _lock = threading.Lock()
+
+
+class BridgeTokenConfigurationError(RuntimeError):
+    """Raised when rotate/revoke cannot affect an explicitly configured token."""
 
 
 class HostCommitGuard(Protocol):
@@ -174,6 +196,183 @@ class GodotDccBridge(DccBridge):
         self._commit_guards: dict[str, _GuardedSendState | HostCommitGuard] = {}
         self._commit_guards_lock = threading.Lock()
         self._peer_message_limits: dict[Any, int] = {}
+        self._auth_lock = threading.Lock()
+        # Three states: DISABLED lets any peer connect (operator opted out),
+        # REVOKED refuses every peer until a token is installed, and a string
+        # requires that exact token in the hello message.
+        self._auth_token: str | None | object = self._AUTH_DISABLED
+        self._authenticated_peers: set[Any] = set()
+        # Set when authentication is backed by a token file, so a rotation or
+        # revocation performed by the CLI in a *different* process can be picked
+        # up and applied to this live bridge.
+        self._token_file: Path | None = None
+        # Cross-process rotation/revocation must take effect for an *idle*
+        # editor, not only on its next message. A watchdog on the bridge event
+        # loop polls the shared token file and drops stale sessions itself.
+        self._token_watchdog: asyncio.Task[Any] | None = None
+        self._token_poll_interval = TOKEN_FILE_POLL_INTERVAL
+        # Bumped on every credential change. A hello that was authenticated
+        # against generation N must not register a session after a rotation to
+        # N+1 completes between its token check and its async handshake.
+        self._auth_generation = 0
+        # True when the bridge's credential came from an explicit environment
+        # token rather than the shared file; rotate/revoke must not report
+        # success while such a credential remains active.
+        self._explicit_token = False
+
+    _AUTH_DISABLED = object()
+    _AUTH_REVOKED = object()
+
+    def set_auth_token(self, token: str | object | None) -> None:
+        """Install the active token, dropping established sessions.
+
+        Rotation replaces the token and drops authenticated peers so an already
+        connected editor loses its live session and must re-authenticate with
+        the new credential. Passing ``None`` revokes authentication entirely:
+        the bridge then refuses every connection until a new token is installed.
+        Passing the internal ``_AUTH_DISABLED`` sentinel disables authentication
+        (operator opt-out).
+        """
+        with self._auth_lock:
+            if token is self._AUTH_DISABLED or token is self._AUTH_REVOKED:
+                self._auth_token = token
+            else:
+                self._auth_token = token or self._AUTH_REVOKED
+            # Any credential change invalidates in-flight hellos.
+            self._auth_generation += 1
+            stale_peers = self._authenticated_peers
+            self._authenticated_peers = set()
+        # Drop the live sockets too. Cleaning the peer set alone would leave the
+        # editor's WebSocket open and its bridge session connected, so rotation
+        # and revocation would not actually take effect until a reconnect.
+        self._drop_peers(stale_peers)
+
+    def _drop_peers(self, peers: set[Any]) -> None:
+        """Close live sessions belonging to ``peers`` and fail their requests."""
+        if not peers:
+            return
+        with self._sessions_lock:
+            for session in self._sessions.values():
+                if getattr(session, "websocket", None) in peers:
+                    session.connected = False
+                    session.ready = False
+                    session.websocket = None
+        # Core selects outbound requests via ``_ws`` while ``_connected`` is
+        # true. Clearing only the Godot session set leaves a retired socket
+        # selectable until its async handler exits, so a new request can be
+        # sent to a peer whose credential was just revoked. Detach those
+        # fields immediately; the async close below only frees the socket.
+        if getattr(self, "_ws", None) in peers:
+            self._ws = None
+            self._connected = False
+        connections = getattr(self, "_dcc_connections", None)
+        if connections is not None:
+            self._dcc_connections = [ws for ws in connections if ws not in peers]
+        with self._pending_lock:
+            by_ws = getattr(self, "_pending_websockets", None)
+            stale_ids = {
+                request_id
+                for request_id, ws in (by_ws.items() if by_ws else self._pending.items())
+                if ws in peers
+            }
+            for request_id in stale_ids:
+                future = self._pending.pop(request_id, None)
+                if by_ws is not None:
+                    by_ws.pop(request_id, None)
+                if future is not None and not future.done():
+                    future.set_exception(BridgeConnectionError("Bridge credentials changed"))
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+
+        async def _close() -> None:
+            for ws in peers:
+                try:
+                    await ws.close(code=1008, reason="credentials changed")
+                except Exception:  # pragma: no cover - peer already gone
+                    pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_close(), loop)
+        except RuntimeError:  # pragma: no cover - loop stopped
+            pass
+
+    def sync_token_file(self) -> bool:
+        """Re-read the token file and apply external rotation/revocation.
+
+        The ``rotate-token`` / ``revoke-token`` CLI verbs run in a separate
+        process from the MCP server that owns a live bridge. Polling the shared
+        owner-only file is what makes those commands invalidate an already
+        connected editor. Returns ``True`` when the active credential changed.
+        """
+        with self._auth_lock:
+            path = self._token_file
+            if path is None:
+                return False
+            generation = self._auth_generation
+        observed = read_token_file(path)
+        with self._auth_lock:
+            # An in-process rotation/revocation may have completed while the
+            # file was being read. A token sampled before that change must not
+            # restore an old credential over the new state.
+            if self._auth_generation != generation or self._token_file != path:
+                return False
+            current = self._auth_token
+            if observed is None:
+                if current is self._AUTH_REVOKED or current is self._AUTH_DISABLED:
+                    return False
+                changed = True
+            else:
+                changed = current is not observed and observed != current
+        if not changed:
+            return False
+        self.set_auth_token(observed)
+        return True
+
+    def requires_auth(self) -> bool:
+        with self._auth_lock:
+            return self._auth_token not in (self._AUTH_DISABLED,)
+
+    def _authenticate_hello(self, message: dict[str, Any]) -> tuple[bool, int]:
+        """Check the hello token and snapshot the credential generation atomically.
+
+        Returning the generation from the same lock acquisition that reads the
+        token closes the gap where a rotation between the check and the async
+        handshake could otherwise admit a socket authenticated with the old
+        credential.
+        """
+        with self._auth_lock:
+            expected = self._auth_token
+            generation = self._auth_generation
+        if expected is self._AUTH_DISABLED:
+            return True, generation
+        if expected is self._AUTH_REVOKED:
+            return False, generation
+        return token_matches(message.get(TOKEN_HELLO_FIELD), expected), generation
+
+    def _hello_is_authenticated(self, message: dict[str, Any]) -> bool:
+        return self._authenticate_hello(message)[0]
+
+    def _auth_generation_snapshot(self) -> int:
+        with self._auth_lock:
+            return self._auth_generation
+
+    async def _reject_unauthenticated(self, ws: Any, reason: str) -> None:
+        """Send a one-shot rejection and close the unauthenticated socket."""
+        try:
+            await self._send_bounded(
+                json.dumps(
+                    {"type": "auth_required", "reason": reason, "authorized": False},
+                    separators=(",", ":"),
+                ),
+                ws,
+            )
+        except Exception:  # pragma: no cover - peer already gone
+            pass
+        try:
+            await ws.close()
+        except Exception:  # pragma: no cover - peer already gone
+            pass
 
     def call_with_commit_guard(
         self,
@@ -360,7 +559,9 @@ class GodotDccBridge(DccBridge):
         if target is not None:
             await target.send(text)
 
-    async def _handle_hello(self, message: dict[str, Any], ws: Any) -> None:
+    async def _handle_hello(
+        self, message: dict[str, Any], ws: Any, generation: int | None = None
+    ) -> None:
         transport = message.get("transport")
         limit = transport.get("max_message_bytes") if isinstance(transport, dict) else None
         if type(limit) is not int or not LEGACY_BRIDGE_MESSAGE_BYTES <= limit <= (
@@ -368,7 +569,19 @@ class GodotDccBridge(DccBridge):
         ):
             limit = LEGACY_BRIDGE_MESSAGE_BYTES
         self._peer_message_limits[ws] = limit
+        if generation is None:
+            generation = self._auth_generation_snapshot()
         await super()._handle_hello(message, ws)
+        with self._auth_lock:
+            stale = self._auth_generation != generation
+            if not stale:
+                self._authenticated_peers.add(ws)
+        if stale:
+            # A rotation landed while the core registered this socket. Drop the
+            # session it just created so the old-credential hello cannot leave a
+            # live, authenticated connection behind.
+            self._drop_peers({ws})
+            await self._reject_unauthenticated(ws, "credentials changed")
 
     @staticmethod
     def _guarded_request_digest(message: dict[str, Any]) -> str:
@@ -376,15 +589,42 @@ class GodotDccBridge(DccBridge):
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     async def _dispatch(self, raw: str, ws: Any) -> None:
+        # Pick up CLI-driven rotation/revocation from another process before any
+        # peer is dispatched, so a connected editor cannot keep using a revoked
+        # credential until it happens to reconnect.
+        self.sync_token_file()
         try:
             message = json.loads(raw)
         except (TypeError, ValueError):
+            if not self._peer_is_authenticated(ws):
+                await self._reject_unauthenticated(ws, "invalid_message")
+                return
             await super()._dispatch(raw, ws)
             return
-        if message.get("type") != "commit_intent":
+        message_type = message.get("type") if isinstance(message, dict) else None
+        if message_type == "hello":
+            authenticated, generation = self._authenticate_hello(message)
+            if not authenticated:
+                await self._reject_unauthenticated(ws, "invalid_token")
+                return
+            await self._handle_hello(message, ws, generation)
+            return
+        if not self._peer_is_authenticated(ws):
+            await self._reject_unauthenticated(ws, "hello_required")
+            return
+        if message_type != "commit_intent":
             await super()._dispatch(raw, ws)
             return
         await self._handle_commit_intent(message, ws)
+
+    def _peer_is_authenticated(self, ws: Any) -> bool:
+        with self._auth_lock:
+            current = self._auth_token
+            if current is self._AUTH_DISABLED:
+                return True
+            if current is self._AUTH_REVOKED:
+                return False
+            return ws in self._authenticated_peers
 
     async def _handle_commit_intent(self, message: dict[str, Any], ws: Any) -> None:
         expected_keys = {"type", "guard_id", "request_id", "request_digest"}
@@ -463,6 +703,8 @@ class GodotDccBridge(DccBridge):
         try:
             await super()._handle_dcc(ws)
         finally:
+            with self._auth_lock:
+                self._authenticated_peers.discard(ws)
             self._peer_message_limits.pop(ws, None)
             disconnected: list[tuple[str, _GuardedSendState]] = []
             with self._commit_guards_lock:
@@ -496,6 +738,67 @@ class GodotDccBridge(DccBridge):
         if pending is not None and not pending.done():
             pending.set_exception(exc)
 
+    def _ensure_token_watchdog(self) -> None:
+        """Start token-file polling when the credential becomes file-backed.
+
+        A bridge started with authentication disabled has no watchdog. An
+        in-process rotation installs a file-backed credential later; without
+        this transition an external revocation would never drop an idle peer.
+
+        Core runs the bridge loop on a dedicated thread. Scheduling must go
+        through ``call_soon_threadsafe`` when called from another thread so the
+        idle loop wakes up and no task is created from the wrong thread.
+        """
+        if self._token_file is None:
+            return
+        shutdown_event = self._shutdown_event
+        if shutdown_event is None:
+            return
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+
+        def start() -> None:
+            watchdog = self._token_watchdog
+            if self._token_file is None or watchdog is not None and not watchdog.done():
+                return
+            self._token_watchdog = loop.create_task(self._token_file_watchdog(shutdown_event))
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            start()
+        else:
+            try:
+                loop.call_soon_threadsafe(start)
+            except RuntimeError:  # pragma: no cover - loop stopped mid-transition
+                pass
+
+    async def _token_file_watchdog(self, shutdown_event: asyncio.Event) -> None:
+        """Poll the shared token file so cross-process changes drop idle peers.
+
+        Dispatch-time syncing only reacts when a peer sends another message; an
+        idle authenticated editor would otherwise keep a live session after the
+        CLI rotated or revoked its credential. The watchdog runs on the same
+        event loop and calls :meth:`sync_token_file`, which drops stale sockets
+        as soon as the file changes.
+        """
+        try:
+            while not shutdown_event.is_set():
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=self._token_poll_interval)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                if self._token_file is not None:
+                    self.sync_token_file()
+        except asyncio.CancelledError:  # pragma: no cover - shutdown race
+            raise
+        except Exception:  # pragma: no cover - never let polling kill the loop
+            logger.exception("Godot bridge token watchdog failed")
+
     async def _serve(self) -> None:
         try:
             import websockets  # type: ignore[import-untyped]
@@ -522,24 +825,55 @@ class GodotDccBridge(DccBridge):
                 self._ws_server = server
                 self._server_ready.set()
                 logger.debug("Godot DccBridge listening on %s", self.endpoint)
+                self._ensure_token_watchdog()
                 await shutdown_event.wait()
         finally:
+            watchdog = self._token_watchdog
+            self._token_watchdog = None
+            if watchdog is not None and not watchdog.done():
+                watchdog.cancel()
             self._shutdown_event = None
             self._ws_server = None
 
 
 def get_bridge() -> DccBridge:
-    """Return the process-wide bridge, creating it without starting it."""
+    """Return the process-wide bridge, creating it without starting it.
+
+    Unless an operator explicitly opts out with an empty ``DCC_MCP_GODOT_BRIDGE_TOKEN``,
+    a token is generated on first use and shared with the editor through an
+    owner-only file. The editor reads the same file, so no secret is passed on a
+    command line or stored in project files.
+    """
     global _bridge
     with _lock:
         if _bridge is None:
             port = int(os.environ.get("DCC_MCP_GODOT_BRIDGE_PORT", "3847"))
-            _bridge = GodotDccBridge(
+            instance = GodotDccBridge(
                 host="127.0.0.1",
                 port=port,
                 timeout=float(os.environ.get("DCC_MCP_GODOT_BRIDGE_TIMEOUT", "60")),
                 server_name="dcc-mcp-godot",
             )
+            configured = os.environ.get(TOKEN_ENV)
+            if configured is None:
+                token_file = default_token_file()
+                instance._token_file = token_file
+                token = load_or_create_token(token_file)
+                # Publish the exact path so an editor launched as a child process
+                # reads the same file without re-deriving a platform temp dir.
+                os.environ[TOKEN_FILE_ENV] = str(token_file)
+            elif configured.strip():
+                # The editor uses the raw explicit value after stripping it;
+                # use the same normalization here so both processes agree.
+                token = configured.strip()
+                # The credential lives in the environment, not the token file.
+                # Rotate/revoke must refuse rather than report success while this
+                # active credential stays valid.
+                instance._explicit_token = True
+            else:
+                token = instance._AUTH_DISABLED
+            instance.set_auth_token(token)
+            _bridge = instance
             os.environ.setdefault("DCC_MCP_GODOT_BRIDGE_URL", f"ws://127.0.0.1:{port}")
         return _bridge
 
@@ -556,6 +890,65 @@ def stop_bridge() -> None:
         bridge, _bridge = _bridge, None
     if bridge is not None:
         bridge.disconnect()
+
+
+def _assert_token_file_backed(running: DccBridge | None) -> None:
+    """Refuse token-file operations when the active credential is not file-backed.
+
+    With ``DCC_MCP_GODOT_BRIDGE_TOKEN`` set, the bridge reads the credential from
+    the environment on every connection; rewriting the token file changes
+    nothing. Reporting success there would be a lie, so callers must be told the
+    token is externally configured and must be rotated by updating that source.
+    """
+    configured = os.environ.get(TOKEN_ENV)
+    # Startup treats a blank/whitespace-only value as disabled. Use the same
+    # normalization here so a non-credential does not block maintenance.
+    if (configured is not None and bool(configured.strip())) or (
+        isinstance(running, GodotDccBridge) and running._explicit_token
+    ):
+        raise BridgeTokenConfigurationError(
+            "bridge token is configured through the environment; "
+            "rotate it by updating that configuration and restarting"
+        )
+
+
+def rotate_bridge_token(path: Path | None = None) -> str:
+    """Mint a new token, persist it, and revoke all current bridge sessions.
+
+    Returns the new token so callers that manage distribution can hand it out.
+    The running bridge (if any) is updated in place so the change takes effect
+    without a restart. An explicitly configured (environment) token cannot be
+    rotated this way and is rejected instead of silently doing nothing.
+    """
+    running = _bridge
+    _assert_token_file_backed(running)
+    target = path or default_token_file()
+    token = generate_token()
+    write_token_file(target, token)
+    if isinstance(running, GodotDccBridge):
+        running._token_file = target
+        running.set_auth_token(token)
+        running._ensure_token_watchdog()
+    return token
+
+
+def revoke_bridge_token(path: Path | None = None) -> bool:
+    """Delete the token file and refuse all bridge connections until rotated.
+
+    An explicitly configured (environment) token is not affected by the file, so
+    this raises rather than reporting a revocation that did not happen.
+    """
+    running = _bridge
+    _assert_token_file_backed(running)
+    target = path or default_token_file()
+    removed = revoke_token_file(target)
+    if isinstance(running, GodotDccBridge):
+        running._token_file = target
+        running.set_auth_token(None)
+        # Revocation makes a previously disabled bridge file-backed too: start
+        # polling so a later external rotation/revocation reaches idle peers.
+        running._ensure_token_watchdog()
+    return removed
 
 
 def call_host(

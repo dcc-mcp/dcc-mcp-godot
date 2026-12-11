@@ -8,6 +8,9 @@ const RUNTIME_AUTOLOAD_PATH := "res://addons/dcc_mcp_godot/runtime_peer.gd"
 const BOOTSTRAP_STATUS_PATH := "res://.godot/dcc_mcp_godot_bootstrap.json"
 const HIDE_WINDOW_ENV := "DCC_MCP_GODOT_HIDE_WINDOW"
 const HIDE_WINDOW_ARG := "--dcc-mcp-hide-window"
+const BRIDGE_TOKEN_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN"
+const BRIDGE_TOKEN_FILE_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN_FILE"
+const BRIDGE_TOKEN_HELLO_FIELD := "auth_token"
 const PREVIEW_REQUEST_TIMEOUT_MS := 20000
 const MENU_PLUGIN_STATUS_ID := 1
 const MENU_BRIDGE_STATUS_ID := 2
@@ -137,6 +140,59 @@ func _truthy_env(name: String) -> bool:
 	return raw != "" and raw != "0" and raw != "false" and raw != "no"
 
 
+# Mirror Python's tempfile candidate usability check: a nonempty path is only
+# usable when the directory exists and can be written. A separately launched
+# editor must skip an unset/nonexistent TMPDIR just like gettempdir() does,
+# otherwise it derives a different token directory and never finds the file.
+func _usable_temp_dir(path: String) -> bool:
+	if path.is_empty() or not DirAccess.dir_exists_absolute(path): return false
+	var probe := FileAccess.open(path.path_join(".dcc-mcp-tmp-probe"), FileAccess.WRITE)
+	if probe == null: return false
+	probe.close()
+	DirAccess.remove_absolute(path.path_join(".dcc-mcp-tmp-probe"))
+	return true
+
+
+func _bridge_token() -> String:
+	# Prefer an explicit token, then the owner-only token file shared by the
+	# adapter. An empty file or missing path yields no token, which the bridge
+	# rejects when it requires authentication.
+	var explicit := OS.get_environment(BRIDGE_TOKEN_ENV).strip_edges()
+	if not explicit.is_empty(): return explicit
+	var path := OS.get_environment(BRIDGE_TOKEN_FILE_ENV).strip_edges()
+	if path.is_empty():
+		# Match Python's tempfile.gettempdir() candidate order: TMPDIR, TEMP,
+		# TMP. The adapter publishes the exact path via the env var when
+		# available, but a separately launched editor must derive the same
+		# default or it silently reads no credential and fails to connect.
+		var default_dir := OS.get_environment("TMPDIR")
+		if not _usable_temp_dir(default_dir): default_dir = OS.get_environment("TEMP")
+		if not _usable_temp_dir(default_dir): default_dir = OS.get_environment("TMP")
+		# Mirror Python's tempfile candidate order and usability check: skipped
+		# env vars fall through to the platform defaults, then the working dir.
+		if not _usable_temp_dir(default_dir) and DirAccess.dir_exists_absolute("/tmp"): default_dir = "/tmp"
+		if not _usable_temp_dir(default_dir) and DirAccess.dir_exists_absolute("/var/tmp"): default_dir = "/var/tmp"
+		if not _usable_temp_dir(default_dir) and DirAccess.dir_exists_absolute("/usr/tmp"): default_dir = "/usr/tmp"
+		if not _usable_temp_dir(default_dir): return ""
+		# Python places the token in an owner-only, per-account subdirectory
+		# because a bare /tmp is world-writable and its privacy check rejects it.
+		# Mirror getpass.getuser()'s environment lookup order exactly.
+		var account := OS.get_environment("LOGNAME")
+		if account.is_empty(): account = OS.get_environment("USER")
+		if account.is_empty(): account = OS.get_environment("LNAME")
+		if account.is_empty(): account = OS.get_environment("USERNAME")
+		if account.is_empty(): return ""
+		var regex := RegEx.new()
+		regex.compile("[^A-Za-z0-9_-]")
+		var safe := regex.sub(account, "_", true)
+		path = default_dir.path_join("dcc-mcp-godot-%s" % safe).path_join("bridge.token")
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null: return ""
+	var token := file.get_as_text().strip_edges()
+	file.close()
+	return token
+
+
 func _write_bootstrap_status(status: String, message := "") -> void:
 	var directory_error := DirAccess.make_dir_recursive_absolute(
 		ProjectSettings.globalize_path("res://.godot")
@@ -173,12 +229,15 @@ func _process(_delta: float) -> void:
 	var state := _socket.get_ready_state()
 	if state == WebSocketPeer.STATE_OPEN:
 		if not _hello_sent:
-			_send_json({
+			var hello := {
 				"type": "hello",
 				"client": "godot",
 				"version": Engine.get_version_info().get("string", "unknown"),
 				"transport": {"max_message_bytes": MAX_BRIDGE_MESSAGE_BYTES},
-			})
+			}
+			var token := _bridge_token()
+			if not token.is_empty(): hello[BRIDGE_TOKEN_HELLO_FIELD] = token
+			_send_json(hello)
 			_hello_sent = true
 		while _socket.get_available_packet_count() > 0:
 			_handle_packet(_socket.get_packet().get_string_from_utf8())

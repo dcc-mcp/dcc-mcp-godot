@@ -422,6 +422,122 @@ def atomic_write(
         raise
 
 
+def _source_is_release() -> bool:
+    """True when the addon comes from an installed release, not a dev checkout.
+
+    Release status is derived from packaging metadata, never from whether a
+    manifest happens to be present. A release whose manifest is missing or
+    unreadable is still a release and must fail closed; treating manifest
+    absence as "dev" would let it re-mint a digest from the very bytes being
+    installed, which is self-certification. An editable/dev checkout (or a
+    source tree with no installed distribution) is the only case where a local
+    manifest may be minted. ``DCC_MCP_GODOT_DEV_SOURCE=1`` forces dev mode for
+    local source builds that install a wheel without going through the build
+    hook.
+    """
+    import importlib.metadata
+
+    if os.environ.get("DCC_MCP_GODOT_DEV_SOURCE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    try:
+        distribution = importlib.metadata.distribution("dcc-mcp-godot")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    # An editable install points at a source tree; it is a dev checkout even
+    # though a distribution record exists.
+    try:
+        direct = json.loads(distribution.read_text("direct_url.json") or "{}")
+        if isinstance(direct, dict) and isinstance(direct.get("dir_info"), dict):
+            if direct["dir_info"].get("editable"):
+                return False
+    except (OSError, ValueError, TypeError):
+        pass
+    # A non-editable installed distribution is a release regardless of where
+    # its files live: user-site installs sit outside the default purelib path.
+    # distribution.files ties the running package to the recorded wheel.
+    package = Path(__file__).resolve()
+    files = distribution.files
+    if files is None:
+        # A non-editable install whose file index (RECORD) is missing or
+        # unreadable is release uncertainty, not a dev checkout. Fail closed in
+        # the manifest path rather than silently re-minting a self-certified
+        # digest from the staged bytes. Explicit dev mode is checked above.
+        return True
+    try:
+        locate = getattr(distribution, "locate_file", lambda entry: Path(entry))
+        return any(
+            package == locate(entry).resolve()
+            for entry in files
+            if str(entry).replace("\\", "/").endswith("install_project.py")
+        )
+    except (OSError, ValueError, TypeError):
+        # A corrupt index is also uncertainty; never downgrade to dev.
+        return True
+
+
+def _verify_shipped_manifest(destination: Path) -> bool:
+    """Verify a manifest that ships with the addon; never mint a new one here.
+
+    A manifest missing or unreadable at install time means the release payload
+    is incomplete. Minting a replacement from the staged bytes would bless
+    whatever content is present, so this fails closed. Unowned files are
+    tolerated: an upgrade deliberately preserves files the receipt does not
+    own, and those must not invalidate the release-owned files being verified.
+    The strict full-tree check remains in force for every other caller.
+    """
+    from .addon_manifest import (
+        MANIFEST_NAME,
+        SIGNING_KEY_ENV,
+        _relative_files,
+        load_manifest,
+        verify_manifest,
+    )
+
+    shipped = load_manifest(destination)
+    if shipped is None:
+        return False
+    # Every file in the release source is owned by the release; preserved extras
+    # in the destination are not. Requiring the source set here keeps `allow_extra`
+    # from accepting a manifest that omits a shipped file such as capabilities.gd.
+    source = addon_source()
+    required = {
+        path.relative_to(source).as_posix()
+        for path in _relative_files(source)
+        if path.name != MANIFEST_NAME
+    }
+    # A configured signing key means updates must carry a valid HMAC, not just
+    # matching checksums; otherwise a matching unsigned replacement manifest
+    # would pass installation while `verify-addon` rejects the same tree.
+    require_signature = bool(os.environ.get(SIGNING_KEY_ENV))
+    return bool(
+        verify_manifest(
+            destination,
+            shipped,
+            allow_extra=True,
+            require_signature=require_signature,
+            required_paths=required,
+        )["ok"]
+    )
+
+
+def _write_installed_manifest(destination: Path) -> None:
+    """Verify the shipped manifest for a release; mint one only for a dev tree.
+
+    Release installs verify the manifest stamped into the wheel from the exact
+    shipped bytes. A tampered, truncated, or missing release manifest is
+    refused rather than regenerated. Only an editable/dev checkout mints a
+    local manifest, and that manifest is never treated as a release signature.
+    """
+    from .addon_manifest import SIGNING_KEY_ENV, write_manifest
+
+    if _source_is_release():
+        if not _verify_shipped_manifest(destination):
+            raise ReceiptError("installed_addon_manifest_missing_or_invalid")
+        return
+    key = os.environ.get(SIGNING_KEY_ENV)
+    write_manifest(destination, signing_key=key.encode("utf-8") if key else None)
+
+
 def install_addon(project: Path, *, overwrite: bool = False) -> Path:
     """Copy the EditorPlugin for the legacy install-only entry point."""
     project = project.resolve()
@@ -432,7 +548,29 @@ def install_addon(project: Path, *, overwrite: bool = False) -> Path:
     destination = project / "addons" / "dcc_mcp_godot"
     if destination.exists() and not overwrite:
         raise FileExistsError(f"Addon already exists: {destination}; pass --force to replace it")
-    shutil.copytree(addon_source(), destination, dirs_exist_ok=overwrite)
+    # Stage and verify before touching the destination: a rejected update must
+    # leave the previously installed addon intact (the legacy path has no
+    # receipt transaction to roll it back).
+    staged = destination.parent / f".{destination.name}.legacy-stage-{uuid.uuid4().hex}"
+    backup = destination.parent / f".{destination.name}.legacy-backup-{uuid.uuid4().hex}"
+    try:
+        shutil.copytree(addon_source(), staged)
+        _write_installed_manifest(staged)
+    except Exception:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    had_destination = destination.exists()
+    try:
+        if had_destination:
+            shutil.move(str(destination), str(backup))
+        shutil.move(str(staged), str(destination))
+    except Exception:
+        if had_destination and backup.exists() and not destination.exists():
+            shutil.move(str(backup), str(destination))
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
     return destination
 
 
@@ -468,6 +606,7 @@ def stage_addon(
             shutil.copytree(addon_source(), staged, dirs_exist_ok=True)
         else:
             shutil.copytree(addon_source(), staged)
+        _write_installed_manifest(staged)
         if had_destination:
             os.replace(destination, backup)
             if backup_binding is not None:
@@ -486,12 +625,22 @@ def stage_addon(
 
 
 def _merge_late_unowned_files(destination: Path, backup: Path) -> None:
+    from .addon_manifest import MANIFEST_NAME
+
     source = addon_source()
     packaged = {path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file()}
     _ensure_tree_safe(destination)
     _ensure_tree_safe(backup)
     for path in sorted(destination.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         if path.is_dir() or path.relative_to(destination).as_posix() in packaged:
+            continue
+        # The root integrity manifest is installer-generated, not a user file.
+        # The staged copy may be minted from a dev tree and absent from
+        # addon_source; moving it over the backup would pair old scripts with a
+        # new manifest and fail validation with owned_file_tampered. Only the
+        # root manifest is special: a nested same-named file is unowned content
+        # and must still be preserved.
+        if path == destination / MANIFEST_NAME:
             continue
         relative = path.relative_to(destination)
         target = backup / relative
@@ -612,6 +761,26 @@ def write_receipt(
             if expected is None or digest != expected:
                 raise ReceiptError("owned_file_changed_since_verify")
         owned_files.append({"path": path.relative_to(project).as_posix(), "sha256": digest})
+    # The integrity manifest is derived from the installed bytes at stage time.
+    # Include it in ownership so uninstall removes it and any post-install edit
+    # is detected by the same receipt check as the rest of the addon. A release
+    # wheel already ships the manifest inside the source tree, so the loop above
+    # recorded it; add it only for a dev checkout that mints it after staging.
+    # Recording a path twice trips ``owned_path_duplicate`` on validation and
+    # makes an otherwise valid install impossible to commit.
+    from .addon_manifest import MANIFEST_NAME
+
+    manifest_path = destination / MANIFEST_NAME
+    manifest_relative = manifest_path.relative_to(project).as_posix()
+    recorded = {entry["path"] for entry in owned_files}
+    if manifest_path.is_file() and manifest_relative not in recorded:
+        _lstat_regular_file(manifest_path, "owned_file_not_regular")
+        manifest_digest = _sha256(manifest_path)
+        if expected_digests is not None:
+            expected = expected_digests.get(MANIFEST_NAME)
+            if expected is None or manifest_digest != expected:
+                raise ReceiptError("owned_file_changed_since_verify")
+        owned_files.append({"path": manifest_relative, "sha256": manifest_digest})
     if not owned_files:
         raise ReceiptError("owned_files_empty")
     target = receipt_path(project)

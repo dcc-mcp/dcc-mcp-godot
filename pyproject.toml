@@ -21,7 +21,12 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Games/Entertainment",
 ]
-dependencies = ["dcc-mcp-core>=0.22.2,<1.0.0", "websockets>=12", "Pillow>=10"]
+dependencies = [
+  "dcc-mcp-core>=0.22.2,<1.0.0",
+  "websockets>=12",
+  "Pillow>=10",
+  "pywin32; sys_platform == 'win32'",
+]
 
 [project.urls]
 Homepage = "https://github.com/dcc-mcp/dcc-mcp-godot"
@@ -41,6 +46,9 @@ godot = "dcc_mcp_godot:GodotMcpServer"
 [tool.hatch.build.targets.wheel]
 packages = ["src/dcc_mcp_godot"]
 artifacts = ["src/dcc_mcp_godot/skills/**", "src/dcc_mcp_godot/godot_addon/**"]
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -105,6 +105,73 @@ def test_editor_screenshot_uses_the_same_off_thread_finalizer(monkeypatch, tmp_p
     assert not raw_path.exists()
 
 
+def test_screenshot_refuses_a_symlinked_output_directory(tmp_path):
+    """A symlinked parent must not let the PNG be published outside the project."""
+    import os
+
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linked = project / "linked"
+    try:
+        os.symlink(outside, linked, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is not permitted in this environment")
+
+    raw_path = linked / "game.png.dcc-mcp-1.raw"
+    output_path = linked / "game.png"
+    raw_path.write_bytes(bytes((255, 0, 0, 255)))
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        finalize_screenshot(
+            {
+                "path": "res://linked/game.png",
+                "width": 1,
+                "height": 1,
+                "__raw_snapshot__": {
+                    "path": str(raw_path),
+                    "output_path": str(output_path),
+                    "format": "rgba8",
+                    "byte_length": 4,
+                },
+            }
+        )
+    assert not (outside / "game.png").exists()
+    assert not raw_path.exists()
+
+
+def test_screenshot_refuses_a_resolved_output_outside_the_staging_root(tmp_path):
+    """A path escaping the trusted staging parent is refused even without a link."""
+    staging = tmp_path / "project" / ".dcc-mcp"
+    staging.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    raw_path = staging / "game.png.dcc-mcp-1.raw"
+    raw_path.write_bytes(bytes((255, 0, 0, 255)))
+    output_path = outside / "game.png"
+
+    # The staging/output parent binding check rejects a resolved escape before
+    # any bytes are published, and the confinement check cleans up the staging
+    # file on failure.
+    with pytest.raises(ValueError):
+        finalize_screenshot(
+            {
+                "path": "res://.dcc-mcp/game.png",
+                "width": 1,
+                "height": 1,
+                "__raw_snapshot__": {
+                    "path": str(raw_path),
+                    "output_path": str(output_path),
+                    "format": "rgba8",
+                    "byte_length": 4,
+                },
+            }
+        )
+    assert not output_path.exists()
+    assert not raw_path.exists()
+
+
 def test_screenshot_snapshot_size_mismatch_fails_closed_and_removes_staging_file(tmp_path):
     raw_path = tmp_path / "game.png.dcc-mcp-3.raw"
     output_path = tmp_path / "game.png"

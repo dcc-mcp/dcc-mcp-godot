@@ -228,6 +228,7 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"get_export_info": return _get_export_info()
 		"get_export_job_context": return _get_export_job_context()
 		"get_project_test_context": return _get_project_test_context()
+		"verify_addon_integrity": return _verify_addon_integrity(params)
 		"create_fire_vfx": return _create_fire_vfx(params)
 		"create_dynamic_fire_vfx": return _create_vfx_node(params, false)
 		"create_spell_projectile": return _create_vfx_node(params, true)
@@ -319,7 +320,7 @@ func _uid_to_path(params: Dictionary) -> Dictionary:
 
 
 func _path_to_uid(params: Dictionary) -> Dictionary:
-	var path_error := _validated_path(params.get("path", ""), [])
+	var path_error := _validated_path(params.get("path", ""), [], false)
 	if path_error.has("error"):
 		return _error(path_error.error)
 	var uid := ResourceLoader.get_resource_uid(path_error.path)
@@ -427,6 +428,9 @@ func _open_scene(params: Dictionary) -> Dictionary:
 func _delete_scene(params: Dictionary) -> Dictionary:
 	var checked := _existing_path(params.get("path", ""), ["tscn"])
 	if checked.has("error"): return _error(checked.error)
+	# Deletion is a write: the read-only _existing_path check alone would allow
+	# a linked parent to redirect the removal outside the project.
+	if not _write_is_confined(checked.path): return _error(_write_confinement_error(checked.path))
 	var root := EditorInterface.get_edited_scene_root()
 	if root != null and root.scene_file_path == checked.path:
 		return _error("Close the scene before deleting it")
@@ -474,9 +478,18 @@ func _save_scene(params: Dictionary) -> Dictionary:
 		if checked.has("error"): return _error(checked.error)
 		EditorInterface.save_scene_as(checked.path, false)
 		return {"saved": true, "scene_path": checked.path}
-	if DisplayServer.get_name() == "headless" and not root.scene_file_path.is_empty():
-		EditorInterface.save_scene_as(root.scene_file_path, false)
-		return {"saved": true, "scene_path": root.scene_file_path}
+	# An implicit save (no explicit path) must not bypass the write denylist.
+	# The current scene file is reachable via _open_scene too, so a scene under
+	# res://.godot/ can be opened then saved by omitting path. Validate it before
+	# either save branch, including the headless re-save path.
+	var implicit := root.scene_file_path
+	if not implicit.is_empty():
+		# Confinement only: the open scene may be a binary .scn, and the explicit
+		# save-as .tscn restriction must not apply to an implicit save.
+		if not _write_is_confined(implicit): return _error(_write_confinement_error(implicit))
+	if DisplayServer.get_name() == "headless" and not implicit.is_empty():
+		EditorInterface.save_scene_as(implicit, false)
+		return {"saved": true, "scene_path": implicit}
 	var save_error := EditorInterface.save_scene()
 	if save_error != OK: return _error("Unable to save scene: %s" % error_string(save_error))
 	return {"saved": true, "scene_path": root.scene_file_path}
@@ -1480,12 +1493,23 @@ func _set_editor_selection(params: Dictionary) -> Dictionary:
 
 
 func _reload_plugin() -> Dictionary:
+	# Mandatory pre-update integrity gate: a reload activates whatever addon
+	# bytes are currently installed, so refuse to proceed when the release
+	# manifest is missing or does not match. This is not a separate opt-in
+	# command -- every in-editor reload/update passes through it.
+	# A configured signing key makes signatures mandatory for updates, matching
+	# the adapter-side CLI policy. Without a key, checksum verification still
+	# gates the reload so corrupted/unknown content is refused.
+	var require_signature := not OS.get_environment("DCC_MCP_ADDON_SIGNING_KEY").strip_edges().is_empty()
+	var integrity := _verify_addon_integrity({"require_signature": require_signature})
+	if integrity.has("__error__") or not bool(integrity.get("ok", false)):
+		return _error("Addon integrity gate failed; refusing to reload: %s" % str(integrity.get("__error__", integrity.get("problems", []))))
 	# Disabling the plugin synchronously destroys this very call stack before
 	# the matching enable can run. Queue both operations on the persistent
 	# EditorInterface singleton so the RPC response completes first.
 	EditorInterface.set_plugin_enabled.call_deferred("dcc_mcp_godot", false)
 	EditorInterface.set_plugin_enabled.call_deferred("dcc_mcp_godot", true)
-	return {"reloading": true}
+	return {"reloading": true, "integrity_verified_files": int(integrity.get("verified_files", 0))}
 
 
 func _reload_project() -> Dictionary:
@@ -1797,7 +1821,12 @@ func _get_scene_dependencies(params: Dictionary) -> Dictionary:
 
 func _cross_scene_set_property(params: Dictionary) -> Dictionary:
 	var changed: Array[String] = []
-	for path in _collect_files("res://", ["tscn"]):
+	# Validate every candidate before the first save: a late protected path would
+	# otherwise leave earlier scenes modified while the RPC reports an error.
+	var candidates := _collect_files("res://", ["tscn"])
+	for path in candidates:
+		if not _write_is_confined(path): return _error(_write_confinement_error(path))
+	for path in candidates:
 		var packed = load(path)
 		if not packed is PackedScene: continue
 		var root = packed.instantiate()
@@ -1908,6 +1937,144 @@ func _get_project_test_context() -> Dictionary:
 	config.close()
 	return {"project_path": ProjectSettings.globalize_path("res://"),
 		"executable": OS.get_executable_path(), "engine_version": Engine.get_version_info().string}
+
+
+# Normalize a parsed JSON value into the form Python's json.dumps(sort_keys=True,
+# separators=(",", ":")) emits: sorted object keys and whole numbers as ints.
+# Godot's JSON parser yields floats for every number, so without this step a
+# schema value of 1 would serialize as "1.0" and break HMAC parity with the
+# release signer.
+func _json_canonical(value) -> Variant:
+	if value is Dictionary:
+		var out := {}
+		var keys = value.keys()
+		keys.sort()
+		for k in keys:
+			out[str(k)] = _json_canonical(value[k])
+		return out
+	elif value is Array:
+		var out := []
+		for item in value:
+			out.append(_json_canonical(item))
+		return out
+	elif value is float and is_equal_approx(value, round(value)):
+		return int(value)
+	return value
+
+
+func _verify_addon_integrity(params: Dictionary) -> Dictionary:
+	# In-editor verifier: compare every addon file's SHA-256 against the release
+	# manifest shipped with the addon. Verification is fail-closed: a missing or
+	# malformed manifest, a missing/extra file, or a digest mismatch is reported
+	# as an error so a caller can refuse to update. When "require_signature" is
+	# true the manifest's HMAC is checked here too, using a signing key supplied
+	# in params or the environment; a claimed "signed" flag alone is never
+	# sufficient to authenticate a manifest.
+	for field in params:
+		if field not in ["require_signature", "signing_key"]: return _error("Unsupported addon integrity field: %s" % field)
+	if params.has("require_signature") and not params.require_signature is bool:
+		return _error("require_signature must be a boolean")
+	var require_signature := bool(params.get("require_signature", false))
+	var addon_dir := "res://addons/dcc_mcp_godot"
+	var manifest_name := ".dcc-mcp-manifest.json"
+	var manifest_path := addon_dir + "/" + manifest_name
+	var manifest_file := FileAccess.open(manifest_path, FileAccess.READ)
+	if manifest_file == null: return _error("Addon integrity manifest is missing")
+	# Check the length before reading: get_as_text() would otherwise allocate and
+	# decode the entire oversized file on the editor thread before we reject it.
+	if manifest_file.get_length() > 1048576:
+		manifest_file.close()
+		return _error("Addon integrity manifest exceeds bounded size")
+	var manifest_text := manifest_file.get_as_text()
+	manifest_file.close()
+	var parsed = JSON.parse_string(manifest_text)
+	if not parsed is Dictionary: return _error("Addon integrity manifest is malformed")
+	var manifest: Dictionary = parsed
+	if int(manifest.get("schema", -1)) != 1 or str(manifest.get("algorithm", "")) != "sha256":
+		return _error("Addon integrity manifest uses an unsupported schema")
+	var declared = manifest.get("files", {})
+	if not declared is Dictionary: return _error("Addon integrity manifest file table is invalid")
+	var signed := bool(manifest.get("signed", false))
+	var signature_verified := false
+	if signed:
+		# Compute the HMAC over the canonical document exactly the way the Python
+		# builder does: sorted keys, no spaces, integer values kept as integers.
+		# Godot parses all JSON numbers as floats, so normalize whole numbers back
+		# to ints (schema: 1 must stay "1", not "1.0") before stringifying.
+		var key_text := str(params.get("signing_key", OS.get_environment("DCC_MCP_ADDON_SIGNING_KEY")))
+		var expected_signature := str(manifest.get("signature", ""))
+		if not key_text.is_empty() and expected_signature.length() == 64:
+			var unsigned: Dictionary = manifest.duplicate(true)
+			unsigned.erase("signature")
+			var canonical: Dictionary = _json_canonical(unsigned)
+			var context := HMACContext.new()
+			# 2 is HMACContext's SHA-256 method id (verified against Python's
+			# hmac.new(key, canonical_json, sha256) on Godot 4.7).
+			if context.start(2, key_text.to_utf8_buffer()) == OK:
+				context.update(JSON.stringify(canonical).to_utf8_buffer())
+				var digest := context.finish().hex_encode()
+				signature_verified = digest == expected_signature
+	if require_signature and not signature_verified:
+		return _error("Addon integrity signature could not be verified")
+	var problems: Array[String] = []
+	var verified := 0
+	# Full-tree traversal including dot-prefixed entries. The shared _collect_files
+	# is bounded by MAX_RESULTS and skips hidden files, so it cannot prove the tree
+	# is complete; use a dedicated unbounded walk and fail closed at the cap.
+	var present_files: Array[String] = []
+	var traversal = _collect_all_addon_files(addon_dir, present_files, 0)
+	if traversal != 0: return _error("Addon integrity traversal incomplete")
+	for present in present_files:
+		var rel := present.trim_prefix(addon_dir + "/")
+		if rel == manifest_name: continue
+		if rel.ends_with(".uid"): continue
+		if not declared.has(rel): problems.append("unexpected:%s" % rel)
+	for name in declared.keys():
+		var key := str(name)
+		if key.ends_with(".uid"): continue
+		var expected := str(declared[key])
+		if not expected.begins_with("sha256:"):
+			problems.append("invalid_digest:%s" % key)
+			continue
+		var file_path := addon_dir.path_join(key)
+		if not FileAccess.file_exists(file_path):
+			problems.append("missing:%s" % key)
+			continue
+		var actual := FileAccess.get_sha256(file_path)
+		if actual.is_empty() or not "sha256:%s" % actual == expected:
+			problems.append("digest_mismatch:%s" % key)
+			continue
+		verified += 1
+	if not problems.is_empty():
+		return {"ok": false, "signed": signed, "signature_verified": signature_verified, "verified_files": verified, "problems": problems}
+	return {"ok": true, "signed": signed, "signature_verified": signature_verified, "verified_files": verified, "problems": []}
+
+
+# Enumerate every file under a res:// directory, including dot-prefixed entries.
+# Returns 0 on success or a non-zero code when the traversal exceeded its bound.
+func _collect_all_addon_files(path: String, output: Array[String], depth: int) -> int:
+	if depth > 64 or output.size() >= 100000: return 1
+	var directory := DirAccess.open(path)
+	if directory == null: return 1
+	# Godot filters dot-prefixed entries unless include_hidden is requested;
+	# without it an undeclared hidden file would escape verification.
+	directory.set_include_hidden(true)
+	directory.list_dir_begin()
+	var name := directory.get_next()
+	while not name.is_empty():
+		if name == "." or name == "..":
+			name = directory.get_next()
+			continue
+		var child := path.path_join(name)
+		if directory.current_is_dir():
+			if _collect_all_addon_files(child, output, depth + 1) != 0:
+				directory.list_dir_end()
+				return 1
+		else:
+			output.append(child)
+		name = directory.get_next()
+	directory.list_dir_end()
+	return 0
 
 
 func _get_export_info() -> Dictionary:
@@ -2033,6 +2200,8 @@ func _create_vfx_node(params: Dictionary, projectile: bool) -> Dictionary:
 func _new_vfx_directory(directory) -> Dictionary:
 	if not directory is String or directory.length() > 500 or not directory.begins_with("res://"):
 		return _error("directory must be a new folder below res://")
+	if not _write_is_confined(directory):
+		return _error(_write_confinement_error(directory))
 	var cursor := "res://"
 	for component in directory.trim_prefix("res://").split("/"):
 		if component.is_empty() or component in [".", ".."] or component != component.validate_filename():
@@ -2274,6 +2443,7 @@ func _read_resource(params: Dictionary) -> Dictionary:
 func _edit_resource(params: Dictionary) -> Dictionary:
 	var checked := _existing_path(params.get("path", ""), ["tres", "res"])
 	if checked.has("error"): return _error(checked.error)
+	if not _write_is_confined(checked.path): return _error(_write_confinement_error(checked.path))
 	var resource = load(checked.path)
 	if resource == null: return _error("Unable to load resource")
 	for key in (params.get("properties", {}) as Dictionary):
@@ -3094,6 +3264,7 @@ func _theme(params: Dictionary) -> Theme:
 func _set_theme_item(kind: String, params: Dictionary) -> Dictionary:
 	var theme := _theme(params)
 	if theme == null: return _error("Theme resource not found")
+	if not _write_is_confined(theme.resource_path): return _error(_write_confinement_error(theme.resource_path))
 	var item := StringName(str(params.get("item", "")))
 	var type_name := StringName(str(params.get("type", "Control")))
 	match kind:
@@ -3697,6 +3868,11 @@ func _search_project_files(params: Dictionary) -> Dictionary:
 func _move_project_file(params: Dictionary, rename_only: bool) -> Dictionary:
 	var source_checked := _existing_path(params.get("from_path", ""), [])
 	if source_checked.has("error"): return _error(source_checked.error)
+	# _existing_path validates the source as a read target and therefore exempts
+	# it from the write denylist. Moving or renaming mutates that path too, so
+	# a protected file must never be relocated out from under the editor.
+	if not _write_is_confined(source_checked.path):
+		return _error(_write_confinement_error(source_checked.path))
 	var destination_raw := str(params.get("to_path", params.get("new_name", "")))
 	if rename_only and not destination_raw.contains("/"):
 		destination_raw = source_checked.path.get_base_dir().path_join(destination_raw)
@@ -3937,6 +4113,8 @@ func _visual_shader_create(params: Dictionary) -> Dictionary:
 func _visual_shader_add_node(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
+	var checked := _validated_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return _error(checked.error)
 	var node_type := str(params.get("node_type", ""))
 	if not ClassDB.class_exists(node_type): return _error("Unknown VisualShaderNode class: %s" % node_type)
 	var instance = ClassDB.instantiate(node_type)
@@ -3947,14 +4125,16 @@ func _visual_shader_add_node(params: Dictionary) -> Dictionary:
 	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
 	var id := shader.get_valid_node_id(graph_type)
 	shader.add_node(graph_type, instance, _vector2(params.get("position", [0, 0])), id)
-	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	var error := ResourceSaver.save(shader, checked.path)
 	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
-	return {"added": true, "path": str(params.get("path", "")), "node_id": id, "node_type": node_type, "graph_type": graph_type}
+	return {"added": true, "path": checked.path, "node_id": id, "node_type": node_type, "graph_type": graph_type}
 
 
 func _visual_shader_connect(params: Dictionary) -> Dictionary:
 	var shader := _visual_shader(params)
 	if shader == null: return _error("path must identify a VisualShader resource")
+	var checked := _validated_path(params.get("path", ""), ["tres", "res"])
+	if checked.has("error"): return _error(checked.error)
 	var graph_type := _visual_shader_graph_type(shader, params)
 	if graph_type == VisualShader.Type.TYPE_MAX: return _error("Unknown graph_stage for VisualShader")
 	var from_node := int(params.get("from_node", -1))
@@ -3966,7 +4146,7 @@ func _visual_shader_connect(params: Dictionary) -> Dictionary:
 	var connect_error := shader.connect_nodes(graph_type, from_node, from_port, to_node, to_port)
 	if connect_error != OK:
 		return _error("Unable to connect VisualShader nodes: %s" % error_string(connect_error))
-	var error := ResourceSaver.save(shader, str(params.get("path", "")))
+	var error := ResourceSaver.save(shader, checked.path)
 	if error != OK: return _error("Unable to save VisualShader: %s" % error_string(error))
 	return {"connected": true, "from_node": from_node, "from_port": from_port, "to_node": to_node, "to_port": to_port}
 
@@ -4020,6 +4200,7 @@ func _edit_text(params: Dictionary, extensions: Array) -> Dictionary:
 
 
 func _write_text(path: String, source: String) -> Dictionary:
+	if not _write_is_confined(path): return _error(_write_confinement_error(path))
 	var expected_bytes := source.to_utf8_buffer()
 	var byte_count := expected_bytes.size()
 	if byte_count > MAX_TEXT_BYTES: return _error("Text exceeds %d bytes" % MAX_TEXT_BYTES)
@@ -4060,17 +4241,19 @@ func _unsupported_params(params: Dictionary, supported: Array) -> PackedStringAr
 	return unsupported
 
 
-func _validated_path(raw_path, extensions: Array) -> Dictionary:
+func _validated_path(raw_path, extensions: Array, for_write: bool = true) -> Dictionary:
 	var path := str(raw_path).replace("\\", "/")
 	if not path.begins_with("res://") or ".." in path or path.ends_with("/"):
 		return {"error": "Path must be a file below res:// without '..'"}
+	if for_write and not _write_is_confined(path):
+		return {"error": _write_confinement_error(path)}
 	if not extensions.is_empty() and path.get_extension().to_lower() not in extensions:
 		return {"error": "Path extension must be one of: %s" % ", ".join(extensions)}
 	# A text-only res:// check is not a boundary: a symlink inside the project
 	# can point at any host path, and FileAccess follows it. Reject every path
 	# with a symlink component, including ancestors of not-yet-created files.
 	if _path_contains_symlink(path):
-		return {"error": "Path crosses a symlink and is not confined to the project"}
+		return {"error": "Path must not traverse a symbolic link out of the project"}
 	return {"path": path}
 
 
@@ -4096,7 +4279,7 @@ func _validated_directory(raw_path: String) -> Dictionary:
 	if not path.begins_with("res://") or ".." in path:
 		return {"error": "Directory must be below res:// without '..'"}
 	if _path_contains_symlink(path):
-		return {"error": "Directory crosses a symlink and is not confined to the project"}
+		return {"error": "Directory must not traverse a symbolic link out of the project"}
 	var directory := DirAccess.open(path)
 	if directory == null: return {"error": "Directory not found: %s" % path}
 	# `res://` is the project root, not a trailing slash to strip. Trimming it
@@ -4105,8 +4288,80 @@ func _validated_directory(raw_path: String) -> Dictionary:
 	return {"path": path.trim_suffix("/")}
 
 
+# Central write denylist. Project configuration and Godot's private cache are
+# reserved for the editor and installer; no general-purpose write tool may
+# create, replace, or stage a file under those names. Component matching is
+# case-insensitive and applies at every depth so res://x/project.godot and a
+# Windows-style res://.godot\cache path are rejected too.
+const PROTECTED_WRITE_COMPONENTS := ["project.godot", "override.cfg", ".godot"]
+
+
+func _write_is_confined(path: String) -> bool:
+	return _write_confinement_error(path).is_empty()
+
+
+func _write_confinement_error(path: String) -> String:
+	# Resolve res://-relative targets before deciding: a caller may spell a
+	# protected file via an absolute global path or a symlinked directory, and
+	# the denylist must apply to the path that will actually be written.
+	var resolved := path.replace("\\", "/")
+	var resource_path := resolved
+	if resolved.begins_with("res://"):
+		resolved = ProjectSettings.globalize_path(resolved).replace("\\", "/")
+	else:
+		# Globalized absolute paths (the host hands those to the adapter when
+		# staging a screenshot) must localize back into the project before their
+		# components can be inspected for links. An absolute path that does not
+		# localize stays absolute and is rejected by the containment check below.
+		resource_path = ProjectSettings.localize_path(resolved).replace("\\", "/")
+	var components := resolved.to_lower().split("/")
+	for component in components:
+		if component in PROTECTED_WRITE_COMPONENTS:
+			if component == ".godot": return "Write to Godot's private .godot/ directory is forbidden"
+			return "Write to project configuration is forbidden"
+	# A target that resolves outside the project is never writable, even when
+	# the spelling contains no protected component.
+	if resolved.is_absolute_path() and not _path_is_within_project(resolved):
+		return "Write path must resolve inside the project"
+	# globalize_path is a string operation: it does not follow symlinks. Because
+	# GDScript exposes no path canonicalizer and FileAccess follows links, a
+	# symlink component is the only way a project-looking path can redirect the
+	# write outside the project. Refuse any link in a path we are asked to write.
+	if resource_path.begins_with("res://") and _path_has_symlink(resource_path):
+		return "Write path must not traverse a symbolic link"
+	return ""
+
+
+func _path_is_within_project(global_path: String) -> bool:
+	var project_root := ProjectSettings.globalize_path("res://").replace("\\", "/").rstrip("/")
+	var target := global_path.replace("\\", "/")
+	if target == project_root: return false
+	return target.begins_with(project_root + "/")
+
+
+# Walk a res://-relative path component by component and report any symlink.
+# DirAccess.is_link() works on each entry relative to the directory we open, so
+# this detects links at any depth (including the final file itself). Traversal
+# segments and unknown components are refused so no escape route is left
+# uninspected. A directory that does not exist yet simply has no link to follow
+# and is left for the normal write path to create.
+func _path_has_symlink(resource_path: String) -> bool:
+	var relative := resource_path.trim_prefix("res://")
+	var current := "res://"
+	var parts := relative.split("/")
+	for index in parts.size():
+		var part: String = parts[index]
+		if part.is_empty() or part == ".": continue
+		if part == "..": return true
+		var directory := DirAccess.open(current)
+		if directory == null: return false
+		if directory.is_link(part): return true
+		if index < parts.size() - 1: current = current.path_join(part)
+	return false
+
+
 func _existing_path(raw_path, extensions: Array) -> Dictionary:
-	var checked := _validated_path(raw_path, extensions)
+	var checked := _validated_path(raw_path, extensions, false)
 	if not checked.has("error") and not FileAccess.file_exists(checked.path): return {"error": "Project file not found: %s" % checked.path}
 	return checked
 

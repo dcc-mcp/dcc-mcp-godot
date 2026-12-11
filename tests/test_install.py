@@ -541,3 +541,250 @@ def test_install_addon_copies_packaged_plugin(tmp_path: Path):
 def test_install_addon_requires_godot_project(tmp_path: Path):
     with pytest.raises(ValueError, match="project.godot"):
         install_addon(tmp_path)
+
+
+def test_install_addon_writes_a_verifiable_manifest(tmp_path: Path):
+    from dcc_mcp_godot import addon_manifest
+
+    (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
+
+    destination = install_addon(tmp_path)
+    document = addon_manifest.load_manifest(destination)
+    assert document is not None
+    report = addon_manifest.verify_manifest(destination, document)
+    assert report["ok"] is True
+    assert report["verified_files"] > 0
+
+
+def test_release_install_refuses_to_regenerate_a_missing_or_invalid_manifest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A release payload must fail closed instead of self-certifying its bytes.
+
+    When the packaged addon ships a manifest (as release wheels do), an install
+    whose copied manifest is missing or invalid must be refused. Regenerating a
+    digest from the staged bytes would make integrity verification circular.
+    """
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    # This fixture builds an unsigned manifest; a configured signing key would
+    # make the verification under test fail for an unrelated reason.
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    (tmp_path / "project.godot").write_text("[application]\n", encoding="utf-8")
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+
+    # Simulate a release source that ships a manifest. Keep the source separate
+    # from the install destination so deleting the destination manifest does not
+    # also delete the source manifest.
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    # Release status is independent of manifest presence: force it via metadata
+    # so a missing manifest fails closed instead of being misread as dev mode.
+    monkeypatch.setattr(install_project, "_source_is_release", lambda: True)
+    document = addon_manifest.build_manifest(source)
+    manifest_text = json.dumps(document, sort_keys=True, indent=2) + "\n"
+    (source / addon_manifest.MANIFEST_NAME).write_text(manifest_text, encoding="utf-8")
+    (destination / addon_manifest.MANIFEST_NAME).write_text(manifest_text, encoding="utf-8")
+
+    # A clean release install verifies the shipped manifest without regenerating.
+    install_project._write_installed_manifest(destination)
+    assert addon_manifest.load_manifest(destination) == document
+
+    # A missing manifest must be refused, not minted from the staged bytes.
+    (destination / addon_manifest.MANIFEST_NAME).unlink()
+    with pytest.raises(install_project.ReceiptError, match="installed_addon_manifest"):
+        install_project._write_installed_manifest(destination)
+    assert not (destination / addon_manifest.MANIFEST_NAME).exists()
+
+    # An unreadable/invalid manifest must also be refused.
+    (destination / addon_manifest.MANIFEST_NAME).write_text("not json", encoding="utf-8")
+    with pytest.raises(install_project.ReceiptError, match="installed_addon_manifest"):
+        install_project._write_installed_manifest(destination)
+    assert (destination / addon_manifest.MANIFEST_NAME).read_text(encoding="utf-8") == "not json"
+
+
+def test_receipt_records_shipped_manifest_once(tmp_path: Path, monkeypatch) -> None:
+    """A release source shipping a manifest must not duplicate it in the receipt.
+
+    The source loop already records every shipped file. Appending the manifest
+    a second time produced ``owned_path_duplicate`` and made a normal wheel
+    install impossible to validate.
+    """
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "project.godot").write_text("[application]\n", encoding="utf-8")
+    destination = project / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    document = addon_manifest.build_manifest(source)
+    (source / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True), encoding="utf-8"
+    )
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    # Ship the same manifest bytes into the installed tree.
+    import shutil
+
+    for item in source.iterdir():
+        if item.is_file():
+            shutil.copy2(item, destination / item.name)
+
+    receipt_path = install_project.write_receipt(
+        project,
+        destination,
+        plugin_config_action="entry_added",
+        godot={"path": str(tmp_path / "godot"), "version": "4.4.1"},
+        python=Path("python"),
+    )
+    entries = json.loads(receipt_path.read_text(encoding="utf-8"))["owned_files"]
+    paths = [entry["path"] for entry in entries]
+    assert len(paths) == len(set(paths))
+    # The installed tree validates without an owned_path_duplicate error.
+    loaded, owned = install_project.validate_receipt(project)
+    assert len(owned) == len(paths)
+
+
+def test_unowned_files_survive_a_release_upgrade(tmp_path: Path, monkeypatch) -> None:
+    """An upgrade preserves unowned files and still verifies the release manifest."""
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    destination = project / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    monkeypatch.setattr(install_project, "_source_is_release", lambda: True)
+    document = addon_manifest.build_manifest(source)
+    manifest = json.dumps(document, sort_keys=True)
+    (source / addon_manifest.MANIFEST_NAME).write_text(manifest, encoding="utf-8")
+
+    # An unowned file created by a previous install must be preserved and must
+    # not make verification of the owned release files fail.
+    (destination / "user-note.txt").write_text("keep me\n", encoding="utf-8")
+    (destination / addon_manifest.MANIFEST_NAME).write_text(manifest, encoding="utf-8")
+
+    backup = install_project.stage_addon(destination)
+    assert backup is not None
+    assert (destination / "user-note.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert addon_manifest.load_manifest(destination) is not None
+
+
+def test_dev_source_tree_still_mints_a_local_manifest(tmp_path: Path, monkeypatch) -> None:
+    """Editable/dev checkout (no shipped manifest) still gets a local manifest."""
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    empty_source = tmp_path / "source"
+    empty_source.mkdir()
+    monkeypatch.setattr(install_project, "addon_source", lambda: empty_source)
+    monkeypatch.setattr(install_project, "_source_is_release", lambda: False)
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    install_project._write_installed_manifest(destination)
+    document = addon_manifest.load_manifest(destination)
+    assert document is not None
+    assert document["signed"] is False
+
+
+def test_release_install_enforces_signature_policy(tmp_path: Path, monkeypatch) -> None:
+    """A configured signing key must make release installs require a valid HMAC.
+
+    Matching checksums in an unsigned replacement manifest are not enough when
+    the operator has configured signing enforcement; the same tree is rejected
+    by `verify-addon` under that policy.
+    """
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    # The release source defines the files that must be covered by the manifest.
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+
+    # Build an unsigned manifest: valid checksums, no signature.
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+    document = addon_manifest.build_manifest(destination)
+    (destination / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    assert install_project._verify_shipped_manifest(destination) is True
+
+    # With a key configured, the same unsigned manifest must be rejected.
+    monkeypatch.setenv(addon_manifest.SIGNING_KEY_ENV, "test-signing-key")
+    assert install_project._verify_shipped_manifest(destination) is False
+
+
+def test_verify_manifest_rejects_undeclared_release_file(tmp_path: Path, monkeypatch) -> None:
+    """A manifest omitting a release-owned file must fail even with extras allowed."""
+    from dcc_mcp_godot import addon_manifest, install_project
+
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Demo\n", encoding="utf-8")
+    (source / "capabilities.gd").write_text("extends Node\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+    monkeypatch.delenv(addon_manifest.SIGNING_KEY_ENV, raising=False)
+
+    # Manifest declares only plugin.cfg; capabilities.gd is omitted.
+    declared = {"plugin.cfg": addon_manifest.build_manifest(source)["files"]["plugin.cfg"]}
+    document = {
+        "schema": addon_manifest.MANIFEST_SCHEMA,
+        "algorithm": "sha256",
+        "files": declared,
+        "signed": False,
+    }
+    destination = tmp_path / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    for name in ("plugin.cfg", "capabilities.gd"):
+        (destination / name).write_bytes((source / name).read_bytes())
+    (destination / addon_manifest.MANIFEST_NAME).write_text(
+        json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    assert install_project._verify_shipped_manifest(destination) is False
+
+
+def test_legacy_force_failure_preserves_installed_addon(tmp_path: Path, monkeypatch) -> None:
+    """A rejected legacy --force update must leave the old addon in place."""
+    from dcc_mcp_godot import install_project
+
+    project = tmp_path / "project"
+    destination = project / "addons" / "dcc_mcp_godot"
+    destination.mkdir(parents=True)
+    (destination / "plugin.cfg").write_text("[plugin]\nname=Installed\n", encoding="utf-8")
+    (project / "project.godot").write_text("[application]\n", encoding="utf-8")
+
+    source = tmp_path / "release-source"
+    source.mkdir()
+    (source / "plugin.cfg").write_text("[plugin]\nname=Update\n", encoding="utf-8")
+    monkeypatch.setattr(install_project, "addon_source", lambda: source)
+
+    def _reject(_destination):
+        raise install_project.ReceiptError("installed_addon_manifest_missing_or_invalid")
+
+    monkeypatch.setattr(install_project, "_write_installed_manifest", _reject)
+    with pytest.raises(install_project.ReceiptError):
+        install_project.install_addon(project, overwrite=True)
+    assert (destination / "plugin.cfg").read_text(encoding="utf-8") == "[plugin]\nname=Installed\n"

@@ -1417,6 +1417,10 @@ func _typed_error(code: String) -> Dictionary:
 func _screenshot(params: Dictionary) -> Dictionary:
 	var path := str(params.get("path", "res://.dcc-mcp/game.png"))
 	if not _safe_png_path(path): return _error("Screenshot path must be a .png below res://")
+	if not _screenshot_path_is_confined(path): return _error("Screenshot path is under a protected project component")
+	# A lexical res:// check is not enough: a symlinked parent directory would
+	# make the staging write and the published PNG land outside the project.
+	if _path_has_symlink_runtime(path): return _error("Screenshot path must not traverse a symlink")
 	var image := get_viewport().get_texture().get_image()
 	var format_name := "rgba8" if image.get_format() == Image.FORMAT_RGBA8 else ("rgb8" if image.get_format() == Image.FORMAT_RGB8 else "")
 	if format_name.is_empty() or image.has_mipmaps():
@@ -1867,6 +1871,35 @@ func _vector3(value) -> Vector3:
 
 func _safe_png_path(path: String) -> bool:
 	return path.begins_with("res://") and path.ends_with(".png") and ".." not in path
+
+
+# The runtime stages screenshot bytes before the adapter's central denylist
+# sees the published path. Apply the same protected-component check here so
+# nothing is written under project.godot, override.cfg or .godot/ even briefly.
+func _screenshot_path_is_confined(path: String) -> bool:
+	var parts := path.trim_prefix("res://").to_lower().split("/")
+	for part in parts:
+		if part in ["project.godot", "override.cfg", ".godot"]: return false
+	return true
+
+
+# Walk a res:// path component by component and refuse any symlink/reparse
+# component, including the final one. FileAccess follows links, so a linked
+# directory is the only way a project-looking screenshot path can redirect the
+# staged bytes or the published PNG outside the project.
+func _path_has_symlink_runtime(resource_path: String) -> bool:
+	var relative := resource_path.trim_prefix("res://")
+	var current := "res://"
+	var parts := relative.split("/")
+	for index in parts.size():
+		var part: String = parts[index]
+		if part.is_empty() or part == ".": continue
+		if part == "..": return true
+		var directory := DirAccess.open(current)
+		if directory == null: return false
+		if directory.is_link(part): return true
+		if index < parts.size() - 1: current = current.path_join(part)
+	return false
 
 
 func _main_thread_budget_ms(params: Dictionary) -> int:
