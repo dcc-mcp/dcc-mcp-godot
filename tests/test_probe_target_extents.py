@@ -121,3 +121,15 @@ def test_probe_source_fails_closed_on_install_and_editor_exit() -> None:
     )
     # Readiness helper's own NotMeasured is translated to a pre-ready skip.
     assert "except preview_probe.NotMeasured as error:" in body
+
+
+def test_readiness_crash_is_a_harness_failure() -> None:
+    """An editor that exits during the readiness wait must fail, not skip."""
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    body = probe.split("def probe(", 1)[1].split("def _summary(", 1)[0]
+    handler = body.split("except preview_probe.NotMeasured as error:", 1)[1].split(
+        "raise NotMeasured", 1
+    )[0]
+    assert "editor.poll()" in handler
+    assert "status != 0" in handler
+    assert "editor exited during readiness wait" in handler

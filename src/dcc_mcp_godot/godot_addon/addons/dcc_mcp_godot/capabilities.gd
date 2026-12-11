@@ -1354,10 +1354,15 @@ func _target_bounds(target: Node) -> Dictionary:
 		# or vframes the real frame can be fractional (a 9x2 texture with
 		# hframes=2 draws 4.5x2), so rebuild the frame size in floating point.
 		var draw_size := rect2.size
+		# A region-enabled sprite draws only region_rect, so frame division must
+		# start from the region size rather than the whole texture.
+		var source_size := Vector2(texture.get_width(), texture.get_height())
+		if sprite.region_enabled:
+			source_size = sprite.region_rect.size
 		if sprite.hframes > 0:
-			draw_size.x = float(texture.get_width()) / float(sprite.hframes)
+			draw_size.x = source_size.x / float(sprite.hframes)
 		if sprite.vframes > 0:
-			draw_size.y = float(texture.get_height()) / float(sprite.vframes)
+			draw_size.y = source_size.y / float(sprite.vframes)
 		rect2 = Rect2(rect2.position, draw_size)
 		# Sprite2D.get_rect() is expressed in the sprite's local texture space;
 		# a non-zero `offset` and hflip/vflip shift that rectangle within it.
@@ -1477,10 +1482,13 @@ func _finish_target_capture() -> Dictionary:
 			if write_error == OK:
 				# Some hosts only report a flush failure at close. Verify the
 				# persisted byte count so a truncated staging file cannot be
-				# reported as a successful capture.
-				var staged_size := FileAccess.get_size(staging_path)
-				if staged_size != pixels.size():
+				# reported as a successful capture. FileAccess.get_size() is a
+				# 4.5+ API, so reopen for reading and use get_length() (4.4+).
+				var verify_file := FileAccess.open(staging_path, FileAccess.READ)
+				if verify_file == null or verify_file.get_length() != pixels.size():
 					write_error = ERR_FILE_CANT_WRITE
+				if verify_file != null:
+					verify_file.close()
 			if write_error != OK:
 				DirAccess.remove_absolute(ProjectSettings.globalize_path(staging_path))
 				result = _error("Unable to stage target screenshot pixels: %s" % error_string(write_error))

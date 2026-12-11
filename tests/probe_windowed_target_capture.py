@@ -354,10 +354,18 @@ def probe(
         try:
             receipt["readiness"] = preview_probe._wait_for_ready(mcp_url)
         except preview_probe.NotMeasured as error:
-            # The readiness helper raises its own NotMeasured when the editor
-            # stays up but never reports the execution bits ready: a genuine
-            # pre-ready skip. Translate it so this probe records the reason
-            # instead of routing it through the generic harness-failure path.
+            # The readiness helper raises NotMeasured both when the editor stays
+            # up but never becomes ready (a genuine skip) and when it exits
+            # during the wait. A nonzero editor exit is a regression: preserve
+            # its status, record a harness failure, and fail the lane instead
+            # of handing the gate a skippable exit 2.
+            status = editor.poll()
+            if status is not None and status != 0:
+                receipt["editor_exit_status"] = status
+                receipt["readiness_detail"] = error.detail
+                raise RuntimeError(
+                    f"editor exited during readiness wait with status {status}"
+                ) from error
             raise NotMeasured(error.reason, error.detail) from error
         # The host is ready. Every step after this point is a real regression if
         # it fails, not an unavailable-device skip. Exceptions after this point

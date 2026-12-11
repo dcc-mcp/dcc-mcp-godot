@@ -606,8 +606,8 @@ def test_target_capture_budget_excludes_deferred_frame_wait() -> None:
 
 def test_target_capture_verifies_staged_bytes_after_close() -> None:
     finish = _func(_capabilities(), "_finish_target_capture()", "_finish_pending_preview(")
-    assert "FileAccess.get_size(staging_path)" in finish
-    assert "staged_size != pixels.size()" in finish
+    assert "FileAccess.open(staging_path, FileAccess.READ)" in finish
+    assert "verify_file.get_length() != pixels.size()" in finish
 
 
 def test_capture_rejects_scripted_targets_with_lifecycle_hooks() -> None:
@@ -623,3 +623,23 @@ def test_capture_rejects_scripted_targets_with_lifecycle_hooks() -> None:
     for hook in ("_ready", "_enter_tree", "_exit_tree", "_process", "_physics_process", "_init"):
         assert f'"{hook}"' in helper
     assert "Unsupported target: scripted nodes" in helper
+
+
+def test_staged_bytes_check_uses_godot_44_compatible_api() -> None:
+    # FileAccess.get_size() is a 4.5+ static API; capabilities.gd is preloaded
+    # by commands.gd on 4.4, so using it would break the whole plugin. Reopen
+    # the staging file for READ and compare get_length() instead.
+    source = _capabilities()
+    finish = _func(source, "_finish_target_capture()", "_finish_pending_preview(")
+    assert "var staged_size := FileAccess.get_size(" not in source
+    assert "FileAccess.open(staging_path, FileAccess.READ)" in finish
+    assert "verify_file.get_length() != pixels.size()" in finish
+
+
+def test_sprite_frame_size_accounts_for_region() -> None:
+    source = _capabilities()
+    bounds = _func(source, "_target_bounds(", "_target_reframe_transform(")
+    assert "sprite.region_enabled" in bounds
+    assert "sprite.region_rect.size" in bounds
+    assert "source_size.x / float(sprite.hframes)" in bounds
+    assert "source_size.y / float(sprite.vframes)" in bounds
