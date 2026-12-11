@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.13.0...v0.14.0) (2026-12-11)
+
+
+### Features
+
+* **security:** confine writes, authenticate bridge, verify addon integrity ([22bb57f](https://github.com/dcc-mcp/dcc-mcp-godot/commit/22bb57fe765a8b5d543cf5549eac3b68ad20720a))
+
+
+### Bug Fixes
+
+* **security:** address confirmed review findings on bridge and addon integrity ([0b4ed21](https://github.com/dcc-mcp/dcc-mcp-godot/commit/0b4ed219a77120776a8df7e2b745cfa6bf270728))
+
 ## [0.13.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.12.1...v0.13.0) (2026-12-11)
 
 
