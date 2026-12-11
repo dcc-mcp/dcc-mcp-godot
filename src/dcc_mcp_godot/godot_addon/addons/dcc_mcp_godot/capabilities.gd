@@ -1201,14 +1201,13 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	viewport.transparent_bg = true
 	viewport.set_canvas_transform(reframe)
 	tree.root.add_child(viewport)
-	# duplicate() retains scripts. A scripted node entering the live tree reruns
-	# its @tool lifecycle (_ready/_enter_tree/...), which can mutate the edited
-	# scene a second time during a read-only capture. Only a script whose own
-	# methods are pure drawing (_draw) is capture-safe: it has no lifecycle hook
-	# to rerun, and its custom drawing is exactly what we must preserve. Reject
-	# any other scripted target with an explicit error rather than risk side
-	# effects. Native (unscripted) targets are always safe.
-	var capture_error := _capture_script_error(target)
+	# duplicate() copies whole subtrees, retaining scripts at every node. A
+	# scripted node (target OR any descendant) entering the live tree reruns its
+	# @tool lifecycle (_ready/_enter_tree/...), which can mutate the edited scene
+	# a second time during a read-only capture. Only drawing-only scripts (_draw)
+	# are capture-safe. Reject any other scripted node with an explicit error
+	# rather than risk side effects; native (unscripted) nodes are always safe.
+	var capture_error := _capture_script_error(target, true)
 	if not capture_error.is_empty():
 		_free_preview_viewport(viewport)
 		return _error(capture_error)
@@ -1784,12 +1783,25 @@ func _free_preview_viewport(viewport: SubViewport) -> void:
 ## duplicated copy. Only scripts whose own methods are drawing helpers are safe
 ## to duplicate; any lifecycle hook may mutate the scene when the copy enters
 ## the live tree. Empty return means the target is safe to capture.
-func _capture_script_error(target: Node) -> String:
-	var script: Script = target.get_script() as Script
+func _capture_script_error(node: Node, include_descendants: bool = false) -> String:
+	var error := _node_script_error(node)
+	if not error.is_empty():
+		return error
+	if not include_descendants:
+		return ""
+	for child in node.get_children():
+		error = _capture_script_error(child, true)
+		if not error.is_empty():
+			return error
+	return ""
+
+
+func _node_script_error(node: Node) -> String:
+	var script: Script = node.get_script() as Script
 	if script == null:
 		return ""
-	# A script may declare lifecycle hooks as methods. Inspect the script's own
-	# method list (not the instance's, which also has engine-provided hooks).
+	# A script may declare lifecycle hooks as methods, including inherited ones.
+	# Inspect the script's own method list so a base-class @tool _ready is caught.
 	var declared: Dictionary = {}
 	for item in script.get_script_method_list():
 		declared[str(item.get("name", ""))] = true

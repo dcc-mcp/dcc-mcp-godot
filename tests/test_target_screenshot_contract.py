@@ -617,8 +617,13 @@ def test_capture_rejects_scripted_targets_with_lifecycle_hooks() -> None:
     # with a lifecycle hook must be rejected explicitly (not silently stripped).
     source = _capabilities()
     setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
-    assert "_capture_script_error(target)" in setup
-    helper = _func(source, "_capture_script_error(", "_disable_capture_cameras(")
+    # The guard must cover the whole duplicated subtree, not just the target:
+    # duplicate() copies children whose scripts also rerun on tree entry.
+    assert "_capture_script_error(target, true)" in setup
+    recursive = _func(source, "_capture_script_error(", "_node_script_error(")
+    assert "for child in node.get_children():" in recursive
+    assert "_capture_script_error(child, true)" in recursive
+    helper = _func(source, "_node_script_error(", "_disable_capture_cameras(")
     assert "get_script_method_list()" in helper
     for hook in ("_ready", "_enter_tree", "_exit_tree", "_process", "_physics_process", "_init"):
         assert f'"{hook}"' in helper
