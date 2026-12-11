@@ -1305,10 +1305,15 @@ def run_smoke(godot: Path, *, capacity_only: bool = False, windowed: bool = Fals
                                 f"Reframed target bounds fall outside the captured frame: "
                                 f"{target_capture!r}"
                             )
-                        # Pixel proof on hosts that render a real editor viewport
-                        # image (windowed host with GLX). A 2x2 placeholder on an
-                        # unattended host carries no scene pixels, so only assert
-                        # the target color once the image can hold meaningful data.
+                        # Pixel proof: a windowed host must render real target
+                        # pixels, so an undersized placeholder must fail there.
+                        # Headless/unattended hosts may return a 2x2 placeholder
+                        # with no scene pixels, so keep the allowance in that mode.
+                        if windowed and (image_width < 32 or image_height < 32):
+                            raise RuntimeError(
+                                f"Windowed target capture returned a placeholder image "
+                                f"{image_width}x{image_height}"
+                            )
                         if image_width >= 32 and image_height >= 32:
                             from PIL import Image
 

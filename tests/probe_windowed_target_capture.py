@@ -467,6 +467,7 @@ def probe(
         # this point (readyz reported every execution bit), so a rejected call
         # or a missing PNG is a real regression, not an unavailable-device skip.
         # Record it as measured+failed so the gate turns CI red.
+        canvas_before_success = canvas()
         capture = call(
             mcp_url,
             tools["capture_target_screenshot"],
@@ -478,6 +479,12 @@ def probe(
                 "height": HEIGHT,
             },
         )
+        canvas_after_success = canvas()
+        if canvas_before_success != canvas_after_success:
+            receipt["failures"].append(
+                f"live canvas not restored after successful capture: "
+                f"{canvas_before_success} -> {canvas_after_success}"
+            )
         png = project / "captures" / "target" / "hud.png"
         receipt["measured"] = True
         if not capture["ok"]:

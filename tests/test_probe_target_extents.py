@@ -149,3 +149,13 @@ def test_probe_honors_fixture_rendering_default_and_cleans_on_setup_failure() ->
 def test_probe_requires_the_post_reframe_fault_error() -> None:
     probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
     assert "Target screenshot failed after reframing (test hook)" in probe
+
+
+def test_probe_checks_live_canvas_around_success_and_rejects_placeholders() -> None:
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    body = probe.split("def probe(", 1)[1].split("def _summary(", 1)[0]
+    assert "canvas_before_success = canvas()" in body
+    assert "canvas_after_success = canvas()" in body
+    assert "live canvas not restored after successful capture" in body
+    smoke = (ROOT / "tests/live_godot_smoke.py").read_text(encoding="utf-8")
+    assert "Windowed target capture returned a placeholder image" in smoke
