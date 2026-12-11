@@ -241,10 +241,12 @@ def probe(
     godot: Path,
     out: Path,
     driver: str,
-    rendering_method: str,
     xvfb: str,
 ) -> dict[str, Any]:
     """Run the lane, returning its receipt. Raises ``NotMeasured`` on no device."""
+    # Detect the editor version before allocating the scratch project: a
+    # missing or failing binary must not leave a temp project behind.
+    godot_version = _godot_version(godot)
     workspace = Path(tempfile.mkdtemp(prefix="dcc-mcp-godot-target-capture-"))
     project = workspace / "project"
     project.mkdir(parents=True)
@@ -257,7 +259,7 @@ def probe(
             "display": os.environ.get("DISPLAY", ""),
             "wayland_display": os.environ.get("WAYLAND_DISPLAY", ""),
         },
-        "godot_version": _godot_version(godot),
+        "godot_version": godot_version,
         "request": {
             "width": WIDTH,
             "height": HEIGHT,
@@ -272,29 +274,30 @@ def probe(
         "verdict": {"passed": False},
     }
 
-    with contextlib.redirect_stdout(io.StringIO()):
-        install_exit = install_main(
-            ["install", str(project), "--dcc-path", str(godot), "--yes", "--json"]
-        )
-    if install_exit != 50:
-        # A failed addon install is a harness regression, not an unavailable
-        # windowed device. Failing closed keeps the lane from going green
-        # without ever exercising the capture tool.
-        raise RuntimeError(f"addon installer failed with exit {install_exit}")
-
-    with socket.socket() as probe_socket:
-        probe_socket.bind(("127.0.0.1", 0))
-        bridge_port = probe_socket.getsockname()[1]
-    os.environ["DCC_MCP_GODOT_BRIDGE_PORT"] = str(bridge_port)
-    os.environ["DCC_MCP_GODOT_BRIDGE_URL"] = f"ws://127.0.0.1:{bridge_port}"
-
-    server = GodotMcpServer(port=0)
-    server.register_builtin_actions()
-    server.start(install_atexit_hook=False)
+    server: GodotMcpServer | None = None
     editor: subprocess.Popen[str] | None = None
     log_stream: Any = None
     ready = False
     try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            install_exit = install_main(
+                ["install", str(project), "--dcc-path", str(godot), "--yes", "--json"]
+            )
+        if install_exit != 50:
+            # A failed addon install is a harness regression, not an unavailable
+            # windowed device. Failing closed keeps the lane from going green
+            # without ever exercising the capture tool.
+            raise RuntimeError(f"addon installer failed with exit {install_exit}")
+
+        with socket.socket() as probe_socket:
+            probe_socket.bind(("127.0.0.1", 0))
+            bridge_port = probe_socket.getsockname()[1]
+        os.environ["DCC_MCP_GODOT_BRIDGE_PORT"] = str(bridge_port)
+        os.environ["DCC_MCP_GODOT_BRIDGE_URL"] = f"ws://127.0.0.1:{bridge_port}"
+
+        server = GodotMcpServer(port=0)
+        server.register_builtin_actions()
+        server.start(install_atexit_hook=False)
         mcp_url = server.mcp_url
         if not mcp_url:
             raise NotMeasured("server_not_published", "the adapter did not publish an MCP URL")
@@ -613,6 +616,13 @@ def probe(
         }
         if failure["ok"]:
             receipt["failures"].append("post-reframe failure was accepted")
+        # Require the fault hook's specific error. Any rejection (e.g. a schema
+        # regression that drops `mode`) would otherwise satisfy this check
+        # without exercising the post-reframe restore path.
+        if "Target screenshot failed after reframing (test hook)" not in failure.get("error", ""):
+            receipt["failures"].append(
+                f"fault capture was not rejected by the post-reframe hook: {failure.get('error')!r}"
+            )
         if before != after:
             receipt["failures"].append(f"canvas not restored after failure: {before} -> {after}")
 
@@ -646,7 +656,8 @@ def probe(
                 editor.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 editor.kill()
-        server.stop()
+        if server is not None:
+            server.stop()
         if log_stream is not None:
             log_stream.close()
         shutil.rmtree(workspace, ignore_errors=True)
@@ -705,7 +716,6 @@ def main() -> int:
     parser.add_argument("--godot", type=Path)
     parser.add_argument("--out", default=Path("target-capture-probe"), type=Path)
     parser.add_argument("--driver", default="opengl3")
-    parser.add_argument("--rendering-method", default="gl_compatibility")
     parser.add_argument("--xvfb", default="auto", choices=["auto", "never"])
     parser.add_argument("--gate", metavar="EXIT_CODE")
     arguments = parser.parse_args()
@@ -731,7 +741,6 @@ def main() -> int:
             godot=arguments.godot.resolve(),
             out=out,
             driver=arguments.driver,
-            rendering_method=arguments.rendering_method,
             xvfb=arguments.xvfb,
         )
     except NotMeasured as error:

@@ -1333,8 +1333,12 @@ def run_smoke(godot: Path, *, capacity_only: bool = False, windowed: bool = Fals
                             "mode": "2d",
                         },
                     )
-                except RuntimeError:
-                    pass
+                except RuntimeError as error:
+                    # A transport/HTTP error also raises RuntimeError; require
+                    # the host's own missing-node rejection so this path proves
+                    # validation, not merely that the call failed for any reason.
+                    if "Target node not found in the edited scene" not in str(error):
+                        raise
                 else:
                     raise RuntimeError("Invalid target was accepted by capture_target_screenshot")
                 canvas_after_failure = _live_canvas_transform()

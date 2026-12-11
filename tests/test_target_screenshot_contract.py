@@ -643,3 +643,10 @@ def test_sprite_frame_size_accounts_for_region() -> None:
     assert "sprite.region_rect.size" in bounds
     assert "source_size.x / float(sprite.hframes)" in bounds
     assert "source_size.y / float(sprite.vframes)" in bounds
+
+
+def test_live_smoke_requires_missing_target_error() -> None:
+    smoke = (ROOT / "tests/live_godot_smoke.py").read_text(encoding="utf-8")
+    block = smoke.split("# Failure path: an invalid node", 1)[1].split("canvas_after_failure", 1)[0]
+    assert "Target node not found in the edited scene" in block
+    assert "except RuntimeError as error:" in block

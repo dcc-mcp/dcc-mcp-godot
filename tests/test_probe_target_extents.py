@@ -133,3 +133,19 @@ def test_readiness_crash_is_a_harness_failure() -> None:
     assert "editor.poll()" in handler
     assert "status != 0" in handler
     assert "editor exited during readiness wait" in handler
+
+
+def test_probe_honors_fixture_rendering_default_and_cleans_on_setup_failure() -> None:
+    """No dead rendering-method knob; setup failures stay inside cleanup."""
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    assert "--rendering-method" not in probe
+    assert "rendering_method" not in probe
+    body = probe.split("def probe(", 1)[1].split("def _summary(", 1)[0]
+    # Version detection and install happen inside the try/finally cleanup scope.
+    assert body.index("godot_version = _godot_version(godot)") < body.index("workspace = Path(")
+    assert body.index("install_exit = install_main(") > body.index("try:")
+
+
+def test_probe_requires_the_post_reframe_fault_error() -> None:
+    probe = (ROOT / "tests/probe_windowed_target_capture.py").read_text(encoding="utf-8")
+    assert "Target screenshot failed after reframing (test hook)" in probe
