@@ -1201,6 +1201,17 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	viewport.transparent_bg = true
 	viewport.set_canvas_transform(reframe)
 	tree.root.add_child(viewport)
+	# duplicate() retains scripts. A scripted node entering the live tree reruns
+	# its @tool lifecycle (_ready/_enter_tree/...), which can mutate the edited
+	# scene a second time during a read-only capture. Only a script whose own
+	# methods are pure drawing (_draw) is capture-safe: it has no lifecycle hook
+	# to rerun, and its custom drawing is exactly what we must preserve. Reject
+	# any other scripted target with an explicit error rather than risk side
+	# effects. Native (unscripted) targets are always safe.
+	var capture_error := _capture_script_error(target)
+	if not capture_error.is_empty():
+		_free_preview_viewport(viewport)
+		return _error(capture_error)
 	var copy := target.duplicate() as Node
 	if copy == null:
 		_free_preview_viewport(viewport)
@@ -1759,6 +1770,25 @@ func _free_preview_viewport(viewport: SubViewport) -> void:
 	if viewport == null or not is_instance_valid(viewport): return
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	viewport.queue_free()
+
+
+## Return an error string when a target's script could rerun scene setup on the
+## duplicated copy. Only scripts whose own methods are drawing helpers are safe
+## to duplicate; any lifecycle hook may mutate the scene when the copy enters
+## the live tree. Empty return means the target is safe to capture.
+func _capture_script_error(target: Node) -> String:
+	var script: Script = target.get_script() as Script
+	if script == null:
+		return ""
+	# A script may declare lifecycle hooks as methods. Inspect the script's own
+	# method list (not the instance's, which also has engine-provided hooks).
+	var declared: Dictionary = {}
+	for item in script.get_script_method_list():
+		declared[str(item.get("name", ""))] = true
+	for hook in ["_ready", "_enter_tree", "_exit_tree", "_process", "_physics_process", "_init"]:
+		if declared.has(hook):
+			return "Unsupported target: scripted nodes with a %s lifecycle cannot be captured safely" % hook
+	return ""
 
 
 ## A Camera2D inside a copied target becomes current in the detached SubViewport

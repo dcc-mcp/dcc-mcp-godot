@@ -608,3 +608,18 @@ def test_target_capture_verifies_staged_bytes_after_close() -> None:
     finish = _func(_capabilities(), "_finish_target_capture()", "_finish_pending_preview(")
     assert "FileAccess.get_size(staging_path)" in finish
     assert "staged_size != pixels.size()" in finish
+
+
+def test_capture_rejects_scripted_targets_with_lifecycle_hooks() -> None:
+    # duplicate() retains scripts, so a scripted copy entering the live tree
+    # reruns its @tool lifecycle and can mutate the edited scene during a
+    # read-only capture. Only drawing-only scripts are capture-safe; anything
+    # with a lifecycle hook must be rejected explicitly (not silently stripped).
+    source = _capabilities()
+    setup = _func(source, "_capture_target_screenshot(", "_target_bounds")
+    assert "_capture_script_error(target)" in setup
+    helper = _func(source, "_capture_script_error(", "_disable_capture_cameras(")
+    assert "get_script_method_list()" in helper
+    for hook in ("_ready", "_enter_tree", "_exit_tree", "_process", "_physics_process", "_init"):
+        assert f'"{hook}"' in helper
+    assert "Unsupported target: scripted nodes" in helper
