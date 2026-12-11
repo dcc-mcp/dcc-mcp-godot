@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.13.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.12.1...v0.13.0) (2026-12-11)
+
+
+### Features
+
+* add atomic batch_execute with rollback ([c067fca](https://github.com/dcc-mcp/dcc-mcp-godot/commit/c067fca4c25f7933e1669f45e8af661075243b48))
+* add atomic batch_execute with rollback ([7408a60](https://github.com/dcc-mcp/dcc-mcp-godot/commit/7408a60205b10293953f9d92f371c1bea70663fa))
+* add headless GUT/gdUnit4 project test runner ([c8d3c67](https://github.com/dcc-mcp/dcc-mcp-godot/commit/c8d3c674fdd2c40b4799cb71f5cc18bad9134e68))
+* add headless GUT/gdUnit4 project test runner tool ([463a8b6](https://github.com/dcc-mcp/dcc-mcp-godot/commit/463a8b6c5d588a981f4b2e189c35c0f41cf429e8))
+* add in-editor GDScript test-suite API (test_run) ([9605eeb](https://github.com/dcc-mcp/dcc-mcp-godot/commit/9605eeb1fa72d5744504c049878372a10da924a5))
+* add in-editor GDScript test-suite API (test_run) ([8a05aa2](https://github.com/dcc-mcp/dcc-mcp-godot/commit/8a05aa21b643f50875032698885775318d3c1cca))
+* add in-editor MCP client configuration ([284db72](https://github.com/dcc-mcp/dcc-mcp-godot/commit/284db72986ef0405879ff96c747bc4e5be0c719d))
+* add in-editor MCP client configuration tool ([93b72e3](https://github.com/dcc-mcp/dcc-mcp-godot/commit/93b72e374b51e085cb12213549648bcc4ad61763))
+* distribute standalone addon archive with receipt adoption ([#116](https://github.com/dcc-mcp/dcc-mcp-godot/issues/116)) ([ee8e17e](https://github.com/dcc-mcp/dcc-mcp-godot/commit/ee8e17e6ba1af57dadabb52ce8af612f0045b79a))
+* fill authoring gaps for CSG, GridMap, Camera2D and filesystem ([#120](https://github.com/dcc-mcp/dcc-mcp-godot/issues/120)) ([e8fee7d](https://github.com/dcc-mcp/dcc-mcp-godot/commit/e8fee7d1db6b9bff7b0aca84cbfda143005f71c2))
+* reduce always-loaded tool surface and add read-only resources ([fc80ee0](https://github.com/dcc-mcp/dcc-mcp-godot/commit/fc80ee053930071b6c767eea3c00c44d75b8bf76))
+
+
+### Bug Fixes
+
+* **client-config:** align loopback validation and unblock preview probe ([a55c1f3](https://github.com/dcc-mcp/dcc-mcp-godot/commit/a55c1f3e246a1d7770e4ef8e8e324f450dddc3fa))
+* **client-config:** scope docs calls to Godot and invalidate stale panel snippets ([f014757](https://github.com/dcc-mcp/dcc-mcp-godot/commit/f014757c30106637c9fa814ab7173bf618f748d5))
+* correct gdUnit4 CLI, framework selection, and bounded log capture ([eb643d2](https://github.com/dcc-mcp/dcc-mcp-godot/commit/eb643d22b26cacdb52a794eac1da4cb52b7e3d99))
+* enforce log byte bound after decoding non-UTF-8 output ([fdf816c](https://github.com/dcc-mcp/dcc-mcp-godot/commit/fdf816cf932a15230684373975e430cf9bd2db7d))
+* guard unavailable editor screenshot textures ([b5d21f8](https://github.com/dcc-mcp/dcc-mcp-godot/commit/b5d21f815abde2d9600d4dea5b2ccb7d35a014c2))
+* harden batch_execute rollback and Godot 4.4 compatibility ([daf7b02](https://github.com/dcc-mcp/dcc-mcp-godot/commit/daf7b029e69035d06277a8038cda6b9cd1d458d4))
+* honor domain exclusion in discovery and repair editor selection writes ([7a31944](https://github.com/dcc-mcp/dcc-mcp-godot/commit/7a31944c2f5533d600542d8ea2a9f3f310ffff32))
+* invalidate stale editor state cache and make stub hiding opt-in ([10753a2](https://github.com/dcc-mcp/dcc-mcp-godot/commit/10753a2f3266e29a192bc95aad043d6c35458c23))
+* keep batch replay compatible with Godot 4.4 create_action ([08e178c](https://github.com/dcc-mcp/dcc-mcp-godot/commit/08e178c9020b843df2d1899a2d469bbd31f8505a))
+* keep editor undo history in sync on batch rollback ([7a5a1ef](https://github.com/dcc-mcp/dcc-mcp-godot/commit/7a5a1efd53aa22ca27dd64878727fb878e6460de))
+* reject invalid viewport texture handles ([630bf07](https://github.com/dcc-mcp/dcc-mcp-godot/commit/630bf076c4f97085ae43b310bf6cda529302223e))
+* skip headless editor screenshots ([b6a37d1](https://github.com/dcc-mcp/dcc-mcp-godot/commit/b6a37d1abd12d9ae229eeed78515a21538528b31))
+* **test_run:** report runtime errors and after_all assertion failures ([c25a915](https://github.com/dcc-mcp/dcc-mcp-godot/commit/c25a915d2b21b7187666bda6a566d536167aa76e))
+* **test_run:** use [@tool](https://github.com/tool) suites and collect cleanup assertions ([6650d0d](https://github.com/dcc-mcp/dcc-mcp-godot/commit/6650d0dcc3e103531ea24fb397f79e0ba543b7b7))
+
 ## [0.12.1](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.12.0...v0.12.1) (2026-12-04)
 
 
