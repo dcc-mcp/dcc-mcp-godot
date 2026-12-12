@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "dcc-mcp-godot"
 version = "0.14.0"
-description = "Godot Engine adapter and 2D game-authoring skills for DCC-MCP"
+description = "DCC Buddy for Godot Engine — Build and inspect scenes in the Godot editor through MCP"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }

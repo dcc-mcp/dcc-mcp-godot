@@ -81,6 +81,10 @@ def test_release_please_owns_the_addon_plugin_cfg_version():
 def test_addon_and_roguelike_templates_are_packaged():
     addon = ROOT / "src" / "dcc_mcp_godot" / "godot_addon" / "addons" / "dcc_mcp_godot"
     assert (addon / "plugin.cfg").is_file()
+    assert 'name="DCC Buddy for Godot Engine"' in (addon / "plugin.cfg").read_text(encoding="utf-8")
+    icon = addon / "dcc-buddy-godot.svg"
+    assert icon.read_bytes() == (ROOT / "docs/assets/dcc-buddy-godot-icon-dark.svg").read_bytes()
+    assert icon.name in (addon / "plugin.gd").read_text(encoding="utf-8")
     assert (addon / "plugin.gd").is_file()
     assert (addon / "commands.gd").is_file()
     assert (addon / "client_config.gd").is_file()

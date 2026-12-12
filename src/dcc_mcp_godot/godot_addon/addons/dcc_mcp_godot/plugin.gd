@@ -201,11 +201,11 @@ func _write_bootstrap_status(status: String, message := "") -> void:
 		ProjectSettings.globalize_path("res://.godot")
 	)
 	if directory_error != OK:
-		push_error("DCC-MCP bootstrap diagnostics directory failed: %s" % error_string(directory_error))
+		push_error("DCC Buddy bootstrap diagnostics directory failed: %s" % error_string(directory_error))
 		return
 	var file := FileAccess.open(BOOTSTRAP_STATUS_PATH, FileAccess.WRITE)
 	if file == null:
-		push_error("DCC-MCP bootstrap diagnostics file failed: %s" % error_string(FileAccess.get_open_error()))
+		push_error("DCC Buddy bootstrap diagnostics file failed: %s" % error_string(FileAccess.get_open_error()))
 		return
 	file.store_string(JSON.stringify({
 		"status": status,
@@ -352,8 +352,12 @@ func _setup_menu() -> void:
 	_menu_button = MenuButton.new()
 	_menu_button.name = "DccMcpMenu"
 	_menu_button.focus_mode = Control.FOCUS_NONE
+	var icon_path := "res://addons/dcc_mcp_godot/dcc-buddy-godot.svg"
+	if ResourceLoader.exists(icon_path):
+		_menu_button.icon = load(icon_path) as Texture2D
+		_menu_button.add_theme_constant_override("icon_max_width", roundi(18 * get_editor_interface().get_editor_scale()))
 	_menu_button.custom_minimum_size = Vector2(150, 0)
-	_menu_button.tooltip_text = "DCC-MCP is installed in this Godot project."
+	_menu_button.tooltip_text = "DCC Buddy is installed in this Godot project."
 	_menu_popup = _menu_button.get_popup()
 	_menu_popup.name = "DccMcpMenuPopup"
 	_menu_popup.add_item("Plugin: Installed", MENU_PLUGIN_STATUS_ID)
@@ -419,11 +423,11 @@ func _update_menu_status() -> void:
 	if status == _last_menu_status:
 		return
 	_last_menu_status = status
-	_menu_button.text = "DCC-MCP  •  %s" % status
+	_menu_button.text = "DCC Buddy  •  %s" % status
 	_menu_button.add_theme_color_override("font_color", color)
 	_menu_button.add_theme_color_override("font_hover_color", color)
 	_menu_button.add_theme_color_override("font_pressed_color", color)
-	_menu_button.tooltip_text = "DCC-MCP plugin installed. Bridge status: %s." % bridge_status
+	_menu_button.tooltip_text = "DCC Buddy plugin installed. Bridge status: %s." % bridge_status
 	_menu_popup.set_item_text(1, "Bridge: %s" % bridge_status)
 
 
@@ -592,5 +596,5 @@ func _send_json(value: Dictionary) -> void:
 		if error != OK:
 			# A full queue cannot reliably carry a second error. Disconnect
 			# explicitly so pending callers cannot mistake silence for success.
-			push_warning("DCC-MCP bridge send failed: %s" % error_string(error))
+			push_warning("DCC Buddy bridge send failed: %s" % error_string(error))
 			_socket.close(1011, "Bridge send failed; operation outcome unknown")

@@ -121,7 +121,7 @@ class BatchUndo extends RefCounted:
 		# custom_context, backward_undo_ops); mark_unsaved is a 4.5+ addition.
 		# Omitting it keeps the 4.5+ default (true) while staying 4.4-compatible.
 		manager.create_action(
-			"DCC-MCP: Batch (%d steps)" % _steps.size(), 0, context, false
+			"DCC Buddy: Batch (%d steps)" % _steps.size(), 0, context, false
 		)
 		for step in _steps:
 			for op in step["do"]:
@@ -535,7 +535,7 @@ func _add_existing_node(node: Node, parent_path: String, own_children: bool = fa
 		node.free()
 		return _error("Parent node not found: %s" % parent_path)
 	var undo = _undo_for_edit()
-	undo.create_action("DCC-MCP: Add %s" % node.name)
+	undo.create_action("DCC Buddy: Add %s" % node.name)
 	_undo_method(undo, true, parent, "add_child", [node])
 	undo.add_do_property(node, "owner", root)
 	if own_children:
@@ -562,7 +562,7 @@ func _delete_node(params: Dictionary) -> Dictionary:
 	for child in node.find_children("*", "", true, false):
 		owners.append({"node": child, "owner": child.owner})
 	var undo = _undo_for_edit()
-	undo.create_action("DCC-MCP: Delete %s" % node.name)
+	undo.create_action("DCC Buddy: Delete %s" % node.name)
 	_undo_method(undo, true, parent, "remove_child", [node])
 	_undo_method(undo, false, parent, "add_child", [node])
 	_undo_method(undo, false, parent, "move_child", [node, index])
@@ -591,7 +591,7 @@ func _move_node(params: Dictionary) -> Dictionary:
 	var old_name := node.name
 	var keep_transform := bool(params.get("keep_global_transform", true))
 	var undo = _undo_for_edit()
-	undo.create_action("DCC-MCP: Move %s" % node.name)
+	undo.create_action("DCC Buddy: Move %s" % node.name)
 	_undo_method(undo, true, node, "reparent", [parent, keep_transform])
 	_undo_method(undo, false, node, "reparent", [old_parent, keep_transform])
 	# reparent appends as last child and auto-renames on a same-name sibling
@@ -610,7 +610,7 @@ func _update_property(params: Dictionary) -> Dictionary:
 	var previous = node.get(property_name)
 	var value = _coerce_value(previous, params.get("value"))
 	var undo = _undo_for_edit()
-	undo.create_action("DCC-MCP: Set %s" % property_name)
+	undo.create_action("DCC Buddy: Set %s" % property_name)
 	undo.add_do_property(node, property_name, value)
 	undo.add_undo_property(node, property_name, previous)
 	undo.commit_action()
@@ -656,7 +656,7 @@ func _rename_node(params: Dictionary) -> Dictionary:
 	if new_name.is_empty() or "/" in new_name: return _error("A valid node name is required")
 	var previous := node.name
 	var undo = _undo_for_edit()
-	undo.create_action("DCC-MCP: Rename %s" % previous)
+	undo.create_action("DCC Buddy: Rename %s" % previous)
 	undo.add_do_property(node, "name", new_name)
 	undo.add_undo_property(node, "name", previous)
 	undo.commit_action()
@@ -1185,7 +1185,7 @@ func _capture_target_screenshot(params: Dictionary) -> Dictionary:
 	if mkdir_error != OK:
 		return _error("Unable to create target screenshot directory: %s" % error_string(mkdir_error))
 	var tree := _plugin.get_tree() if _plugin != null else null
-	if tree == null: return _error("The DCC-MCP plugin has no SceneTree; targeted 2D capture needs a running editor host")
+	if tree == null: return _error("The DCC Buddy plugin has no SceneTree; targeted 2D capture needs a running editor host")
 	var display_driver := DisplayServer.get_name()
 	if display_driver == "headless":
 		return _error("Targeted 2D capture requires a windowed Godot host: the '%s' display driver degrades rendering to dummy and cannot read back real pixels" % display_driver)
@@ -1616,7 +1616,7 @@ func _render_scene_preview(params: Dictionary) -> Dictionary:
 	var output := _validated_path(raw_output, ["png"])
 	if output.has("error"): return _error(output.error)
 	var tree := _plugin.get_tree() if _plugin != null else null
-	if tree == null: return _error("The DCC-MCP plugin has no SceneTree; scene previews need a running editor host")
+	if tree == null: return _error("The DCC Buddy plugin has no SceneTree; scene previews need a running editor host")
 	var mkdir_error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(output.path.get_base_dir()))
 	if mkdir_error != OK:
 		return _error("Unable to create scene preview directory: %s" % error_string(mkdir_error))
@@ -3814,7 +3814,7 @@ func _csg_set_operation(params: Dictionary) -> Dictionary:
 	if not CSG_OPERATIONS.has(operation_name): return _error("Unsupported CSG operation: %s" % operation_name)
 	var previous := node.operation
 	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Set CSG operation")
+	undo.create_action("DCC Buddy: Set CSG operation")
 	undo.add_do_property(node, "operation", CSG_OPERATIONS[operation_name])
 	undo.add_undo_property(node, "operation", previous)
 	undo.commit_action()
@@ -3844,7 +3844,7 @@ func _csg_bake(params: Dictionary) -> Dictionary:
 	# exactly as the original bake did. The fresh mesh is a do-reference (freed
 	# on undo), matching how every other newly created node is registered.
 	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Bake CSG")
+	undo.create_action("DCC Buddy: Bake CSG")
 	undo.add_do_property(node, "visible", false)
 	undo.add_undo_property(node, "visible", node.visible)
 	undo.add_do_method(parent, "add_child", instance)
@@ -3922,7 +3922,7 @@ func _gridmap_set_item(params: Dictionary) -> Dictionary:
 	var orientation := int(params.get("orientation", 0))
 	if orientation < 0 or orientation > 23: return _error("orientation must be in 0..23")
 	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Set GridMap cell")
+	undo.create_action("DCC Buddy: Set GridMap cell")
 	_add_gridmap_cell_undo(undo, grid, cell, item, orientation)
 	undo.commit_action()
 	return {"updated": true, "cell": _json_value(cell), "item": item, "orientation": orientation}
@@ -3959,7 +3959,7 @@ func _gridmap_fill(params: Dictionary) -> Dictionary:
 	var orientation := int(params.get("orientation", 0))
 	if orientation < 0 or orientation > 23: return _error("orientation must be in 0..23")
 	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Fill GridMap cells")
+	undo.create_action("DCC Buddy: Fill GridMap cells")
 	# One baked-mesh snapshot and one undo setter for the whole fill: registering
 	# a setter per cell would rebuild the full cell map N times on undo (O(N^2)).
 	var baked_snapshot: Array = grid.baked_meshes.duplicate()
@@ -3980,7 +3980,7 @@ func _gridmap_clear(params: Dictionary) -> Dictionary:
 	var cells := grid.get_used_cells()
 	var count := cells.size()
 	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Clear GridMap")
+	undo.create_action("DCC Buddy: Clear GridMap")
 	# One baked-mesh snapshot and one undo setter for the whole clear: a per-cell
 	# setter would rebuild the full cell map N times on undo (O(N^2)) and stall
 	# the editor main thread on large maps.
@@ -4163,7 +4163,7 @@ func _camera_2d_configure(params: Dictionary) -> Dictionary:
 	# different SubViewport the way a tree walk can.
 	var previous_current: Camera2D = target_viewport.get_camera_2d() if target_viewport != null else null
 	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Configure Camera2D")
+	undo.create_action("DCC Buddy: Configure Camera2D")
 	if creating:
 		undo.add_do_method(parent_node, "add_child", camera)
 		undo.add_do_property(camera, "owner", root)
@@ -4427,7 +4427,7 @@ func _apply_animation_preset(params: Dictionary) -> Dictionary:
 	for step in range(steps): times.append(length * float(step) / float(steps - 1))
 	var previous_interpolation := animation.track_get_interpolation_type(track)
 	var undo := _plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Apply animation preset")
+	undo.create_action("DCC Buddy: Apply animation preset")
 	# Both directions are registered, so redo reproduces the full preset after
 	# an undo, and undo restores the interpolated type plus replaced keys.
 	undo.add_do_method(animation, "track_set_interpolation_type", track, easings[preset])
@@ -4485,14 +4485,14 @@ func _transition_animation_state(params: Dictionary) -> Dictionary:
 		# neighbouring transition at the same index. UndoRedo runs the do call
 		# on commit, so no direct call is needed.
 		var existing := _find_transition(machine, from, to)
-		undo.create_action("DCC-MCP: Remove state transition")
+		undo.create_action("DCC Buddy: Remove state transition")
 		undo.add_undo_method(machine, "add_transition", from, to, existing)
 		undo.add_do_method(machine, "remove_transition", from, to)
 		undo.commit_action()
 		return {"removed": true, "from": from, "to": to}
 	if machine.has_transition(from, to): return _error("Transition already exists")
 	var transition := AnimationNodeStateMachineTransition.new()
-	undo.create_action("DCC-MCP: Add state transition")
+	undo.create_action("DCC Buddy: Add state transition")
 	undo.add_do_method(machine, "add_transition", from, to, transition)
 	undo.add_undo_method(machine, "remove_transition", from, to)
 	undo.commit_action()

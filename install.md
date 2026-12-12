@@ -1,4 +1,9 @@
-# Install DCC-MCP for Godot
+# Install DCC Buddy for Godot Engine
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dcc-buddy-godot-icon-dark.svg">
+  <img align="right" src="docs/assets/dcc-buddy-godot-icon.svg" width="32" height="32" alt="">
+</picture>
 
 ## Requirements
 
