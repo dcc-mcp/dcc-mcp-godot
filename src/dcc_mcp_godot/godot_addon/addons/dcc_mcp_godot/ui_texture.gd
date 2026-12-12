@@ -134,7 +134,7 @@ static func assign_texture(plugin: EditorPlugin, params: Dictionary) -> Dictiona
 		failed["rollback_verified"] = node.get(property_name) == previous
 		return failed
 	var undo := plugin.get_undo_redo()
-	undo.create_action("DCC-MCP: Assign UI texture", UndoRedo.MERGE_DISABLE, node)
+	undo.create_action("DCC Buddy: Assign UI texture", UndoRedo.MERGE_DISABLE, node)
 	undo.add_do_property(node, property_name, texture)
 	undo.add_undo_property(node, property_name, previous)
 	# Already applied and checked above; commit without performing it a second time.

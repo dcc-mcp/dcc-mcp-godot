@@ -53,6 +53,13 @@ def test_readme_makes_dccmcp_the_standard_cli_path():
     assert "dccmcp list" in readme
 
 
+def test_legacy_install_instructions_use_the_registered_plugin_name():
+    name = re.search(r'^name="([^"]+)"', PLUGIN_CFG.read_text(encoding="utf-8"), re.MULTILINE)
+    assert name is not None
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert f"enable **{name.group(1)}** under **Project Settings > Plugins**" in readme
+
+
 def _plugin_cfg_version_line():
     match = re.search(r'^version="[^"]+".*$', PLUGIN_CFG.read_text(encoding="utf-8"), re.MULTILINE)
     assert match is not None, "plugin.cfg must declare a version"

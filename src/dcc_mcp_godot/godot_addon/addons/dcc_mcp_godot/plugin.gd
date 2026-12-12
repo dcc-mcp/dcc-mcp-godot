@@ -12,6 +12,7 @@ const BRIDGE_TOKEN_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN"
 const BRIDGE_TOKEN_FILE_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN_FILE"
 const BRIDGE_TOKEN_HELLO_FIELD := "auth_token"
 const PREVIEW_REQUEST_TIMEOUT_MS := 20000
+const MENU_ICON_PATH := "res://addons/dcc_mcp_godot/dcc-buddy-godot.svg"
 const MENU_PLUGIN_STATUS_ID := 1
 const MENU_BRIDGE_STATUS_ID := 2
 const MENU_RECONNECT_ID := 3
@@ -352,10 +353,9 @@ func _setup_menu() -> void:
 	_menu_button = MenuButton.new()
 	_menu_button.name = "DccMcpMenu"
 	_menu_button.focus_mode = Control.FOCUS_NONE
-	var icon_path := "res://addons/dcc_mcp_godot/dcc-buddy-godot.svg"
-	if ResourceLoader.exists(icon_path):
-		_menu_button.icon = load(icon_path) as Texture2D
-		_menu_button.add_theme_constant_override("icon_max_width", roundi(18 * get_editor_interface().get_editor_scale()))
+	# A newly enabled plugin can enter the tree before the first SVG import.
+	if not _load_menu_icon():
+		get_editor_interface().get_resource_filesystem().resources_reimported.connect(_on_menu_resources_reimported)
 	_menu_button.custom_minimum_size = Vector2(150, 0)
 	_menu_button.tooltip_text = "DCC Buddy is installed in this Godot project."
 	_menu_popup = _menu_button.get_popup()
@@ -373,7 +373,30 @@ func _setup_menu() -> void:
 	_update_menu_status()
 
 
+func _load_menu_icon() -> bool:
+	if not ResourceLoader.exists(MENU_ICON_PATH):
+		return false
+	var icon := load(MENU_ICON_PATH) as Texture2D
+	if icon == null:
+		return false
+	_menu_button.icon = icon
+	_menu_button.add_theme_constant_override("icon_max_width", roundi(18 * get_editor_interface().get_editor_scale()))
+	return true
+
+
+func _on_menu_resources_reimported(paths: PackedStringArray) -> void:
+	if MENU_ICON_PATH in paths and _load_menu_icon():
+		_stop_waiting_for_menu_icon()
+
+
+func _stop_waiting_for_menu_icon() -> void:
+	var reimported := get_editor_interface().get_resource_filesystem().resources_reimported
+	if reimported.is_connected(_on_menu_resources_reimported):
+		reimported.disconnect(_on_menu_resources_reimported)
+
+
 func _teardown_menu() -> void:
+	_stop_waiting_for_menu_icon()
 	if _client_config_panel != null:
 		remove_control_from_docks(_client_config_panel)
 		_client_config_panel.queue_free()

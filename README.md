@@ -161,8 +161,8 @@ alias remains as a host-side fallback:
 dcc-mcp-godot-install /path/to/project
 ```
 
-When using only that legacy alias, enable **DCC Buddy Godot** under **Project
-Settings > Plugins**. The compatible `dcc-mcp-godot` form also serves:
+When using only that legacy alias, enable **DCC Buddy for Godot Engine** under
+**Project Settings > Plugins**. The compatible `dcc-mcp-godot` form also serves:
 
 ```bash
 dcc-mcp-godot

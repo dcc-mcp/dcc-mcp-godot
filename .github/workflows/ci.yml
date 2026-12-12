@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: dcc-mcp/dcc-mcp-agent-plugins
-          ref: 080e9381286903a1a77c85cbd187de220bc21058
+          ref: 249a5d800632db7fe94e8963e6c19c74756cb22f
           path: .agent-plugins
       - name: Check Agent quickstart
         run: >-
@@ -132,6 +132,10 @@ jobs:
             fi
           done < <(find src -name '*.gd' | sort)
           exit $status
+      - name: Check toolbar icon on first import and reopen
+        env:
+          DCC_MCP_GODOT_BINARY: ${{ steps.godot.outputs.path }}
+        run: python -m pytest -q tests/test_menu_icon_live.py
       - name: Verify headless GUT test runner with a deliberate failing assertion
         run: >-
           python tests/gut_fixture_smoke.py
