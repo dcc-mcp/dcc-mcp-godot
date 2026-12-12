@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.15.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.14.0...v0.15.0) (2026-12-12)
+
+
+### Features
+
+* capture offscreen 2D controls by reframing the editor view ([08c598d](https://github.com/dcc-mcp/dcc-mcp-godot/commit/08c598d89d2267f90367f6f837ac4ef6671197d6))
+* refresh DCC Buddy branding for Godot Engine ([3750a8c](https://github.com/dcc-mcp/dcc-mcp-godot/commit/3750a8ccf602b60775b96d8b8fde221db775518c))
+* refresh DCC Buddy branding for Godot Engine ([c471ccc](https://github.com/dcc-mcp/dcc-mcp-godot/commit/c471ccc0bbcde8f2c8d5ace2e7cb6fab1c692245))
+
+
+### Bug Fixes
+
+* restore first-import icons and sync agent guides ([e43f08c](https://github.com/dcc-mcp/dcc-mcp-godot/commit/e43f08c0e2077b272a82fe4abf8b0864afc44b56))
+
 ## [0.14.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.13.0...v0.14.0) (2026-12-11)
 
 
