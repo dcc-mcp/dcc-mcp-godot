@@ -1,13 +1,16 @@
-# dcc-mcp-godot
+# DCC Buddy for Godot Engine
 
 <p align="center">
-  <img src="docs/assets/dcc-mcp-godot.svg" alt="DCC-MCP · GODOT" width="600">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dcc-buddy-godot-dark.svg">
+    <img src="docs/assets/dcc-mcp-godot.svg" alt="DCC Buddy for Godot Engine" width="600">
+  </picture>
 </p>
 
 <!-- dcc-mcp-agent-quickstart:start -->
 ## Use Godot with AI agents
 
-Install the official DCC-MCP Agent Skill. Codex users can use the native plugin
+Install the official DCC Buddy Agent Skill. Codex users can use the native plugin
 marketplace:
 
 ```powershell
@@ -35,13 +38,13 @@ The list must include `dcc_type=godot`. If it does not, follow the
 
 <!-- dcc-mcp-coverage-pointer:start -->
 <!-- Generated from dcc-mcp-catalog.yml by scripts/generate_adapter_pointer.py in dcc-mcp/dcc-mcp-core. Do not edit by hand. -->
-## Part of the DCC-MCP host matrix
+## Part of the DCC Buddy host matrix
 
-**dcc-mcp-godot** — Godot Engine adapter and game-authoring skills for DCC-MCP.
+**dcc-mcp-godot** — Godot Engine adapter and game-authoring skills for DCC Buddy.
 
-It is one of **49 host adapters** in the DCC-MCP catalog. Every adapter speaks the same
-MCP protocol and builds on the same core runtime contract; each one exposes the tools
-its own host needs on top of that.
+It is one of **49 host adapters** in the DCC Buddy catalog. Every adapter speaks the
+same MCP protocol and builds on the same core runtime contract; each one exposes the
+tools its own host needs on top of that.
 
 - [All host adapters and install metadata](https://dcc-mcp.github.io/ecosystem)
 - [Host matrix on the core README](https://github.com/dcc-mcp/dcc-mcp-core#readme)
@@ -158,8 +161,8 @@ alias remains as a host-side fallback:
 dcc-mcp-godot-install /path/to/project
 ```
 
-When using only that legacy alias, enable **DCC-MCP Godot** under **Project
-Settings > Plugins**. The compatible `dcc-mcp-godot` form also serves:
+When using only that legacy alias, enable **DCC Buddy for Godot Engine** under
+**Project Settings > Plugins**. The compatible `dcc-mcp-godot` form also serves:
 
 ```bash
 dcc-mcp-godot

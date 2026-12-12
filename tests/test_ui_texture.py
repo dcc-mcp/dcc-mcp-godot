@@ -340,7 +340,8 @@ def test_native_contract_null_transition_undo_rollback_and_persistent_reference(
     assert "cached_texture.resource_path != texture_path" in code
     assert "if previous == texture:" in code
     assert 'result.status = "unchanged"' in code
-    assert code.index("node.set(property_name, texture)") < code.index("undo.create_action(")
+    action = 'undo.create_action("DCC Buddy: Assign UI texture", UndoRedo.MERGE_DISABLE, node)'
+    assert code.index("node.set(property_name, texture)") < code.index(action)
     assert "node.set(property_name, previous)" in code
     assert 'failed["rollback_verified"] = node.get(property_name) == previous' in code
     assert "undo.add_do_property(node, property_name, texture)" in code

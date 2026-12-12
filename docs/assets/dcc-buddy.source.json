@@ -1,0 +1,36 @@
+{
+  "product": "DCC Buddy",
+  "host": "godot",
+  "source": "dcc-mcp/artwork",
+  "revision": "93d5f7b55ddb6877c1e3857d3e64252e6b17d667",
+  "version": "0.2.0-rc.1",
+  "manifest": "studio/adapters/manifest.json",
+  "manifestSha256": "29e3a18cd433cdf2c53e8a2fc39cbd134d61b2cbda1989c59490e35a804f4e74",
+  "assets": [
+    {
+      "path": "docs/assets/dcc-mcp-godot.svg",
+      "source": "studio/adapters/godot/lockup-light.svg",
+      "sha256": "1256b5ba69464f67991bd6c52df56a9b7ff5e0eadfe869f43599d0a4e7e0d57e"
+    },
+    {
+      "path": "docs/assets/dcc-buddy-godot-dark.svg",
+      "source": "studio/adapters/godot/lockup-dark.svg",
+      "sha256": "9ab955f1f3aed3c44480114d67a95094b15980cb4bde0b973724bd199566c033"
+    },
+    {
+      "path": "docs/assets/dcc-buddy-godot-icon.svg",
+      "source": "studio/adapters/godot/icon-light.svg",
+      "sha256": "8d0a2defa3c82cc42bb04bfb75b8b7439f0860eed0b138181f8139412bb53edf"
+    },
+    {
+      "path": "docs/assets/dcc-buddy-godot-icon-dark.svg",
+      "source": "studio/adapters/godot/icon-dark.svg",
+      "sha256": "88ef8a98b1d2c880443714d6926ca3be2a637901700f60d52692b587df5da334"
+    },
+    {
+      "path": "src/dcc_mcp_godot/godot_addon/addons/dcc_mcp_godot/dcc-buddy-godot.svg",
+      "source": "studio/adapters/godot/icon-dark.svg",
+      "sha256": "88ef8a98b1d2c880443714d6926ca3be2a637901700f60d52692b587df5da334"
+    }
+  ]
+}

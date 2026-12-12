@@ -53,6 +53,13 @@ def test_readme_makes_dccmcp_the_standard_cli_path():
     assert "dccmcp list" in readme
 
 
+def test_legacy_install_instructions_use_the_registered_plugin_name():
+    name = re.search(r'^name="([^"]+)"', PLUGIN_CFG.read_text(encoding="utf-8"), re.MULTILINE)
+    assert name is not None
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert f"enable **{name.group(1)}** under **Project Settings > Plugins**" in readme
+
+
 def _plugin_cfg_version_line():
     match = re.search(r'^version="[^"]+".*$', PLUGIN_CFG.read_text(encoding="utf-8"), re.MULTILINE)
     assert match is not None, "plugin.cfg must declare a version"
@@ -81,6 +88,10 @@ def test_release_please_owns_the_addon_plugin_cfg_version():
 def test_addon_and_roguelike_templates_are_packaged():
     addon = ROOT / "src" / "dcc_mcp_godot" / "godot_addon" / "addons" / "dcc_mcp_godot"
     assert (addon / "plugin.cfg").is_file()
+    assert 'name="DCC Buddy for Godot Engine"' in (addon / "plugin.cfg").read_text(encoding="utf-8")
+    icon = addon / "dcc-buddy-godot.svg"
+    assert icon.read_bytes() == (ROOT / "docs/assets/dcc-buddy-godot-icon-dark.svg").read_bytes()
+    assert icon.name in (addon / "plugin.gd").read_text(encoding="utf-8")
     assert (addon / "plugin.gd").is_file()
     assert (addon / "commands.gd").is_file()
     assert (addon / "client_config.gd").is_file()

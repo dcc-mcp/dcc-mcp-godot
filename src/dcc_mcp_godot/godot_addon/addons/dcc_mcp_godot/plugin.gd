@@ -12,6 +12,7 @@ const BRIDGE_TOKEN_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN"
 const BRIDGE_TOKEN_FILE_ENV := "DCC_MCP_GODOT_BRIDGE_TOKEN_FILE"
 const BRIDGE_TOKEN_HELLO_FIELD := "auth_token"
 const PREVIEW_REQUEST_TIMEOUT_MS := 20000
+const MENU_ICON_PATH := "res://addons/dcc_mcp_godot/dcc-buddy-godot.svg"
 const MENU_PLUGIN_STATUS_ID := 1
 const MENU_BRIDGE_STATUS_ID := 2
 const MENU_RECONNECT_ID := 3
@@ -201,11 +202,11 @@ func _write_bootstrap_status(status: String, message := "") -> void:
 		ProjectSettings.globalize_path("res://.godot")
 	)
 	if directory_error != OK:
-		push_error("DCC-MCP bootstrap diagnostics directory failed: %s" % error_string(directory_error))
+		push_error("DCC Buddy bootstrap diagnostics directory failed: %s" % error_string(directory_error))
 		return
 	var file := FileAccess.open(BOOTSTRAP_STATUS_PATH, FileAccess.WRITE)
 	if file == null:
-		push_error("DCC-MCP bootstrap diagnostics file failed: %s" % error_string(FileAccess.get_open_error()))
+		push_error("DCC Buddy bootstrap diagnostics file failed: %s" % error_string(FileAccess.get_open_error()))
 		return
 	file.store_string(JSON.stringify({
 		"status": status,
@@ -352,8 +353,11 @@ func _setup_menu() -> void:
 	_menu_button = MenuButton.new()
 	_menu_button.name = "DccMcpMenu"
 	_menu_button.focus_mode = Control.FOCUS_NONE
+	# A newly enabled plugin can enter the tree before the first SVG import.
+	if not _load_menu_icon():
+		get_editor_interface().get_resource_filesystem().resources_reimported.connect(_on_menu_resources_reimported)
 	_menu_button.custom_minimum_size = Vector2(150, 0)
-	_menu_button.tooltip_text = "DCC-MCP is installed in this Godot project."
+	_menu_button.tooltip_text = "DCC Buddy is installed in this Godot project."
 	_menu_popup = _menu_button.get_popup()
 	_menu_popup.name = "DccMcpMenuPopup"
 	_menu_popup.add_item("Plugin: Installed", MENU_PLUGIN_STATUS_ID)
@@ -369,7 +373,30 @@ func _setup_menu() -> void:
 	_update_menu_status()
 
 
+func _load_menu_icon() -> bool:
+	if not ResourceLoader.exists(MENU_ICON_PATH):
+		return false
+	var icon := load(MENU_ICON_PATH) as Texture2D
+	if icon == null:
+		return false
+	_menu_button.icon = icon
+	_menu_button.add_theme_constant_override("icon_max_width", roundi(18 * get_editor_interface().get_editor_scale()))
+	return true
+
+
+func _on_menu_resources_reimported(paths: PackedStringArray) -> void:
+	if MENU_ICON_PATH in paths and _load_menu_icon():
+		_stop_waiting_for_menu_icon()
+
+
+func _stop_waiting_for_menu_icon() -> void:
+	var reimported := get_editor_interface().get_resource_filesystem().resources_reimported
+	if reimported.is_connected(_on_menu_resources_reimported):
+		reimported.disconnect(_on_menu_resources_reimported)
+
+
 func _teardown_menu() -> void:
+	_stop_waiting_for_menu_icon()
 	if _client_config_panel != null:
 		remove_control_from_docks(_client_config_panel)
 		_client_config_panel.queue_free()
@@ -419,11 +446,11 @@ func _update_menu_status() -> void:
 	if status == _last_menu_status:
 		return
 	_last_menu_status = status
-	_menu_button.text = "DCC-MCP  •  %s" % status
+	_menu_button.text = "DCC Buddy  •  %s" % status
 	_menu_button.add_theme_color_override("font_color", color)
 	_menu_button.add_theme_color_override("font_hover_color", color)
 	_menu_button.add_theme_color_override("font_pressed_color", color)
-	_menu_button.tooltip_text = "DCC-MCP plugin installed. Bridge status: %s." % bridge_status
+	_menu_button.tooltip_text = "DCC Buddy plugin installed. Bridge status: %s." % bridge_status
 	_menu_popup.set_item_text(1, "Bridge: %s" % bridge_status)
 
 
@@ -592,5 +619,5 @@ func _send_json(value: Dictionary) -> void:
 		if error != OK:
 			# A full queue cannot reliably carry a second error. Disconnect
 			# explicitly so pending callers cannot mistake silence for success.
-			push_warning("DCC-MCP bridge send failed: %s" % error_string(error))
+			push_warning("DCC Buddy bridge send failed: %s" % error_string(error))
 			_socket.close(1011, "Bridge send failed; operation outcome unknown")
