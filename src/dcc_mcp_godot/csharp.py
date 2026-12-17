@@ -1,13 +1,16 @@
 """Bounded, structured C# project compile-check for the Godot adapter.
 
-This module owns the adapter side of ``validate_csharp_script``. It validates
-the request, locates the connected project's own ``.csproj``, runs a short-lived
-``dotnet build`` with a fixed command (never caller-supplied arguments), and
-turns the compiler's console output into a small structured result. No project
-source file is written and no arbitrary command is executed.
+This module owns the adapter side of ``validate_csharp_script``. The connected
+editor project is the single source of truth for the project root: the adapter
+never takes an absolute project path from the caller. It validates the request,
+locates that project's own ``.csproj``, runs a short-lived ``dotnet build`` with
+a fixed command (never caller-supplied arguments), and turns the compiler output
+into a small structured result. No project source file is written, build
+artifacts are redirected outside the project, and no arbitrary command runs.
 
-A failed, missing, or unavailable build is always reported as ``valid: false``
-with an explicit status. A build that cannot be run never silently passes.
+Every failure — missing ``.csproj``, missing ``dotnet``, unavailable context,
+timeout, or non-zero build exit — is reported as ``valid: false`` with an
+explicit status. A build that cannot be run never silently passes.
 The module is importable without ``dotnet`` installed; the executable is
 resolved lazily inside :func:`run_csharp_build`.
 """
@@ -49,18 +52,18 @@ class CSharpBuildError(ValueError):
 def _validate_project_path(value: Any) -> Path:
     """Validate the connected project's absolute root from host context."""
     if not isinstance(value, str) or not value:
-        raise CSharpBuildError("project_path is required")
+        raise CSharpBuildError("Connected project path is unavailable")
     if len(value) > 1000:
-        raise CSharpBuildError("project_path exceeds the bounded length")
+        raise CSharpBuildError("Connected project path exceeds the bounded length")
     path = Path(value)
     if not path.is_absolute():
-        raise CSharpBuildError("project_path must be an absolute path")
+        raise CSharpBuildError("Connected project path must be absolute")
     try:
         resolved = path.resolve(strict=True)
     except OSError as exc:
-        raise CSharpBuildError("project_path does not exist") from exc
+        raise CSharpBuildError("Connected project path does not exist") from exc
     if not resolved.is_dir():
-        raise CSharpBuildError("project_path must be a directory")
+        raise CSharpBuildError("Connected project path must be a directory")
     return resolved
 
 
@@ -93,16 +96,20 @@ def _validate_csproj(value: Any, project: Path) -> str:
     return value
 
 
-def validate_request(params: dict[str, Any]) -> dict[str, Any]:
-    """Validate a raw ``validate_csharp_script`` request and normalize it."""
-    allowed = {"project_path", "csproj", "timeout_seconds"}
+def validate_request(params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """Validate a raw ``validate_csharp_script`` request and normalize it.
+
+    The project root comes only from the host context, so a caller cannot name
+    a project to build — it always builds the connected editor project.
+    """
+    allowed = {"csproj", "timeout_seconds"}
     unknown = set(params) - allowed
     if unknown:
         raise CSharpBuildError(
             "Unknown validate_csharp_script parameter: " + ", ".join(sorted(unknown))
         )
 
-    project = _validate_project_path(params.get("project_path"))
+    project = _validate_project_path(context.get("project_path"))
     csproj = _validate_csproj(params.get("csproj"), project)
     timeout = params.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or not MIN_TIMEOUT_SECONDS <= timeout <= MAX_TIMEOUT_SECONDS:
@@ -112,16 +119,42 @@ def validate_request(params: dict[str, Any]) -> dict[str, Any]:
     return {"project": project, "csproj": csproj, "timeout_seconds": timeout}
 
 
+def _fitted_tail(text: str, budget: int) -> str:
+    """Return the tail of *text* whose UTF-8 re-encoding fits in *budget* bytes."""
+    if budget <= 0:
+        return ""
+    data = text.encode("utf-8", errors="replace")
+    tail = data[-budget:].decode("utf-8", errors="replace")
+    while tail and len(tail.encode("utf-8", errors="replace")) > budget:
+        tail = tail[1:]
+    return tail
+
+
 def _bounded_log(text: str, limit: int = MAX_LOG_BYTES) -> tuple[str, bool]:
     """Keep at most *limit* encoded bytes of UTF-8, preferring the log tail."""
     data = text.encode("utf-8", errors="replace")
     if len(data) <= limit:
         return text, False
     budget = max(0, limit - len(TRUNCATION_MARKER.encode("utf-8")))
-    tail = data[-budget:].decode("utf-8", errors="replace")
-    while tail and len(tail.encode("utf-8", errors="replace")) > budget:
-        tail = tail[1:]
-    return TRUNCATION_MARKER + tail, True
+    return TRUNCATION_MARKER + _fitted_tail(text, budget), True
+
+
+def _read_bounded_tail(path: Path, limit: int = MAX_LOG_BYTES) -> tuple[str, bool]:
+    """Read the bounded tail of a child output file without loading it all.
+
+    The child writes straight to disk, so an unbounded compiler log never sits
+    in adapter memory. Only the bounded tail is decoded and returned.
+    """
+    if not path.is_file():
+        return "", False
+    size = path.stat().st_size
+    if size <= limit:
+        return path.read_text(encoding="utf-8", errors="replace"), False
+    budget = max(0, limit - len(TRUNCATION_MARKER.encode("utf-8")))
+    with path.open("rb") as stream:
+        stream.seek(max(0, size - budget))
+        raw = stream.read(budget)
+    return TRUNCATION_MARKER + _fitted_tail(raw.decode("utf-8", errors="replace"), budget), True
 
 
 def parse_diagnostics(log: str, project: Path) -> dict[str, list[dict[str, Any]]]:
@@ -180,6 +213,22 @@ def _display_path(raw_file: str, project: Path) -> str:
     return normalized
 
 
+def _invalid_result(message: str, status: str, csproj: str = "") -> dict[str, Any]:
+    """Return the contract's ``valid: false`` shape for a non-build failure."""
+    return {
+        "valid": False,
+        "status": status,
+        "message": message,
+        "csproj": csproj,
+        "errors": [],
+        "warnings": [],
+        "error_count": 0,
+        "warning_count": 0,
+        "log": "",
+        "log_truncated": False,
+    }
+
+
 def run_csharp_build(
     params: dict[str, Any],
     context: dict[str, Any],
@@ -191,32 +240,29 @@ def run_csharp_build(
 
     ``run`` and ``which`` are injectable for unit tests. The real path resolves
     ``dotnet`` from PATH and invokes a fixed argument list; no caller text ever
-    reaches the command line, only the validated ``.csproj`` file name.
+    reaches the command line, only the validated ``.csproj`` file name. The
+    build runs with the connected project as its working directory, and all
+    build artifacts are redirected to a temporary directory via the standard
+    ``--artifacts-path`` option so nothing is written into the project.
     """
-    request = validate_request(params)
+    try:
+        request = validate_request(params, context)
+    except CSharpBuildError as exc:
+        return _invalid_result(str(exc), "invalid_request", str(params.get("csproj", "")))
     project: Path = request["project"]
     csproj: str = request["csproj"]
     timeout: int = request["timeout_seconds"]
 
-    # The host context must name the same connected project. This prevents a
-    # stale adapter request from being built against a different project root.
-    context_path = _validate_project_path(context.get("project_path"))
-    if context_path != project:
-        raise CSharpBuildError("project_path does not match the connected editor project")
-
     dotnet = (which or shutil.which)("dotnet")
     if not dotnet:
-        return {
-            "valid": False,
-            "status": "dotnet_unavailable",
-            "message": "dotnet SDK is not available on PATH",
-            "errors": [],
-            "warnings": [],
-        }
+        return _invalid_result("dotnet SDK is not available on PATH", "dotnet_unavailable", csproj)
 
     runner = run or subprocess.run
     with tempfile.TemporaryDirectory(prefix="dcc-mcp-godot-csharp-") as temp:
         base = Path(temp)
+        artifacts = base / "artifacts"
+        stdout_path = base / "stdout.log"
+        stderr_path = base / "stderr.log"
         command = [
             dotnet,
             "build",
@@ -224,42 +270,42 @@ def run_csharp_build(
             "-nologo",
             "-v:quiet",
             "-clp:NoSummary",
-            "--property:BaseIntermediateOutputPath=" + (base / "obj").as_posix() + "/",
-            "--property:BaseOutputPath=" + (base / "bin").as_posix() + "/",
+            "--artifacts-path",
+            str(artifacts),
         ]
-        try:
-            completed = runner(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return {
-                "valid": False,
-                "status": "timeout",
-                "message": f"dotnet build exceeded {timeout} seconds",
-                "errors": [],
-                "warnings": [],
-            }
-        except OSError as exc:
-            return {
-                "valid": False,
-                "status": "dotnet_error",
-                "message": f"Unable to start dotnet build: {exc}",
-                "errors": [],
-                "warnings": [],
-            }
+        with stdout_path.open("wb") as out_stream, stderr_path.open("wb") as err_stream:
+            try:
+                completed = runner(
+                    command,
+                    cwd=str(project),
+                    stdout=out_stream,
+                    stderr=err_stream,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return _invalid_result(
+                    f"dotnet build exceeded {timeout} seconds", "timeout", csproj
+                )
+            except OSError as exc:
+                return _invalid_result(
+                    f"Unable to start dotnet build: {exc}", "dotnet_error", csproj
+                )
 
-    log = (completed.stdout or "") + "\n" + (completed.stderr or "")
-    bounded, truncated = _bounded_log(log)
+        # Read bounded tails from disk; the full compiler log is never held in
+        # adapter memory. Diagnostics near the end of a build (where MSBuild
+        # prints its summary) are within this tail.
+        out_text, out_trunc = _read_bounded_tail(stdout_path)
+        err_text, err_trunc = _read_bounded_tail(stderr_path)
+        log = out_text + "\n" + err_text
+        truncated = out_trunc or err_trunc
+
     diagnostics = parse_diagnostics(log, project)
     returncode = int(completed.returncode)
     valid = returncode == 0 and not diagnostics["errors"]
     status = "ok" if valid else ("build_failed" if returncode else "compile_errors")
     message = "C# build succeeded" if valid else f"dotnet build exited with code {returncode}"
-    result: dict[str, Any] = {
+    return {
         "valid": valid,
         "status": status,
         "message": message,
@@ -269,7 +315,6 @@ def run_csharp_build(
         "warnings": diagnostics["warnings"],
         "error_count": len(diagnostics["errors"]),
         "warning_count": len(diagnostics["warnings"]),
-        "log": bounded,
+        "log": log,
         "log_truncated": truncated,
     }
-    return result

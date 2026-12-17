@@ -1087,7 +1087,9 @@ func _validate_script(params: Dictionary) -> Dictionary:
 # --- C#/.NET script API ----------------------------------------------------
 
 func _list_csharp_scripts() -> Dictionary:
-	var scripts := _collect_files("res://", ["cs"])
+	var skipped := [0]
+	var scripts := _collect_files("res://", ["cs"], skipped)
+	var unreadable := 0
 	var class_regex := RegEx.new()
 	# Match a class declaration while tolerating modifiers and optional
 	# generic/qualified base types. Comments are not stripped: a commented-out
@@ -1099,8 +1101,8 @@ func _list_csharp_scripts() -> Dictionary:
 	var entries: Array[Dictionary] = []
 	for path in scripts:
 		var file := FileAccess.open(path, FileAccess.READ)
-		if file == null: continue
-		if file.get_length() > MAX_TEXT_BYTES: file.close(); continue
+		if file == null: unreadable += 1; continue
+		if file.get_length() > MAX_TEXT_BYTES: file.close(); unreadable += 1; continue
 		var text := file.get_as_text()
 		file.close()
 		var found_class := ""
@@ -1114,7 +1116,9 @@ func _list_csharp_scripts() -> Dictionary:
 				if ns != null: found_namespace = ns.get_string(1)
 			if not found_class.is_empty() and not found_namespace.is_empty(): break
 		entries.append({"path": path, "class": found_class, "namespace": found_namespace})
-	return {"scripts": entries, "count": entries.size(), "truncated": entries.size() >= MAX_RESULTS}
+	return {"scripts": entries, "count": entries.size(),
+		"truncated": entries.size() >= MAX_RESULTS or skipped[0] > 0 or unreadable > 0,
+		"skipped_files": skipped[0] + unreadable}
 
 
 func _create_csharp_script(params: Dictionary) -> Dictionary:
@@ -1124,12 +1128,26 @@ func _create_csharp_script(params: Dictionary) -> Dictionary:
 		return _error("Script exists; set overwrite=true")
 	var class_regex := RegEx.new()
 	class_regex.compile("[^A-Za-z0-9_]")
+	var identifier_regex := RegEx.new()
+	identifier_regex.compile("^[A-Za-z_][A-Za-z0-9_]*$")
 	var script_class := str(params.get("class_name", ""))
 	if script_class.is_empty():
-		script_class = class_regex.sub(checked.path.get_file().get_basename(), "_")
-	if script_class.is_empty() or (script_class[0] >= "0" and script_class[0] <= "9"):
-		script_class = "CSharpScript_" + script_class
+		script_class = checked.path.get_file().get_basename()
+	# Sanitize every character: an identifier with a leading digit or an
+	# embedded space/hyphen must not be emitted into a C# class declaration.
+	script_class = class_regex.sub(script_class, "_")
+	if script_class.is_empty() or not identifier_regex.search(script_class):
+		script_class = "CSharpScript_" + class_regex.sub(script_class, "_")
 	var script_namespace := str(params.get("namespace", ""))
+	if not script_namespace.is_empty():
+		# Namespace segments are dot-separated C# identifiers; sanitize each.
+		var segments := script_namespace.split(".")
+		for index in segments.size():
+			var segment := class_regex.sub(segments[index], "_")
+			if segment.is_empty() or segment[0] >= "0" and segment[0] <= "9":
+				segment = "_" + segment
+			segments[index] = segment
+		script_namespace = ".".join(segments)
 	var base_type := str(params.get("base_type", "Godot.Node"))
 	if base_type.is_empty(): base_type = "Godot.Node"
 	var source := str(params.get("source", ""))
@@ -1143,13 +1161,21 @@ func _create_csharp_script(params: Dictionary) -> Dictionary:
 
 
 func _attach_csharp_script(params: Dictionary) -> Dictionary:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null: return _error("Open an edited scene first")
 	var node := _scene_node(str(params.get("node_path", ".")))
-	if node == null: return _error("Node not found")
+	# Only nodes inside the edited scene may be modified. _scene_node can also
+	# resolve an absolute path; require the edited-scene root to own the node.
+	if node == null or (node != root and not root.is_ancestor_of(node)):
+		return _error("Node is outside the edited scene or missing")
 	var checked := _existing_path(params.get("script_path", params.get("path", "")), ["cs"])
 	if checked.has("error"): return _error(checked.error)
-	var script = ResourceLoader.load(checked.path, "Script", ResourceLoader.CACHE_MODE_REUSE)
-	if not script is Script:
-		return _error("C# script is not a compiled Script; .NET/C# support is unavailable or the class did not compile")
+	var script = ResourceLoader.load(checked.path, "CSharpScript", ResourceLoader.CACHE_MODE_REUSE)
+	# A failed .NET build leaves no compiled CSharpScript resource: loading the
+	# .cs source never yields a Script here. Requiring the concrete type (and its
+	# compiled class) avoids reporting an uncompiled script as attached.
+	if not script is Script or str(script.get_class()) != "CSharpScript":
+		return _error("C# script is not a compiled CSharpScript; .NET/C# support is unavailable or the class did not compile")
 	node.set_script(script)
 	return {"attached": true, "node_path": str(node.get_path()), "script_path": checked.path}
 

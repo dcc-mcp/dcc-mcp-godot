@@ -827,7 +827,6 @@ CATEGORY_PROPERTIES = {
         "base_type": STRING,
         "overwrite": {"type": "boolean"},
         "replace_all": {"type": "boolean"},
-        "project_path": PATH,
         "csproj": STRING,
         "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 300},
     },
@@ -1800,16 +1799,20 @@ def generate() -> None:
                 "`attach_csharp_script` attaches the compiled script to a node of the edited "
                 "scene; it fails structurally when the running editor has no .NET/C# support "
                 "or the script is not a compiled CSharpScript.\n\n"
-                "`validate_csharp_script` runs a bounded `dotnet build` on the project's own "
-                "`.csproj` (never arbitrary commands), with a fixed 5-300 second timeout. It "
-                "returns structured diagnostics with `file`, `line`, `column`, `severity`, "
-                "`code` and `message`; `valid` is true only when the build succeeds with no "
-                "errors. A missing `.csproj`, missing `dotnet`, an unavailable editor context, "
-                "a timeout, or a non-zero build exit is always reported as `valid: false` with "
-                "an error status. Compiler warnings are reported but do not by themselves make "
-                "the build invalid. Build artifacts are redirected to a temporary directory, "
-                "not written into the project; save and reopen affected scenes after attaching "
-                "a recompiled script."
+                "`validate_csharp_script` needs only `csproj` (a project-relative `.csproj` "
+                "file name) and an optional `timeout_seconds` (5-300, default 120). It always "
+                "builds the connected editor project: there is no `project_path` parameter, "
+                "so a caller cannot name an arbitrary project. It runs a bounded `dotnet "
+                "build` with fixed arguments (never arbitrary commands) and returns structured "
+                "diagnostics with `file`, `line`, `column`, `severity`, `code` and `message`; "
+                "`valid` is true only when the build succeeds with no errors. A missing "
+                "`.csproj`, missing `dotnet`, an unavailable editor context, a timeout, or a "
+                "non-zero build exit is always reported as `valid: false` with an error status, "
+                "never as an error response. Compiler warnings are reported but do not by "
+                "themselves make the build invalid. The build runs with the project as its "
+                "working directory and redirects all artifacts to a temporary directory, so "
+                "nothing is written into the project; save and reopen affected scenes after "
+                "attaching a recompiled script."
             )
         if category == "editor":
             runtime_guidance = (
