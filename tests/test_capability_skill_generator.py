@@ -65,6 +65,8 @@ def test_every_generated_tool_description_loads_without_losing_text() -> None:
                 suffix = "Parameters are validated by the adapter export-job contract."
             if tool["name"] == "run_project_tests":
                 suffix = "Parameters are validated by the adapter headless test-run contract."
+            if tool["name"] == "validate_csharp_script":
+                suffix = "Parameters are validated by the adapter C# build contract."
             assert tool["description"].endswith(suffix)
             assert "\n" not in tool["description"]
             checked += 1

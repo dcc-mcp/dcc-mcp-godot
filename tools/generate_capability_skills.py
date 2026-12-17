@@ -128,6 +128,21 @@ CATEGORIES = {
         ),
         ("search_in_files", "Search bounded text files under res://."),
     ],
+    "csharp": [
+        ("list_csharp_scripts", "List project C# .cs files with class and namespace metadata."),
+        ("read_csharp_script", "Read a bounded project C# .cs file as text."),
+        ("create_csharp_script", "Create a C# .cs file from source or a safe class template."),
+        (
+            "edit_csharp_script",
+            "Replace source or perform an exact search/replace edit in a C# .cs file.",
+        ),
+        ("attach_csharp_script", "Attach a project C# script to a scene node."),
+        (
+            "validate_csharp_script",
+            "Compile-check a C# project against its .csproj and return structured build errors "
+            "and warnings; a failed or unavailable build is never reported as valid.",
+        ),
+    ],
     "editor": [
         ("get_editor_errors", "Return errors captured by the DCC-MCP editor plugin."),
         ("get_editor_screenshot", "Capture the selected editor viewport to a PNG."),
@@ -456,6 +471,7 @@ DESTRUCTIVE = {
     "delete_scene",
     "delete_node",
     "edit_script",
+    "edit_csharp_script",
     "execute_editor_script",
     "execute_game_script",
     "execute_typed_action",
@@ -798,6 +814,21 @@ CATEGORY_PROPERTIES = {
         "base_type": STRING,
         "overwrite": {"type": "boolean"},
         "replace_all": {"type": "boolean"},
+    },
+    "csharp": {
+        "path": PATH,
+        "script_path": PATH,
+        "node_path": NODE_PATH,
+        "source": {"type": "string", "maxLength": 1000000},
+        "search": {"type": "string", "maxLength": 100000},
+        "replace": {"type": "string", "maxLength": 100000},
+        "class_name": STRING,
+        "namespace": STRING,
+        "base_type": STRING,
+        "overwrite": {"type": "boolean"},
+        "replace_all": {"type": "boolean"},
+        "csproj": STRING,
+        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 300},
     },
     "editor": {
         "path": PATH,
@@ -1616,6 +1647,8 @@ def _tool_yaml(category: str, name: str, description: str) -> str:
         validation = "Parameters are validated by the adapter export-job contract."
     if name == "run_project_tests":
         validation = "Parameters are validated by the adapter headless test-run contract."
+    if name == "validate_csharp_script":
+        validation = "Parameters are validated by the adapter C# build contract."
     full_description = f"{description} {validation}"
     idempotent = read_only or name in {
         "assign_ui_texture",
@@ -1752,6 +1785,34 @@ def generate() -> None:
                 "separate `load_errors` count: a suite that fails to parse or instantiate is "
                 "reported as `status: load_error` and never counted as a passing test. "
                 "Create one suite per file; do not rely on test execution order."
+            )
+        if category == "csharp":
+            runtime_guidance = (
+                "\n\n## C#/.NET script contract\n\n"
+                "These tools target Godot's C#/.NET scripting path alongside GDScript. All paths "
+                "must be project resource paths under `res://` without `..` or symlink "
+                "components; writes also refuse project configuration and Godot's private "
+                "`.godot/` directory. `create_csharp_script` writes a safe class template when "
+                "no source is supplied and refuses to overwrite an existing file unless "
+                "`overwrite` is true. `edit_csharp_script` needs either `source` or a unique "
+                "`search`/`replace` pair (set `replace_all` to replace a non-unique match). "
+                "`attach_csharp_script` attaches the compiled script to a node of the edited "
+                "scene; it fails structurally when the running editor has no .NET/C# support "
+                "or the script is not a compiled CSharpScript.\n\n"
+                "`validate_csharp_script` needs only `csproj` (a project-relative `.csproj` "
+                "file name) and an optional `timeout_seconds` (5-300, default 120). It always "
+                "builds the connected editor project: there is no `project_path` parameter, "
+                "so a caller cannot name an arbitrary project. It runs a bounded `dotnet "
+                "build` with fixed arguments (never arbitrary commands) and returns structured "
+                "diagnostics with `file`, `line`, `column`, `severity`, `code` and `message`; "
+                "`valid` is true only when the build succeeds with no errors. A missing "
+                "`.csproj`, missing `dotnet`, an unavailable editor context, a timeout, or a "
+                "non-zero build exit is always reported as `valid: false` with an error status, "
+                "never as an error response. Compiler warnings are reported but do not by "
+                "themselves make the build invalid. The build runs with the project as its "
+                "working directory and redirects all artifacts to a temporary directory, so "
+                "nothing is written into the project; save and reopen affected scenes after "
+                "attaching a recompiled script."
             )
         if category == "editor":
             runtime_guidance = (
