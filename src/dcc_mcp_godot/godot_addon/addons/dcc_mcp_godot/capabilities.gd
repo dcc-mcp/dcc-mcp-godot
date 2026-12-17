@@ -210,6 +210,12 @@ func execute(action: String, params: Dictionary) -> Dictionary:
 		"attach_script": return _attach_script(params)
 		"get_open_scripts": return _get_open_scripts()
 		"validate_script": return _validate_script(params)
+		"list_csharp_scripts": return _list_csharp_scripts()
+		"read_csharp_script": return _read_text(params, ["cs"])
+		"create_csharp_script": return _create_csharp_script(params)
+		"edit_csharp_script": return _edit_text(params, ["cs"])
+		"attach_csharp_script": return _attach_csharp_script(params)
+		"get_csharp_build_context": return _get_csharp_build_context()
 		"test_run": return _test_run(params)
 		"search_in_files": return _search_in_files(params)
 		"get_editor_errors", "get_output_log": return {"messages": _messages.duplicate(true)}
@@ -1076,6 +1082,89 @@ func _validate_script(params: Dictionary) -> Dictionary:
 	script.source_code = source
 	var reload_error := script.reload()
 	return {"valid": reload_error == OK, "error": error_string(reload_error), "path": path}
+
+
+# --- C#/.NET script API ----------------------------------------------------
+
+func _list_csharp_scripts() -> Dictionary:
+	var scripts := _collect_files("res://", ["cs"])
+	var class_regex := RegEx.new()
+	# Match a class declaration while tolerating modifiers and optional
+	# generic/qualified base types. Comments are not stripped: a commented-out
+	# declaration can still be reported, so callers treat this as metadata
+	# discovery and rely on validate_csharp_script for authoritative checking.
+	class_regex.compile("^\\s*(?:public|internal|private|protected|static|sealed|abstract|partial|\\s)*class\\s+([A-Za-z_][A-Za-z0-9_]*)")
+	var namespace_regex := RegEx.new()
+	namespace_regex.compile("^\\s*namespace\\s+([A-Za-z_][A-Za-z0-9_.]*)")
+	var entries: Array[Dictionary] = []
+	for path in scripts:
+		var file := FileAccess.open(path, FileAccess.READ)
+		if file == null: continue
+		if file.get_length() > MAX_TEXT_BYTES: file.close(); continue
+		var text := file.get_as_text()
+		file.close()
+		var found_class := ""
+		var found_namespace := ""
+		for line in text.split("\n"):
+			if found_class.is_empty():
+				var klass := class_regex.search(line)
+				if klass != null: found_class = klass.get_string(1)
+			if found_namespace.is_empty():
+				var ns := namespace_regex.search(line)
+				if ns != null: found_namespace = ns.get_string(1)
+			if not found_class.is_empty() and not found_namespace.is_empty(): break
+		entries.append({"path": path, "class": found_class, "namespace": found_namespace})
+	return {"scripts": entries, "count": entries.size(), "truncated": entries.size() >= MAX_RESULTS}
+
+
+func _create_csharp_script(params: Dictionary) -> Dictionary:
+	var checked := _validated_path(params.get("path", ""), ["cs"])
+	if checked.has("error"): return _error(checked.error)
+	if FileAccess.file_exists(checked.path) and not bool(params.get("overwrite", false)):
+		return _error("Script exists; set overwrite=true")
+	var class_regex := RegEx.new()
+	class_regex.compile("[^A-Za-z0-9_]")
+	var script_class := str(params.get("class_name", ""))
+	if script_class.is_empty():
+		script_class = class_regex.sub(checked.path.get_file().get_basename(), "_")
+	if script_class.is_empty() or (script_class[0] >= "0" and script_class[0] <= "9"):
+		script_class = "CSharpScript_" + script_class
+	var script_namespace := str(params.get("namespace", ""))
+	var base_type := str(params.get("base_type", "Godot.Node"))
+	if base_type.is_empty(): base_type = "Godot.Node"
+	var source := str(params.get("source", ""))
+	if source.is_empty():
+		source = "using Godot;\n\n"
+		if not script_namespace.is_empty():
+			source += "namespace %s\n{\n\tpublic partial class %s : %s\n\t{\n\t}\n}\n" % [script_namespace, script_class, base_type]
+		else:
+			source += "public partial class %s : %s\n{\n}\n" % [script_class, base_type]
+	return _write_text(checked.path, source)
+
+
+func _attach_csharp_script(params: Dictionary) -> Dictionary:
+	var node := _scene_node(str(params.get("node_path", ".")))
+	if node == null: return _error("Node not found")
+	var checked := _existing_path(params.get("script_path", params.get("path", "")), ["cs"])
+	if checked.has("error"): return _error(checked.error)
+	var script = ResourceLoader.load(checked.path, "Script", ResourceLoader.CACHE_MODE_REUSE)
+	if not script is Script:
+		return _error("C# script is not a compiled Script; .NET/C# support is unavailable or the class did not compile")
+	node.set_script(script)
+	return {"attached": true, "node_path": str(node.get_path()), "script_path": checked.path}
+
+
+func _get_csharp_build_context() -> Dictionary:
+	if EditorInterface.get_resource_filesystem().is_scanning():
+		return _error("Resource scan is active; C# build context is not ready")
+	var config := FileAccess.open("res://project.godot", FileAccess.READ)
+	if config == null: return _error("Saved project.godot is required for C# build")
+	if config.get_length() > 1048576:
+		config.close()
+		return _error("Project configuration exceeds bounded context limit")
+	config.close()
+	return {"project_path": ProjectSettings.globalize_path("res://"),
+		"engine_version": Engine.get_version_info().string}
 
 
 func _search_in_files(params: Dictionary) -> Dictionary:

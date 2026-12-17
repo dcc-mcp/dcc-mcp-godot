@@ -13,6 +13,7 @@ from dcc_mcp_core.skill import skill_error, skill_success
 from dcc_mcp_core.skills_helper import check_dcc_cancelled, current_job_id
 
 from dcc_mcp_godot.bridge import BRIDGE_MESSAGE_TOO_LARGE, call_host
+from dcc_mcp_godot.csharp import CSharpBuildError, run_csharp_build
 from dcc_mcp_godot.export_jobs import export_job_manager
 from dcc_mcp_godot.project_tests import ProjectTestError, run_project_tests
 from dcc_mcp_godot.screenshot import finalize_screenshot, finalize_screenshot_batch
@@ -126,6 +127,17 @@ def _dispatch(action_name: str, params: dict[str, Any]) -> Any:
                 prompt="Check the framework installation and project-relative paths, then retry.",
             )
         return skill_success(result.pop("message", "Project test run finished."), **result)
+    if action_name == "validate_csharp_script":
+        try:
+            result = _dispatch_csharp_build(params)
+        except CSharpBuildError as exc:
+            return skill_error(
+                str(exc),
+                "csharp_invalid_request",
+                prompt="Check the .csproj name and that the connected editor project is saved.",
+            )
+        summary = result.pop("message", "C# build check finished.")
+        return skill_success(summary, **result)
     if action_name == "assign_ui_texture":
         result = _dispatch_ui_texture(params)
         return skill_success(
@@ -307,6 +319,16 @@ def _rollback_typed_action(params: dict[str, str]) -> None:
         call_host("capability.rollback_typed_action", params)
     except Exception:
         pass
+
+
+def _dispatch_csharp_build(params: dict[str, Any]) -> dict[str, Any]:
+    """Compile-check the connected project's C# sources with a bounded build."""
+    check_dcc_cancelled()
+    context = call_host("capability.get_csharp_build_context", {})
+    check_dcc_cancelled()
+    result = run_csharp_build(params, context)
+    check_dcc_cancelled()
+    return result
 
 
 def _dispatch_project_tests(params: dict[str, Any]) -> dict[str, Any]:

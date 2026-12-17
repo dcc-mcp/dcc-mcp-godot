@@ -1,0 +1,73 @@
+tools:
+  - name: list_csharp_scripts
+    description: "List project C# .cs files with class and namespace metadata. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"script_path":{"type":"string","pattern":"^res://","maxLength":500},"node_path":{"type":"string","maxLength":500},"source":{"type":"string","maxLength":1000000},"search":{"type":"string","maxLength":100000},"replace":{"type":"string","maxLength":100000},"class_name":{"type":"string","maxLength":500},"namespace":{"type":"string","maxLength":500},"base_type":{"type":"string","maxLength":500},"overwrite":{"type":"boolean"},"replace_all":{"type":"boolean"},"project_path":{"type":"string","pattern":"^res://","maxLength":500},"csproj":{"type":"string","maxLength":500},"timeout_seconds":{"type":"integer","minimum":5,"maximum":300}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: true
+    destructive: false
+    idempotent: true
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: read_csharp_script
+    description: "Read a bounded project C# .cs file as text. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"script_path":{"type":"string","pattern":"^res://","maxLength":500},"node_path":{"type":"string","maxLength":500},"source":{"type":"string","maxLength":1000000},"search":{"type":"string","maxLength":100000},"replace":{"type":"string","maxLength":100000},"class_name":{"type":"string","maxLength":500},"namespace":{"type":"string","maxLength":500},"base_type":{"type":"string","maxLength":500},"overwrite":{"type":"boolean"},"replace_all":{"type":"boolean"},"project_path":{"type":"string","pattern":"^res://","maxLength":500},"csproj":{"type":"string","maxLength":500},"timeout_seconds":{"type":"integer","minimum":5,"maximum":300}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: true
+    destructive: false
+    idempotent: true
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: create_csharp_script
+    description: "Create a C# .cs file from source or a safe class template. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"script_path":{"type":"string","pattern":"^res://","maxLength":500},"node_path":{"type":"string","maxLength":500},"source":{"type":"string","maxLength":1000000},"search":{"type":"string","maxLength":100000},"replace":{"type":"string","maxLength":100000},"class_name":{"type":"string","maxLength":500},"namespace":{"type":"string","maxLength":500},"base_type":{"type":"string","maxLength":500},"overwrite":{"type":"boolean"},"replace_all":{"type":"boolean"},"project_path":{"type":"string","pattern":"^res://","maxLength":500},"csproj":{"type":"string","maxLength":500},"timeout_seconds":{"type":"integer","minimum":5,"maximum":300}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: false
+    destructive: false
+    idempotent: false
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: edit_csharp_script
+    description: "Replace source or perform an exact search/replace edit in a C# .cs file. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"script_path":{"type":"string","pattern":"^res://","maxLength":500},"node_path":{"type":"string","maxLength":500},"source":{"type":"string","maxLength":1000000},"search":{"type":"string","maxLength":100000},"replace":{"type":"string","maxLength":100000},"class_name":{"type":"string","maxLength":500},"namespace":{"type":"string","maxLength":500},"base_type":{"type":"string","maxLength":500},"overwrite":{"type":"boolean"},"replace_all":{"type":"boolean"},"project_path":{"type":"string","pattern":"^res://","maxLength":500},"csproj":{"type":"string","maxLength":500},"timeout_seconds":{"type":"integer","minimum":5,"maximum":300}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: false
+    destructive: true
+    idempotent: false
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: attach_csharp_script
+    description: "Attach a project C# script to a scene node. Parameters are validated again by the Godot host."
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"script_path":{"type":"string","pattern":"^res://","maxLength":500},"node_path":{"type":"string","maxLength":500},"source":{"type":"string","maxLength":1000000},"search":{"type":"string","maxLength":100000},"replace":{"type":"string","maxLength":100000},"class_name":{"type":"string","maxLength":500},"namespace":{"type":"string","maxLength":500},"base_type":{"type":"string","maxLength":500},"overwrite":{"type":"boolean"},"replace_all":{"type":"boolean"},"project_path":{"type":"string","pattern":"^res://","maxLength":500},"csproj":{"type":"string","maxLength":500},"timeout_seconds":{"type":"integer","minimum":5,"maximum":300}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: false
+    destructive: false
+    idempotent: false
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
+  - name: validate_csharp_script
+    description: "Compile-check a C# project against its .csproj and return structured build errors and warnings; a failed or unavailable build is never reported as valid. Parameters are validated by the adapter C# build contract."
+    input_schema: {"type":"object","properties":{"path":{"type":"string","pattern":"^res://","maxLength":500},"script_path":{"type":"string","pattern":"^res://","maxLength":500},"node_path":{"type":"string","maxLength":500},"source":{"type":"string","maxLength":1000000},"search":{"type":"string","maxLength":100000},"replace":{"type":"string","maxLength":100000},"class_name":{"type":"string","maxLength":500},"namespace":{"type":"string","maxLength":500},"base_type":{"type":"string","maxLength":500},"overwrite":{"type":"boolean"},"replace_all":{"type":"boolean"},"project_path":{"type":"string","pattern":"^res://","maxLength":500},"csproj":{"type":"string","maxLength":500},"timeout_seconds":{"type":"integer","minimum":5,"maximum":300}},"additionalProperties":true}
+    output_schema: {type: object}
+    read_only: false
+    destructive: false
+    idempotent: false
+    execution: sync
+    affinity: main
+    enforce_thread_affinity: true
+    timeout_hint_secs: 60
+    source_file: scripts/dispatch.py
