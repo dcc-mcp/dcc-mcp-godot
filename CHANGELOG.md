@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.15.0...v0.16.0) (2026-12-17)
+
+
+### Features
+
+* add C#/.NET script toolset for Godot ([d82b6a4](https://github.com/dcc-mcp/dcc-mcp-godot/commit/d82b6a4b674be4161b82d00fcee17798c39404d5))
+* add C#/.NET script toolset for Godot ([1578c65](https://github.com/dcc-mcp/dcc-mcp-godot/commit/1578c6552e3b20812b67845d90feab5764a24230))
+
+
+### Bug Fixes
+
+* align C# build contract with documented schema ([c45a44c](https://github.com/dcc-mcp/dcc-mcp-godot/commit/c45a44cc2f1a52ada2d7ea60764e2769555c8353))
+
 ## [0.15.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.14.0...v0.15.0) (2026-12-12)
 
 
