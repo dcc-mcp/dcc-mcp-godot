@@ -49,7 +49,7 @@ def _document_schema_version() -> int:
     if install_sop_report_schema_version is not None:
         try:
             return int(install_sop_report_schema_version())
-        except (RuntimeError, TypeError, ValueError):
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             # A Core that can name the answer but cannot read its own schema
             # document must fall through to the local read, not fail the report.
             pass
@@ -57,7 +57,7 @@ def _document_schema_version() -> int:
         return 1
     try:
         return int(load_install_sop_schema()["properties"]["schema_version"]["const"])
-    except (KeyError, RuntimeError, TypeError, ValueError):
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return 1
 
 
