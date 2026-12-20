@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.16.1](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.16.0...v0.16.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* fall back safely when install schema reads fail ([821e9e1](https://github.com/dcc-mcp/dcc-mcp-godot/commit/821e9e137f5dccc8a2679a84bf1ad5404ec59561))
+* fall back safely when install schema reads fail ([5f7e6a0](https://github.com/dcc-mcp/dcc-mcp-godot/commit/5f7e6a0d2f6789a3ccf99425b06aca15f60738ab))
+
 ## [0.16.0](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.15.0...v0.16.0) (2026-12-17)
 
 
