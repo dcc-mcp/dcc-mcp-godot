@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.2](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.16.1...v0.16.2) (2026-12-26)
+
+
+### Documentation
+
+* refresh the generated DCC Buddy host matrix pointer ([#133](https://github.com/dcc-mcp/dcc-mcp-godot/issues/133)) ([87d1729](https://github.com/dcc-mcp/dcc-mcp-godot/commit/87d172947256f520c3845558b08e8e6486f7e495))
+
 ## [0.16.1](https://github.com/dcc-mcp/dcc-mcp-godot/compare/v0.16.0...v0.16.1) (2026-12-20)
 
 
